@@ -23,6 +23,11 @@ allow = [
     "Unlicense",
 ]
 confidence-threshold = 0.8
+exceptions = [
+    # Root certificate data, a wasm32-only dependency of rustls-platform-verifier; the proxy is
+    # built for Windows and Linux, where it is not compiled. about.toml accepts the same.
+    { allow = ["CDLA-Permissive-2.0"], crate = "webpki-root-certs" },
+]
 
 [bans]
 multiple-versions = "warn"

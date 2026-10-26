@@ -261,7 +261,8 @@ pub struct DirectoryConfig {
     pub netbios: Option<String>,
     /// Domain controllers, tried in order. `ldaps://` only.
     pub urls: Vec<String>,
-    /// PEM bundle for the domain controllers' certificates. Absent: the operating system's store.
+    /// PEM bundle for the domain controllers' certificates. Absent: the operating system's own
+    /// certificate verification.
     #[serde(default)]
     pub ca_bundle: Option<String>,
     /// Search base. Absent: derived from `domain`.

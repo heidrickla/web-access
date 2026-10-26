@@ -14,3 +14,7 @@ accepted = [
 targets = ["x86_64-pc-windows-msvc", "x86_64-unknown-linux-musl", "wasm32-unknown-unknown"]
 ignore-build-dependencies = true
 ignore-dev-dependencies = true
+
+# deny.toml's exception: root certificate data under rustls-platform-verifier, wasm32 only.
+[webpki-root-certs]
+accepted = ["CDLA-Permissive-2.0"]

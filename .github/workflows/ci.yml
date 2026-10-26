@@ -110,3 +110,10 @@ jobs:
 
       - name: test
         run: cargo test --offline --locked
+
+      # Adds a test root to LocalMachine\Root and its intermediate to Disallowed, then removes both:
+      # only a disposable runner sets the variable the test refuses to run without.
+      - name: certificate store
+        env:
+          WEB_ACCESS_STORE_TEST: "1"
+        run: cargo test --offline --locked directory::tests::without_a_bundle_a_chain_windows_distrusts_is_refused -- --ignored --exact

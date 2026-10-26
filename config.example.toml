@@ -43,7 +43,9 @@ domain = "corp.example.com"
 netbios = "CORP"
 # Domain controllers, tried in order.
 urls = ["ldaps://dc1.corp.example.com", "ldaps://dc2.corp.example.com"]
-# CA that issued the domain controllers' certificates. Omit to use the Windows certificate store.
+# CA that issued the domain controllers' certificates; they are checked against it alone. Omit it
+# and Windows' own certificate verification checks them, with its trusted roots, its distrust
+# lists and revocation checking.
 ca_bundle = 'C:\ProgramData\web-access\directory-ca.pem'
 # Where accounts are looked up. Derived from domain when omitted (DC=corp,DC=example,DC=com).
 # base_dn = "OU=Staff,DC=corp,DC=example,DC=com"

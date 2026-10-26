@@ -6,8 +6,10 @@
 
 use crate::config::DirectoryConfig;
 use ldap3::{Ldap, LdapConnAsync, LdapConnSettings, Scope, SearchEntry};
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::{DigitallySignedStruct, DistinguishedName, SignatureScheme};
 use rustls_pki_types::pem::PemObject;
-use rustls_pki_types::CertificateDer;
+use rustls_pki_types::{CertificateDer, ServerName, UnixTime};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -247,38 +249,113 @@ fn base_dn_for(domain: &str) -> String {
         .join(",")
 }
 
+/// The TLS client for the domain controllers. With `ca_bundle`, their certificates are checked
+/// against that bundle alone. Without it, by the operating system's own verifier: on Windows the
+/// CryptoAPI chain engine, with the machine's trust and distrust lists and revocation checking; on
+/// Linux webpki over the system's CA certificates.
+fn controller_tls(ca_bundle: Option<&str>) -> Result<rustls::ClientConfig> {
+    let builder = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .map_err(|e| DirError::Config(e.to_string()))?;
+    let builder = match ca_bundle {
+        Some(path) => {
+            let pem = std::fs::read(path)
+                .map_err(|e| DirError::Config(format!("reading {path}: {e}")))?;
+            let mut roots = rustls::RootCertStore::empty();
+            for cert in CertificateDer::pem_slice_iter(&pem) {
+                let cert = cert.map_err(|e| DirError::Config(format!("{path}: {e}")))?;
+                roots
+                    .add(cert)
+                    .map_err(|e| DirError::Config(format!("{path}: {e}")))?;
+            }
+            if roots.is_empty() {
+                return Err(DirError::Config(
+                    "no CA certificates to validate the domain controllers against".into(),
+                ));
+            }
+            builder.with_root_certificates(roots)
+        }
+        // Verifier::new fails here, at start, when the system has no CA certificates (Linux).
+        None => {
+            let provider = builder.crypto_provider().clone();
+            let verifier = rustls_platform_verifier::Verifier::new(provider).map_err(|e| {
+                DirError::Config(format!(
+                    "no ca_bundle, and the system certificate verifier failed: {e}"
+                ))
+            })?;
+            builder
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(OffWorker(Arc::new(verifier))))
+        }
+    };
+    Ok(builder.with_no_client_auth())
+}
+
+/// The operating system's verifier, run without holding a runtime worker. On Windows it fetches
+/// revocation lists and OCSP answers itself, for seconds when their servers do not answer, and the
+/// RDP relays share the runtime's workers.
+#[derive(Debug)]
+struct OffWorker(Arc<dyn ServerCertVerifier>);
+
+impl ServerCertVerifier for OffWorker {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        server_name: &ServerName<'_>,
+        ocsp_response: &[u8],
+        now: UnixTime,
+    ) -> std::result::Result<ServerCertVerified, rustls::Error> {
+        let verify = || {
+            self.0
+                .verify_server_cert(end_entity, intermediates, server_name, ocsp_response, now)
+        };
+        // block_in_place needs the multi-threaded runtime the service runs on.
+        let shared = tokio::runtime::Handle::try_current()
+            .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread);
+        if shared {
+            tokio::task::block_in_place(verify)
+        } else {
+            verify()
+        }
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+        self.0.verify_tls12_signature(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+        self.0.verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.0.supported_verify_schemes()
+    }
+
+    fn requires_raw_public_keys(&self) -> bool {
+        self.0.requires_raw_public_keys()
+    }
+
+    fn root_hint_subjects(&self) -> Option<&[DistinguishedName]> {
+        self.0.root_hint_subjects()
+    }
+}
+
 impl Directory {
     pub fn new(cfg: &DirectoryConfig) -> Result<Self> {
-        let roots = match &cfg.ca_bundle {
-            Some(path) => {
-                let pem = std::fs::read(path)
-                    .map_err(|e| DirError::Config(format!("reading {path}: {e}")))?;
-                let mut roots = rustls::RootCertStore::empty();
-                for cert in CertificateDer::pem_slice_iter(&pem) {
-                    let cert = cert.map_err(|e| DirError::Config(format!("{path}: {e}")))?;
-                    roots
-                        .add(cert)
-                        .map_err(|e| DirError::Config(format!("{path}: {e}")))?;
-                }
-                roots
-            }
-            None => {
-                let mut roots = rustls::RootCertStore::empty();
-                let found = rustls_native_certs::load_native_certs();
-                for cert in found.certs {
-                    let _ = roots.add(cert);
-                }
-                roots
-            }
-        };
-        if roots.is_empty() {
-            return Err(DirError::Config(
-                "no CA certificates to validate the domain controllers against".into(),
-            ));
-        }
-        let tls = rustls::ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth();
+        let tls = controller_tls(cfg.ca_bundle.as_deref())?;
         Ok(Self {
             base_dn: cfg
                 .base_dn
@@ -724,6 +801,360 @@ mod tests {
         let d = Directory::new(&cfg).unwrap();
         assert!(d.connect().await.is_ok());
         assert_eq!(d.preferred.load(Ordering::Relaxed), 1);
+    }
+
+    // A domain controller's chain from scripts/directory-fixtures.sh: a root CA no store holds,
+    // an intermediate, and a server certificate for localhost, 127.0.0.1 and ::1.
+    const DC_ROOT: &str = include_str!("../tests/fixtures/dc-root.pem");
+    const DC_INTERMEDIATE: &str = include_str!("../tests/fixtures/dc-intermediate.pem");
+    const DC_SERVER_CERT: &str = include_str!("../tests/fixtures/dc-server-cert.pem");
+    const DC_SERVER_KEY: &str = include_str!("../tests/fixtures/dc-server-key.pem");
+
+    /// Taken by every test that builds a directory without ca_bundle: on Linux that reads
+    /// SSL_CERT_FILE and SSL_CERT_DIR, which some of them set.
+    static SYSTEM_STORE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    /// A domain controller stand-in serving the fixture chain on 127.0.0.1 and, when the port is
+    /// free there too, on ::1, so `localhost` does not wait out a refusal. Returns the port.
+    async fn dc_listener() -> u16 {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let chain = [DC_SERVER_CERT, DC_INTERMEDIATE]
+            .iter()
+            .map(|pem| CertificateDer::from_pem_slice(pem.as_bytes()).unwrap())
+            .collect();
+        let key =
+            rustls_pki_types::PrivateKeyDer::from_pem_slice(DC_SERVER_KEY.as_bytes()).unwrap();
+        let server = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(chain, key)
+            .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server));
+        let v4 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = v4.local_addr().unwrap().port();
+        let v6 = tokio::net::TcpListener::bind(("::1", port)).await.ok();
+        for listener in std::iter::once(v4).chain(v6) {
+            let acceptor = acceptor.clone();
+            tokio::spawn(async move {
+                while let Ok((s, _)) = listener.accept().await {
+                    let acceptor = acceptor.clone();
+                    tokio::spawn(async move {
+                        let _held = acceptor.accept(s).await;
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                    });
+                }
+            });
+        }
+        port
+    }
+
+    fn dc_config(url: &str, ca_bundle: Option<&str>) -> DirectoryConfig {
+        let mut text =
+            format!("domain = \"corp.example.com\"\nurls = [\"{url}\"]\ntimeout_secs = 10\n");
+        if let Some(path) = ca_bundle {
+            text.push_str(&format!("ca_bundle = '{path}'\n"));
+        }
+        toml::from_str(&text).unwrap()
+    }
+
+    /// Why connecting failed, or None when it succeeded.
+    async fn refusal(d: &Directory) -> Option<String> {
+        d.connect().await.err().map(|e| e.to_string())
+    }
+
+    /// Without ca_bundle, a controller whose chain ends at a CA in no certificate store is refused
+    /// as an unknown issuer, by name and by address. The same chain passes with its root as
+    /// ca_bundle, so the refusal is the trust decision and not the listener or the names. On the
+    /// multi-threaded runtime the service uses, so the verifier runs as it does there.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn without_a_bundle_a_controller_from_an_unknown_ca_is_refused() {
+        let _store = SYSTEM_STORE.lock().await;
+        let port = dc_listener().await;
+        let root = format!("{}/tests/fixtures/dc-root.pem", env!("CARGO_MANIFEST_DIR"));
+        for host in ["localhost", "127.0.0.1"] {
+            let url = format!("ldaps://{host}:{port}");
+            let bundle = Directory::new(&dc_config(&url, Some(&root))).unwrap();
+            assert_eq!(refusal(&bundle).await, None, "{url} against its own CA");
+            let system = Directory::new(&dc_config(&url, None)).unwrap();
+            let why = refusal(&system).await;
+            assert!(
+                why.as_deref()
+                    .is_some_and(|e| e.contains("invalid peer certificate: UnknownIssuer")),
+                "{url} without ca_bundle: {why:?}"
+            );
+        }
+    }
+
+    /// A verifier that takes this long to answer, as Windows' does while a revocation server does
+    /// not answer.
+    #[derive(Debug)]
+    struct Slow(Duration);
+
+    impl ServerCertVerifier for Slow {
+        fn verify_server_cert(
+            &self,
+            _: &CertificateDer<'_>,
+            _: &[CertificateDer<'_>],
+            _: &ServerName<'_>,
+            _: &[u8],
+            _: UnixTime,
+        ) -> std::result::Result<ServerCertVerified, rustls::Error> {
+            std::thread::sleep(self.0);
+            Ok(ServerCertVerified::assertion())
+        }
+
+        fn verify_tls12_signature(
+            &self,
+            _: &[u8],
+            _: &CertificateDer<'_>,
+            _: &DigitallySignedStruct,
+        ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+            unreachable!()
+        }
+
+        fn verify_tls13_signature(
+            &self,
+            _: &[u8],
+            _: &CertificateDer<'_>,
+            _: &DigitallySignedStruct,
+        ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+            unreachable!()
+        }
+
+        fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+            Vec::new()
+        }
+    }
+
+    /// While the operating system's verifier waits, the runtime's other tasks (the RDP relays)
+    /// keep running. On one worker, a timer task ticks through a slow verification behind
+    /// OffWorker, and stalls behind the bare verifier.
+    #[test]
+    fn a_slow_verification_does_not_hold_the_runtime() {
+        let ticks_during = |verifier: Arc<dyn ServerCertVerifier>| {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .enable_time()
+                .build()
+                .unwrap();
+            rt.block_on(async move {
+                let ticks = Arc::new(AtomicUsize::new(0));
+                let counter = Arc::clone(&ticks);
+                let ticker = tokio::spawn(async move {
+                    loop {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        counter.fetch_add(1, Ordering::Relaxed);
+                    }
+                });
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                let before = ticks.load(Ordering::Relaxed);
+                tokio::spawn(async move {
+                    let name = ServerName::try_from("dc1.corp.example.com").unwrap();
+                    let cert = CertificateDer::from(Vec::new());
+                    verifier
+                        .verify_server_cert(&cert, &[], &name, &[], UnixTime::now())
+                        .map(|_| ())
+                })
+                .await
+                .unwrap()
+                .unwrap();
+                ticker.abort();
+                ticks.load(Ordering::Relaxed) - before
+            })
+        };
+        let slow = Duration::from_secs(1);
+        let bare = ticks_during(Arc::new(Slow(slow)));
+        assert!(bare <= 2, "control: the bare verifier let {bare} ticks run");
+        let off = ticks_during(Arc::new(OffWorker(Arc::new(Slow(slow)))));
+        assert!(
+            off >= 10,
+            "{off} ticks ran during a one-second verification"
+        );
+    }
+
+    /// Points the system store at given files for the rest of a test (Linux reads SSL_CERT_FILE
+    /// and SSL_CERT_DIR in place of the system's CA certificates), then puts the variables back.
+    #[cfg(target_os = "linux")]
+    struct SystemStoreAt {
+        saved: Vec<(&'static str, Option<std::ffi::OsString>)>,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl SystemStoreAt {
+        fn new(file: &std::path::Path, dir: &std::path::Path) -> Self {
+            let saved = ["SSL_CERT_FILE", "SSL_CERT_DIR"]
+                .into_iter()
+                .map(|k| (k, std::env::var_os(k)))
+                .collect();
+            std::env::set_var("SSL_CERT_FILE", file);
+            std::env::set_var("SSL_CERT_DIR", dir);
+            Self { saved }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Drop for SystemStoreAt {
+        fn drop(&mut self) {
+            for (k, v) in &self.saved {
+                match v {
+                    Some(v) => std::env::set_var(k, v),
+                    None => std::env::remove_var(k),
+                }
+            }
+        }
+    }
+
+    /// On Linux the fallback is webpki over the system's CA certificates: with none, the
+    /// directory fails at start as a configuration error, and with the fixture root as the
+    /// system store, the controller passes by name and by address.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn on_linux_the_fallback_reads_the_system_ca_certificates_at_start() {
+        let _store = SYSTEM_STORE.lock().await;
+        let dir = std::env::temp_dir().join(format!("wa-dc-store-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let empty = dir.join("empty.pem");
+        std::fs::write(&empty, "").unwrap();
+        let root = dir.join("root.pem");
+        std::fs::write(&root, DC_ROOT).unwrap();
+        let port = dc_listener().await;
+        {
+            let _at = SystemStoreAt::new(&empty, &dir.join("none"));
+            match Directory::new(&dc_config("ldaps://localhost:636", None)) {
+                Err(DirError::Config(e)) => assert!(e.contains("No CA certificates"), "{e}"),
+                other => panic!("an empty system store started: {:?}", other.err()),
+            }
+        }
+        {
+            let _at = SystemStoreAt::new(&root, &dir.join("none"));
+            for host in ["localhost", "127.0.0.1"] {
+                let url = format!("ldaps://{host}:{port}");
+                let d = Directory::new(&dc_config(&url, None)).unwrap();
+                assert_eq!(refusal(&d).await, None, "{url}");
+            }
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A certificate placed in one of LocalMachine's stores by certutil, removed on drop.
+    #[cfg(windows)]
+    struct StoreEntry {
+        store: &'static str,
+        thumbprint: String,
+    }
+
+    #[cfg(windows)]
+    impl StoreEntry {
+        fn thumbprint(pem: &str) -> String {
+            let der = CertificateDer::from_pem_slice(pem.as_bytes()).unwrap();
+            ring::digest::digest(&ring::digest::SHA1_FOR_LEGACY_USE_ONLY, &der)
+                .as_ref()
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect()
+        }
+
+        fn present(store: &str, thumbprint: &str) -> bool {
+            certutil(&["-store", store, thumbprint])
+        }
+
+        fn add(store: &'static str, pem: &str, file: &std::path::Path) -> Self {
+            let thumbprint = Self::thumbprint(pem);
+            assert!(
+                !Self::present(store, &thumbprint),
+                "{thumbprint} is already in {store}: this test would remove it"
+            );
+            std::fs::write(file, pem).unwrap();
+            let entry = Self { store, thumbprint };
+            assert!(
+                certutil(&["-addstore", store, &file.to_string_lossy()]),
+                "certutil -addstore {store}"
+            );
+            entry
+        }
+
+        fn remove(&self) -> bool {
+            certutil(&["-delstore", self.store, &self.thumbprint])
+                && !Self::present(self.store, &self.thumbprint)
+        }
+    }
+
+    #[cfg(windows)]
+    impl Drop for StoreEntry {
+        fn drop(&mut self) {
+            let _ = self.remove();
+        }
+    }
+
+    #[cfg(windows)]
+    fn certutil(args: &[&str]) -> bool {
+        std::process::Command::new("certutil")
+            .args(args)
+            .stdout(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+
+    /// Windows' own distrust reaches the fallback. With the fixture root in LocalMachine\Root the
+    /// controller passes by name and by address; with its intermediate in LocalMachine\Disallowed
+    /// it is refused, by the directory already running and by a new one. It changes the machine's
+    /// certificate stores, so it runs only where WEB_ACCESS_STORE_TEST=1 marks the machine
+    /// disposable (GitHub's Windows job), and it removes both certificates.
+    #[cfg(windows)]
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "changes LocalMachine's certificate stores; runs with WEB_ACCESS_STORE_TEST=1 on a disposable machine"]
+    async fn without_a_bundle_a_chain_windows_distrusts_is_refused() {
+        assert_eq!(
+            std::env::var("WEB_ACCESS_STORE_TEST").as_deref(),
+            Ok("1"),
+            "not changing this machine's certificate stores: WEB_ACCESS_STORE_TEST=1 marks a disposable machine"
+        );
+        let dir = std::env::temp_dir().join(format!("wa-dc-store-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let port = dc_listener().await;
+        let urls = [
+            format!("ldaps://localhost:{port}"),
+            format!("ldaps://127.0.0.1:{port}"),
+        ];
+        let refused = |why: &Option<String>| {
+            why.as_deref()
+                .is_some_and(|e| e.contains("invalid peer certificate"))
+        };
+
+        for url in &urls {
+            let why = refusal(&Directory::new(&dc_config(url, None)).unwrap()).await;
+            assert!(refused(&why), "{url} before its root is trusted: {why:?}");
+        }
+
+        let root = StoreEntry::add("Root", DC_ROOT, &dir.join("root.pem"));
+        let running: Vec<Directory> = urls
+            .iter()
+            .map(|url| Directory::new(&dc_config(url, None)).unwrap())
+            .collect();
+        for (url, d) in urls.iter().zip(&running) {
+            assert_eq!(refusal(d).await, None, "{url} with its root trusted");
+        }
+
+        let distrusted = StoreEntry::add("Disallowed", DC_INTERMEDIATE, &dir.join("int.pem"));
+        for (url, d) in urls.iter().zip(&running) {
+            let why = refusal(d).await;
+            assert!(
+                refused(&why),
+                "{url}, running, intermediate distrusted: {why:?}"
+            );
+            let why = refusal(&Directory::new(&dc_config(url, None)).unwrap()).await;
+            assert!(
+                refused(&why),
+                "{url}, new, intermediate distrusted: {why:?}"
+            );
+            println!("{url}: {}", why.unwrap_or_default());
+        }
+
+        assert!(
+            distrusted.remove(),
+            "removing the intermediate from Disallowed"
+        );
+        assert!(root.remove(), "removing the root from Root");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

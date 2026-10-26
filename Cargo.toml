@@ -39,7 +39,10 @@ axum = { version = "0.8", default-features = false, features = ["json", "query",
 hyper = { version = "1", features = ["server", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio", "service"] }
 tower = { version = "0.5", features = ["util"] }
-rustls-native-certs = "0.8"
+# Domain controllers' certificates when no [directory] ca_bundle is set: the operating system's own
+# verifier (Windows CryptoAPI with its distrust lists and revocation; webpki on Linux). Its rustls
+# edge is default-features = false with "std" only, so it adds no crypto provider.
+rustls-platform-verifier = "0.7.1"
 # TCP keepalive, which tokio does not expose: a relay whose peer vanished is found and closed.
 socket2 = "0.6"
 # SQLite compiled from source, so the store needs no system library on either target.

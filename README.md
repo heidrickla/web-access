@@ -127,7 +127,7 @@ With `allow_local_accounts = true`, the `[directory]` section may be left out en
 | `[https]` | `cert` (PEM, the server certificate first, then its chain) and `key` (PEM, unencrypted) |
 | `[tls]` | how RDP servers' certificates are checked: `verify = "ca"` with `ca_bundle`, or `"insecure"`. No default |
 | `[scan]` | `scanner`: `"amsi"` (default on Windows), `"command"` or `"off"`; `timeout_secs` (120), `max_staged_mb` (2048), `check_every_mins` (60); for `"command"`, `command` with `{file}`, `clean_exit_codes` and `detected_exit_codes` |
-| `[directory]` | `domain`; `urls` (ldaps only); optional `netbios`, `ca_bundle` (the Windows certificate store when omitted), `base_dn` (derived from `domain` when omitted), `service_account`, `check_interval_secs` (default 600), `timeout_secs` (default 10) and `failed_signins_per_address` (wrong passwords one client address may try in five minutes, default 30, 0 for no limit). Optional when local accounts are allowed |
+| `[directory]` | `domain`; `urls` (ldaps only); optional `netbios`, `ca_bundle` (the controllers' certificates are checked against it alone; when omitted, by the operating system's own verification: on Windows with its trusted roots, distrust lists and revocation checking), `base_dn` (derived from `domain` when omitted), `service_account`, `check_interval_secs` (default 600), `timeout_secs` (default 10) and `failed_signins_per_address` (wrong passwords one client address may try in five minutes, default 30, 0 for no limit). Optional when local accounts are allowed |
 | `[saml]` | single sign-on: `url` (the https address users open), `idp_metadata` (the identity provider's metadata file); optional `entity_id` (default `<url>/api/saml/metadata`), `sid_attribute` (default ADFS's Primary SID claim) and `clock_skew_secs` (default 180, at most 300). Needs `[directory]` with `service_account` |
 
 Set `netbios` to the domain's NetBIOS name. A sign-in name with a domain in it (`CORP\jdoe`, `john.doe@example.com`) is then checked exactly as typed, a password accepted for an account in another domain is refused, and the account signed in is the one Active Directory says the password was checked for. Without `netbios`, every sign-in name binds as `name@domain`.
@@ -187,7 +187,7 @@ Gates before a push:
 | dependencies | `cargo deny check` (advisories, licenses, bans, sources; `deny.toml`) |
 | mutation | `cargo mutants --in-diff <diff>` for the lines a change touches |
 
-CI (`.github/workflows/ci.yml`) runs format, lint, test, page scripts and dependencies on Linux, and lint and test on Windows where the host has a Windows runner (GitHub).
+CI (`.github/workflows/ci.yml`) runs format, lint, test, page scripts and dependencies on Linux, and lint and test on Windows where the host has a Windows runner (GitHub). The Windows job also runs the certificate-store test (`without_a_bundle_a_chain_windows_distrusts_is_refused`, ignored elsewhere): it adds a test root to LocalMachine\Root and its intermediate to LocalMachine\Disallowed, so it runs only on a disposable machine with `WEB_ACCESS_STORE_TEST=1`.
 
 ## Why not the obvious things
 
