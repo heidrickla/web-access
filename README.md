@@ -34,6 +34,10 @@ Design record: `docs/architecture.md`.
 
 The pages are dark by default; the button beside Sign out switches to a light theme, remembered per browser.
 
+| Sign in | Your servers | Opening a server |
+|---|---|---|
+| ![The sign-in page](docs/screenshots/sign-in.png) | ![The server list, grouped](docs/screenshots/servers.png) | ![The server sign-in dialog with Save credentials](docs/screenshots/connect.png) |
+
 ## Administering it
 
 `https://<proxy>/admin`, for the accounts listed in `admins` in `config.toml` and anyone they grant the administrator flag.
@@ -46,6 +50,10 @@ The pages are dark by default; the button beside Sign out switches to a light th
 | Activity | sign-ins, refusals, sessions opened, credential saves, every admin change; kept `audit_days` (400) |
 | Settings | how long a sign-in lasts (24 h) and when opening a server asks for the password again (under 18 h left; 0 never asks); the largest file sent or fetched (0, no limit). Kept in the database, so they move with an export |
 | Migration | this proxy's version and counts; recovery passphrase; unlock or reset the credential store; export, import, freeze; the directory service account's password and how its account checks last went; the file scanner and its last check |
+
+| Users | Servers |
+|---|---|
+| ![The Users tab with a user's server assignments](docs/screenshots/admin-users.png) | ![The Servers tab with the add form and CSV import](docs/screenshots/admin-servers.png) |
 
 A user signs in, but sees no servers until an administrator assigns them. Disabling the account in Active Directory stops sign-in; with a service account configured, it also ends that user's sessions at the next check. An account renamed in Active Directory keeps its servers and saved credentials: the proxy follows the account's SID to its row and renames it at the next sign-in.
 
