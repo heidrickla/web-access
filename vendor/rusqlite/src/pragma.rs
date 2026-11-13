@@ -3,7 +3,7 @@
 use std::ops::Deref;
 
 use crate::ffi;
-use crate::types::{ToSql, ToSqlOutput, ValueRef};
+use crate::types::{FromSql, ToSql, ToSqlOutput, ValueRef};
 use crate::{Connection, Result, Row};
 
 pub struct Sql {
@@ -15,18 +15,50 @@ impl Sql {
         Self { buf: String::new() }
     }
 
-    pub fn push_pragma(&mut self, schema_name: Option<&str>, pragma_name: &str) -> Result<()> {
+    pub fn push_pragma(
+        &mut self,
+        _conn: &Connection,
+        schema_name: Option<&str>,
+        pragma_name: &str,
+    ) -> Result<()> {
         self.push_keyword("PRAGMA")?;
         self.push_space();
         if let Some(schema_name) = schema_name {
             self.push_schema_name(schema_name);
             self.push_dot();
         }
-        if !pragma_name.is_empty() && is_identifier(pragma_name) {
-            self.buf.push_str(pragma_name);
-            Ok(())
-        } else {
-            Err(err!(ffi::SQLITE_MISUSE, "Invalid pragma \"{pragma_name}\""))
+        cfg_select! {
+            any(
+                feature = "bundled-sqlcipher",
+                feature = "bundled-sqlcipher-vendored-openssl",
+                not(feature = "extra_check")
+            ) => {
+                if !pragma_name.is_empty() && is_identifier(pragma_name) {
+                    self.buf.push_str(pragma_name);
+                    Ok(())
+                } else {
+                    Err(err!(ffi::SQLITE_MISUSE, "Invalid pragma \"{pragma_name}\""))
+                }
+            }
+            _ => {
+                const SQL: &str = "SELECT 1 FROM pragma_pragma_list WHERE name = ?";
+                let mut stmt = cfg_select! {
+                    feature = "cache" => {
+                        // no_fmt
+                        _conn.prepare_cached(SQL)
+                    }
+                    _ => {
+                        // no_fmt
+                        _conn.prepare(SQL)
+                    }
+                }?;
+                if stmt.exists([pragma_name])? {
+                    self.buf.push_str(pragma_name);
+                    Ok(())
+                } else {
+                    Err(err!(ffi::SQLITE_MISUSE, "Invalid pragma \"{pragma_name}\""))
+                }
+            }
         }
     }
 
@@ -139,6 +171,16 @@ impl Deref for Sql {
 
 impl Connection {
     /// Query the current value of `pragma_name`.
+    pub fn pragma_query_one<T: FromSql>(
+        &self,
+        schema_name: Option<&str>,
+        pragma_name: &str,
+    ) -> Result<T> {
+        let mut query = Sql::new();
+        query.push_pragma(self, schema_name, pragma_name)?;
+        self.one_column(&query, [])
+    }
+    /// Query the current value of `pragma_name`.
     ///
     /// Some pragmas will return multiple rows/values which cannot be retrieved
     /// with this method.
@@ -155,7 +197,7 @@ impl Connection {
         F: FnOnce(&Row<'_>) -> Result<T>,
     {
         let mut query = Sql::new();
-        query.push_pragma(schema_name, pragma_name)?;
+        query.push_pragma(self, schema_name, pragma_name)?;
         self.query_row(&query, [], f)
     }
 
@@ -173,7 +215,7 @@ impl Connection {
         F: FnMut(&Row<'_>) -> Result<()>,
     {
         let mut query = Sql::new();
-        query.push_pragma(schema_name, pragma_name)?;
+        query.push_pragma(self, schema_name, pragma_name)?;
         let mut stmt = self.prepare(&query)?;
         let mut rows = stmt.query([])?;
         while let Some(result_row) = rows.next()? {
@@ -204,7 +246,7 @@ impl Connection {
         V: ToSql,
     {
         let mut sql = Sql::new();
-        sql.push_pragma(schema_name, pragma_name)?;
+        sql.push_pragma(self, schema_name, pragma_name)?;
         // The argument may be either in parentheses
         // or it may be separated from the pragma name by an equal sign.
         // The two syntaxes yield identical results.
@@ -234,7 +276,7 @@ impl Connection {
         V: ToSql,
     {
         let mut sql = Sql::new();
-        sql.push_pragma(schema_name, pragma_name)?;
+        sql.push_pragma(self, schema_name, pragma_name)?;
         // The argument may be either in parentheses
         // or it may be separated from the pragma name by an equal sign.
         // The two syntaxes yield identical results.
@@ -258,7 +300,7 @@ impl Connection {
         V: ToSql,
     {
         let mut sql = Sql::new();
-        sql.push_pragma(schema_name, pragma_name)?;
+        sql.push_pragma(self, schema_name, pragma_name)?;
         // The argument may be either in parentheses
         // or it may be separated from the pragma name by an equal sign.
         // The two syntaxes yield identical results.
@@ -310,8 +352,7 @@ mod test {
     use wasm_bindgen_test::wasm_bindgen_test as test;
 
     use super::Sql;
-    use crate::pragma;
-    use crate::{Connection, Result};
+    use crate::{Connection, Result, pragma};
 
     #[test]
     #[cfg_attr(miri, ignore)]
@@ -444,6 +485,27 @@ mod test {
     fn locking_mode() -> Result<()> {
         let db = Connection::open_in_memory()?;
         db.pragma_update(None, "locking_mode", "exclusive")?;
+        Ok(())
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    #[cfg(all(
+        not(feature = "bundled-sqlcipher"),
+        not(feature = "bundled-sqlcipher-vendored-openssl"),
+        feature = "extra_check"
+    ))]
+    fn invalid_pragma() -> Result<()> {
+        use crate::{error::error_from_sqlite_code, ffi};
+        let db = Connection::open_in_memory()?;
+        let err = db.pragma_update(None, "boom", "1").unwrap_err();
+        assert_eq!(
+            err,
+            error_from_sqlite_code(
+                ffi::SQLITE_MISUSE,
+                Some("Invalid pragma \"boom\"".to_owned())
+            )
+        );
         Ok(())
     }
 }
