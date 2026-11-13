@@ -385,6 +385,7 @@ pub fn router(app: Shared) -> Router {
         .route("/api/logout", post(logout))
         .route("/api/me", get(me))
         .route("/api/me/servers", get(my_servers))
+        .route("/api/me/servers/{id}/wake", post(wake_server))
         .route("/api/me/notices", get(my_notices))
         .route("/api/connect", post(connect))
         .route(
@@ -414,6 +415,8 @@ pub fn router(app: Shared) -> Router {
 /// Each re-checks its caller under its own hold.
 pub const SELF_GATED_ROUTES: &[(&str, &str)] = &[
     ("POST", "/api/login"),
+    // Waking a server waits up to a minute and a half for it to answer.
+    ("POST", "/api/me/servers/"),
     ("POST", SSO_POST),
     ("POST", "/api/admin/users"),
     ("POST", "/api/admin/settings/directory-password"),
@@ -460,16 +463,8 @@ async fn gate_requests(State(app): State<Shared>, req: Request, next: Next) -> R
     let req = Request::from_parts(parts, Body::from(bytes));
     let _shared = app.gate.read().await;
     if needs_instance(req.method(), req.uri().path()) {
-        let current = app.instance();
-        let sent = req
-            .headers()
-            .get(INSTANCE_HEADER)
-            .and_then(|v| v.to_str().ok());
-        if current.is_empty() || sent != Some(current.as_str()) {
-            let mut res = ApiError::conflict(
-                "this proxy's data changed after the page was loaded; reload the page",
-            )
-            .into_response();
+        if let Err(e) = same_instance(&app, req.headers()) {
+            let mut res = e.into_response();
             stamp_instance(&app, &mut res);
             return res;
         }
@@ -481,6 +476,19 @@ async fn gate_requests(State(app): State<Shared>, req: Request, next: Next) -> R
 
 /// Carried by every response, and by every change a page sends.
 pub const INSTANCE_HEADER: &str = "x-data-instance";
+
+/// The request carries the instance of the database as it is now. Called with the gate held.
+fn same_instance(app: &App, headers: &HeaderMap) -> ApiResult<()> {
+    let current = app.instance();
+    let sent = headers.get(INSTANCE_HEADER).and_then(|v| v.to_str().ok());
+    if current.is_empty() || sent != Some(current.as_str()) {
+        Err(ApiError::conflict(
+            "this proxy's data changed after the page was loaded; reload the page",
+        ))
+    } else {
+        Ok(())
+    }
+}
 
 /// Changes name rows by id, and ids are only meaningful in the database the page loaded them
 /// from. Sign-out names nothing, and the migration routes are what change the database.
@@ -1063,6 +1071,8 @@ struct ListedServerJson {
     host: String,
     /// Filled into the server sign-in.
     domain: Option<String>,
+    /// Woken before a connection. The MAC address itself stays on the admin pages.
+    wake: bool,
     saved: bool,
     connected: bool,
     reconnect: bool,
@@ -1089,6 +1099,7 @@ async fn my_servers(
             name: s.name.clone(),
             host: s.host.clone(),
             domain: s.domain.clone(),
+            wake: s.wake.is_some(),
             saved: saved.contains(&s.id),
             connected: connected.contains(&s.id),
             reconnect: recent.contains_key(&s.id) && !connected.contains(&s.id),
@@ -1102,6 +1113,91 @@ async fn my_servers(
         }
     }
     Ok(Json(json!({ "groups": groups })))
+}
+
+/// Wake a server that sleeps: probe its port, and if nothing answers, send the magic packet and
+/// wait for it to. Self-gated: the wait would otherwise hold up an import, and every request queued
+/// behind that import, for as long as it lasts. The checks a gated route gets are made here, under
+/// the gate, and the wait runs without it.
+async fn wake_server(
+    State(app): State<Shared>,
+    current: CurrentUser,
+    Path(server_id): Path<i64>,
+    headers: HeaderMap,
+) -> ApiResult<Json<serde_json::Value>> {
+    let (user, server, generation) = {
+        let _shared = app.gate.read().await;
+        same_instance(&app, &headers)?;
+        let user = session_of(&app, &current.token_hash)?;
+        let server = policy::resolve(&app.store, user.id, &server_id.to_string())?;
+        (user, server, app.generation())
+    };
+    let Some(wake) = server.wake else {
+        return Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            format!("{} has no MAC address to wake it by", server.name),
+        ));
+    };
+    let target = crate::wake::Target {
+        host: server.host.clone(),
+        port: server.port,
+        wake,
+    };
+    let work = {
+        let app = Arc::clone(&app);
+        async move {
+            let result = crate::wake::wake(&target, app.wakes.plan()).await;
+            record_wake(
+                &app,
+                generation,
+                &user.username,
+                &server.name,
+                &target,
+                &result,
+            )
+            .await;
+            result
+        }
+    };
+    let outcome = app
+        .wakes
+        .join_or_start((generation, server_id), work)
+        .await
+        .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, e))?;
+    Ok(Json(
+        json!({ "state": outcome.state(), "secs": outcome.secs() }),
+    ))
+}
+
+/// The log line for every wake; an Activity entry for one that sent packets, in the database it
+/// was asked of.
+async fn record_wake(
+    app: &App,
+    generation: u64,
+    username: &str,
+    server: &str,
+    target: &crate::wake::Target,
+    result: &crate::wake::WakeResult,
+) {
+    let to = target.wake.destination(app.wakes.plan().port);
+    let outcome = match result {
+        Ok(o) => *o,
+        Err(e) => {
+            tracing::warn!(user = %username, %server, mac = %target.wake.mac, %to, error = %e, "wake failed");
+            return;
+        }
+    };
+    tracing::info!(
+        user = %username, %server, host = %target.host, mac = %target.wake.mac, %to,
+        state = outcome.state(), secs = outcome.secs(), "wake"
+    );
+    if outcome.sent_packets() {
+        let _shared = app.gate.read().await;
+        if app.generation() == generation {
+            app.store
+                .audit(username, "server.wake", &format!("{server}: {outcome}"));
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -1328,6 +1424,7 @@ pub mod tests {
     use super::*;
     use crate::config::Config;
     use crate::directory::Directory;
+    use crate::store::ServerSpec;
     use crate::vault::KeyFile;
     use tower::ServiceExt;
 
@@ -1487,15 +1584,18 @@ pub mod tests {
         let g = app.store.group_create("Historians").unwrap();
         let a = app
             .store
-            .server_create("hist-01", "hist-01.example", 3389, Some(g), None)
+            .server_create(&ServerSpec {
+                group_id: Some(g),
+                ..ServerSpec::new("hist-01", "hist-01.example")
+            })
             .unwrap();
         let _b = app
             .store
-            .server_create("dc-01", "dc-01.example", 3389, None, None)
+            .server_create(&ServerSpec::new("dc-01", "dc-01.example"))
             .unwrap();
         let c = app
             .store
-            .server_create("eng-01", "eng-01.example", 3389, None, None)
+            .server_create(&ServerSpec::new("eng-01", "eng-01.example"))
             .unwrap();
         app.store.set_assignments(uid, &[a, c]).unwrap();
         let (s, v) = call(&app, "GET", "/api/me/servers", Some(&cookie), None).await;
@@ -1514,7 +1614,7 @@ pub mod tests {
         let (_, cookie) = signed_in(&app, "jdoe");
         let other = app
             .store
-            .server_create("dc-01", "dc-01.example", 3389, None, None)
+            .server_create(&ServerSpec::new("dc-01", "dc-01.example"))
             .unwrap();
         let (s1, v1) = call(
             &app,
@@ -1542,7 +1642,7 @@ pub mod tests {
         let (uid, cookie) = signed_in(&app, "jdoe");
         let a = app
             .store
-            .server_create("hist-01", "hist-01.example", 3389, None, None)
+            .server_create(&ServerSpec::new("hist-01", "hist-01.example"))
             .unwrap();
         app.store.set_assignments(uid, &[a]).unwrap();
         let cred = json!({"username": "ops", "domain": "PLANT", "password": "p@ss"});
@@ -1613,7 +1713,7 @@ pub mod tests {
         let (uid, cookie) = signed_in(&app, "jdoe");
         let a = app
             .store
-            .server_create("hist-01", "h", 3389, None, None)
+            .server_create(&ServerSpec::new("hist-01", "h"))
             .unwrap();
         app.store.set_assignments(uid, &[a]).unwrap();
         app.vault
@@ -1906,7 +2006,7 @@ pub mod tests {
         let first = finish_directory(&app, &account("jsmith", "S-1-5-21-7")).unwrap();
         let server = app
             .store
-            .server_create("hist-01", "h", 3389, None, None)
+            .server_create(&ServerSpec::new("hist-01", "h"))
             .unwrap();
         app.store.set_assignments(first.id, &[server]).unwrap();
 
@@ -2386,5 +2486,263 @@ pub mod tests {
         assert!(!same_origin(&h));
         h.remove(header::ORIGIN);
         assert!(!same_origin(&h));
+    }
+
+    // ---- waking a server ------------------------------------------------------------------------
+
+    use crate::wake::{magic_packet, Mac, Plan, Wake, Wakes};
+    use std::time::Duration;
+    use tokio::net::UdpSocket;
+
+    /// Packets go to `udp` on this host; the probes and the wait are short.
+    fn quick(udp: u16, give_up: Duration) -> Plan {
+        Plan {
+            probe_timeout: Duration::from_millis(300),
+            probe_every: Duration::from_millis(100),
+            give_up,
+            packets: 3,
+            packet_every: Duration::from_millis(50),
+            port: udp,
+        }
+    }
+
+    fn test_app_waking(plan: Plan) -> Shared {
+        let mut app = build_app([9; 32], "testhost", "", true, "");
+        app.wakes = Wakes::new(plan);
+        Arc::new(app)
+    }
+
+    const MAC: &str = "02:00:5e:10:20:30";
+
+    /// A server on this host's `rdp` port, woken by packets to 127.0.0.1, assigned to `uid`.
+    fn waking_server(app: &App, uid: i64, rdp: u16, mac: Option<&str>) -> i64 {
+        let spec = ServerSpec {
+            port: rdp,
+            wake: mac.map(|m| Wake::parse(m, "127.0.0.1").unwrap().unwrap()),
+            ..ServerSpec::new("ws-01", "127.0.0.1")
+        };
+        let id = app.store.server_create(&spec).unwrap();
+        app.store.set_assignments(uid, &[id]).unwrap();
+        id
+    }
+
+    /// A port nothing listens on, until a test binds it again.
+    fn closed_port() -> u16 {
+        std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port()
+    }
+
+    async fn packet_sink() -> (UdpSocket, u16) {
+        let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let port = udp.local_addr().unwrap().port();
+        (udp, port)
+    }
+
+    /// Every datagram that arrives until `quiet` passes without one.
+    async fn received(udp: &UdpSocket, quiet: Duration) -> Vec<Vec<u8>> {
+        let mut got = Vec::new();
+        let mut buf = [0u8; 512];
+        while let Ok(Ok(n)) = tokio::time::timeout(quiet, udp.recv(&mut buf)).await {
+            got.push(buf[..n].to_vec());
+        }
+        got
+    }
+
+    fn wake_entries(app: &App) -> Vec<String> {
+        app.store
+            .audit_list(50, None)
+            .unwrap()
+            .into_iter()
+            .filter(|r| r.action == "server.wake")
+            .map(|r| r.detail)
+            .collect()
+    }
+
+    fn wake_path(id: i64) -> String {
+        format!("/api/me/servers/{id}/wake")
+    }
+
+    #[tokio::test]
+    async fn waking_an_unassigned_or_unknown_server_answers_as_connect_does() {
+        let (_udp, port) = packet_sink().await;
+        let app = test_app_waking(quick(port, Duration::from_secs(1)));
+        let (_, cookie) = signed_in(&app, "jdoe");
+        let (other, _) = signed_in(&app, "asmith");
+        let theirs = waking_server(&app, other, closed_port(), Some(MAC));
+        for id in [theirs, 9999] {
+            let woken = call(&app, "POST", &wake_path(id), Some(&cookie), None).await;
+            let connected = call(
+                &app,
+                "POST",
+                "/api/connect",
+                Some(&cookie),
+                Some(json!({ "server": id })),
+            )
+            .await;
+            assert_eq!(woken.0, StatusCode::NOT_FOUND);
+            assert_eq!(woken, connected, "server {id}");
+        }
+    }
+
+    #[tokio::test]
+    async fn waking_takes_the_session_origin_and_instance_guards() {
+        let (_udp, port) = packet_sink().await;
+        let app = test_app_waking(quick(port, Duration::from_secs(1)));
+        let (uid, cookie) = signed_in(&app, "jdoe");
+        let id = waking_server(&app, uid, closed_port(), Some(MAC));
+        let send = |origin: &str, instance: Option<String>, cookie: Option<&str>| {
+            let mut b = Request::builder()
+                .method("POST")
+                .uri(wake_path(id))
+                .header(header::HOST, "proxy.test")
+                .header(header::ORIGIN, origin);
+            if let Some(i) = instance {
+                b = b.header(INSTANCE_HEADER, i);
+            }
+            if let Some(c) = cookie {
+                b = b.header(header::COOKIE, c);
+            }
+            router(Arc::clone(&app)).oneshot(b.body(Body::empty()).unwrap())
+        };
+        let res = send("https://proxy.test", Some(app.instance()), None)
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+        let res = send("https://evil.test", Some(app.instance()), Some(&cookie))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+        let res = send("https://proxy.test", None, Some(&cookie))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::CONFLICT);
+        let res = send(
+            "https://proxy.test",
+            Some("an-old-page".into()),
+            Some(&cookie),
+        )
+        .await
+        .unwrap();
+        assert_eq!(res.status(), StatusCode::CONFLICT);
+        assert!(wake_entries(&app).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_server_without_a_mac_address_is_not_woken() {
+        let (udp, port) = packet_sink().await;
+        let app = test_app_waking(quick(port, Duration::from_secs(1)));
+        let (uid, cookie) = signed_in(&app, "jdoe");
+        let id = waking_server(&app, uid, closed_port(), None);
+        let (s, v) = call(&app, "POST", &wake_path(id), Some(&cookie), None).await;
+        assert_eq!(s, StatusCode::NOT_FOUND);
+        assert_eq!(v["error"], "ws-01 has no MAC address to wake it by");
+        assert!(received(&udp, Duration::from_millis(200)).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_awake_server_answers_at_once_and_is_sent_nothing() {
+        let (udp, port) = packet_sink().await;
+        let app = test_app_waking(quick(port, Duration::from_secs(5)));
+        let (uid, cookie) = signed_in(&app, "jdoe");
+        let rdp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let id = waking_server(&app, uid, rdp.local_addr().unwrap().port(), Some(MAC));
+        let (s, v) = call(&app, "POST", &wake_path(id), Some(&cookie), None).await;
+        assert_eq!(
+            (s, v),
+            (StatusCode::OK, json!({"state": "awake", "secs": 0}))
+        );
+        assert!(received(&udp, Duration::from_millis(300)).await.is_empty());
+        assert!(wake_entries(&app).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_sleeping_server_is_sent_the_magic_packet_and_reported_woken_once_it_answers() {
+        let (udp, port) = packet_sink().await;
+        let app = test_app_waking(quick(port, Duration::from_secs(20)));
+        let (uid, cookie) = signed_in(&app, "jdoe");
+        let rdp = closed_port();
+        let id = waking_server(&app, uid, rdp, Some(MAC));
+        // The server wakes when the first packet reaches it: its port starts listening.
+        let server = tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            let n = udp.recv(&mut buf).await.unwrap();
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1", rdp))
+                .await
+                .unwrap();
+            (buf[..n].to_vec(), listener)
+        });
+        let (s, v) = call(&app, "POST", &wake_path(id), Some(&cookie), None).await;
+        let (first, _listener) = server.await.unwrap();
+        assert_eq!(first, magic_packet(&Mac::parse(MAC).unwrap()).to_vec());
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(v["state"], "woke", "{v}");
+        assert!(v["secs"].as_u64().unwrap() < 20, "{v}");
+        let entries = wake_entries(&app);
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert!(entries[0].starts_with("ws-01: woke after "), "{entries:?}");
+    }
+
+    #[tokio::test]
+    async fn a_server_that_never_answers_is_reported_once_the_wait_runs_out() {
+        let (udp, port) = packet_sink().await;
+        let app = test_app_waking(quick(port, Duration::from_millis(800)));
+        let (uid, cookie) = signed_in(&app, "jdoe");
+        let id = waking_server(&app, uid, closed_port(), Some(MAC));
+        let started = std::time::Instant::now();
+        let (s, v) = call(&app, "POST", &wake_path(id), Some(&cookie), None).await;
+        assert_eq!(
+            (s, v),
+            (StatusCode::OK, json!({"state": "no_answer", "secs": 0}))
+        );
+        assert!(started.elapsed() >= Duration::from_millis(800));
+        let packets = received(&udp, Duration::from_millis(300)).await;
+        assert_eq!(packets.len(), 3);
+        assert!(packets.iter().all(|p| p.len() == 102));
+        assert_eq!(wake_entries(&app), ["ws-01: did not answer after 0 s"]);
+    }
+
+    #[tokio::test]
+    async fn requests_for_a_server_being_woken_join_that_wake() {
+        let (udp, port) = packet_sink().await;
+        let app = test_app_waking(quick(port, Duration::from_millis(800)));
+        let (uid, cookie) = signed_in(&app, "jdoe");
+        let id = waking_server(&app, uid, closed_port(), Some(MAC));
+        let path = wake_path(id);
+        let (a, b) = tokio::join!(
+            call(&app, "POST", &path, Some(&cookie), None),
+            call(&app, "POST", &path, Some(&cookie), None),
+        );
+        for (s, v) in [a, b] {
+            assert_eq!(
+                (s, v["state"].clone()),
+                (StatusCode::OK, json!("no_answer"))
+            );
+        }
+        assert_eq!(received(&udp, Duration::from_millis(300)).await.len(), 3);
+        assert_eq!(wake_entries(&app).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_wake_waits_without_holding_up_an_import() {
+        let (udp, port) = packet_sink().await;
+        let app = test_app_waking(quick(port, Duration::from_secs(3)));
+        let (uid, cookie) = signed_in(&app, "jdoe");
+        let id = waking_server(&app, uid, closed_port(), Some(MAC));
+        let waking = {
+            let app = Arc::clone(&app);
+            tokio::spawn(
+                async move { call(&app, "POST", &wake_path(id), Some(&cookie), None).await },
+            )
+        };
+        // The first packet is out: the wake has passed its checks and is waiting.
+        let mut buf = [0u8; 512];
+        udp.recv(&mut buf).await.unwrap();
+        let import = tokio::time::timeout(Duration::from_secs(1), app.gate.write()).await;
+        assert!(import.is_ok(), "an import waited on a wake");
+        drop(import);
+        assert_eq!(waking.await.unwrap().1["state"], "no_answer");
     }
 }

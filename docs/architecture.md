@@ -73,6 +73,7 @@ The proxy decides who may reach which server, and relays. It decodes RDP only as
 | Resolve by name, not by address | settled (Lewis, 2026-09-23) |
 | Verify the target's certificate against an internal CA | per deployment: `tls.verify`, which has no default, and is coupled to the row above |
 | Session recording | outside the proxy: the proxy reads only the clipboard channel, so recording comes from the target or from a gateway that decodes all of RDP |
+| Wake-on-LAN: a server with a MAC address is probed when it is opened and, when its port does not answer, sent the magic packet from the proxy, which waits for the port before the browser connects | settled (Lewis, 2026-11-13); see Wake-on-LAN below |
 | Files crossing the clipboard channel are scanned on the proxy, inline and enforced, by the anti-malware product registered with Windows through AMSI (Trellix, Defender); only a clean verdict passes | settled (Lewis, 2026-09-30); see File scanning below |
 
 ### Resolving by name puts DNS in the trust chain
@@ -163,6 +164,18 @@ At most four password hashes run at once (64 MiB each). A local account that fai
 The HTTPS certificate is served through a resolver whose key pair is replaced when the certificate or key file changes (checked every minute). A pair that does not load is refused and the previous one kept.
 
 When the target cannot be reached, the proxy answers the RDCleanPath request with the Windows socket error (`WSAECONNREFUSED`, `WSAETIMEDOUT`, `WSAHOST_NOT_FOUND` and so on); when the target's certificate is refused, with the TLS alert (48 unknown CA, 45 expired, 44 revoked, 42 otherwise). The page names both, so an unreachable server does not read as a wrong password.
+
+### Wake-on-LAN
+
+| Rule | Why |
+|---|---|
+| `POST /api/me/servers/{id}/wake` is authorized exactly as `/api/connect`: the session, a same-origin `Origin`, the data instance and the assignment, with the same answer for a server that is not the user's as for one that does not exist | waking reaches a host on the user's behalf, so it is the same control as connecting |
+| The route takes the gate itself: its checks run under a shared hold, and the wait of up to 90 s runs without it | a request holding the gate that long would hold up an import, and every request queued behind it |
+| One wake per server at a time; a request for a server being woken waits for that wake's answer. The wake runs in a task of its own | a second click, or a second user, sends no second burst, and a request that goes away ends nothing for the others |
+| The probe resolves the host by the one-address rule of a connection | the machine probed is the machine connected to |
+| The packet goes to the wake address an administrator set, else 255.255.255.255, port 9, with `SO_BROADCAST` | the magic packet is a layer-2 broadcast; the proxy needs an interface in the target's subnet or a router forwarding directed broadcasts to it |
+| A user's server list says only whether a server is woken | the MAC address and wake address stay on the admin pages |
+| The Activity entry is written only in the database the wake was asked of | as for any work that left the gate |
 
 ### Where saved credentials live
 

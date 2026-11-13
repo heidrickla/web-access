@@ -481,7 +481,7 @@ function renderServers() {
   let shown = 0;
   let hidden = 0;
   for (const s of [...serverList].sort((a, b) => a.name.localeCompare(b.name))) {
-    if (q && !(s.name + ' ' + s.host + ' ' + groupName(s.group_id) + ' ' + (s.domain || '')).toLowerCase().includes(q)) continue;
+    if (q && !(s.name + ' ' + s.host + ' ' + groupName(s.group_id) + ' ' + (s.domain || '') + ' ' + (s.mac || '')).toLowerCase().includes(q)) continue;
     if (shown >= MAX_ROWS) {
       hidden++;
       continue;
@@ -493,12 +493,13 @@ function renderServers() {
       el('td', { class: 'num', text: String(s.port) }),
       el('td', { text: groupName(s.group_id) }),
       el('td', { text: s.domain || '' }),
+      el('td', { text: s.mac ? s.mac + (s.wake_address ? ' at ' + s.wake_address : '') : '' }),
       el('td', { class: 'num', text: String(s.assigned) }),
       el('td', { class: 'actions' },
         el('button', { class: 'ghost', text: 'Edit', onclick: () => editServer(s) }),
         el('button', { class: 'danger', text: 'Delete', onclick: () => deleteServer(s) }))));
   }
-  moreRow(body, hidden, 7);
+  moreRow(body, hidden, 8);
 }
 
 $('server-filter').addEventListener('input', debounced(renderServers));
@@ -511,6 +512,8 @@ function editServer(s) {
   $('sf-port').value = s.port;
   $('sf-group').value = s.group_id === null ? '' : String(s.group_id);
   $('sf-domain').value = s.domain || '';
+  $('sf-mac').value = s.mac || '';
+  $('sf-wake').value = s.wake_address || '';
   $('sf-go').textContent = 'Save changes';
   $('sf-cancel').hidden = false;
   $('sf-name').focus();
@@ -535,6 +538,8 @@ $('server-form').addEventListener('submit', async ev => {
     port: Number($('sf-port').value) || 3389,
     group_id: $('sf-group').value ? Number($('sf-group').value) : null,
     domain: $('sf-domain').value,
+    mac: $('sf-mac').value,
+    wake_address: $('sf-wake').value,
   };
   try {
     if (editing) await api('PATCH', `/api/admin/servers/${editing}`, body);

@@ -86,12 +86,16 @@
           </div>
           <label>Default domain <span class="hint">optional, filled into the server sign-in</span><input id="sf-domain" autocomplete="off" autocapitalize="none" spellcheck="false"></label>
           <div class="form-row">
+            <label>MAC address <span class="hint">optional, to wake it before a connection</span><input id="sf-mac" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="aa:bb:cc:dd:ee:ff"></label>
+            <label>Wake address <span class="hint">optional, the subnet's broadcast</span><input id="sf-wake" autocomplete="off" spellcheck="false" placeholder="255.255.255.255"></label>
+          </div>
+          <div class="form-row">
             <button type="submit" class="primary" id="sf-go">Add server</button>
             <button type="button" class="ghost" id="sf-cancel" hidden>Cancel edit</button>
           </div>
         </form>
         <h3>Import from CSV</h3>
-        <p class="note">One server per line: <code>name,host,port,group,domain</code>. Everything after the host is optional. A server whose name already exists is updated: a column left out keeps what it has, and an empty group or domain clears it. Nothing is imported unless every line is valid.</p>
+        <p class="note">One server per line: <code>name,host,port,group,domain,mac,wake_address</code>. Everything after the host is optional. A server whose name already exists is updated: a column left out keeps what it has, and an empty group, domain or MAC clears it; an empty MAC clears the wake address too. Nothing is imported unless every line is valid.</p>
         <div class="stack">
           <input id="csv-file" type="file" accept=".csv,text/csv,text/plain">
           <textarea id="csv-text" rows="6" spellcheck="false" placeholder="hist-01,hist-01.plant.example,3389,Historians,PLANT"></textarea>
@@ -103,7 +107,7 @@
         <h2>Servers</h2>
         <input id="server-filter" type="search" placeholder="Filter servers" aria-label="Filter servers" autocomplete="off">
         <table class="grid" id="server-table">
-          <thead><tr><th>Name</th><th>Host</th><th>Port</th><th>Group</th><th>Domain</th><th>Users</th><th></th></tr></thead>
+          <thead><tr><th>Name</th><th>Host</th><th>Port</th><th>Group</th><th>Domain</th><th>Wake</th><th>Users</th><th></th></tr></thead>
           <tbody></tbody>
         </table>
       </div>

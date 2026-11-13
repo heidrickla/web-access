@@ -9,7 +9,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub const SCHEMA_VERSION: i64 = 6;
+use crate::wake::Wake;
+
+pub const SCHEMA_VERSION: i64 = 7;
 
 /// v2: local accounts. A user row with a password hash signs in against it, never the directory.
 const SCHEMA_V2: &str = "ALTER TABLE users ADD COLUMN local_hash TEXT;";
@@ -79,6 +81,12 @@ ALTER TABLE server_groups_v5 RENAME TO server_groups;
 
 /// v6: the domain the server sign-in starts with, set once per server by an administrator.
 const SCHEMA_V6: &str = "ALTER TABLE servers ADD COLUMN domain TEXT;";
+
+/// v7: Wake-on-LAN, the server's MAC address and where its magic packet is sent.
+const SCHEMA_V7: &str = "
+ALTER TABLE servers ADD COLUMN mac TEXT;
+ALTER TABLE servers ADD COLUMN wake_address TEXT;
+";
 
 const SCHEMA_V1: &str = "
 CREATE TABLE meta (
@@ -210,6 +218,34 @@ pub struct Server {
     pub group_id: Option<i64>,
     /// Filled into the server sign-in; the user can change it.
     pub domain: Option<String>,
+    /// Set when the server is woken by a magic packet before a connection.
+    pub wake: Option<Wake>,
+}
+
+/// What an administrator sets on a server: everything but its id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServerSpec {
+    pub name: String,
+    pub host: String,
+    pub port: u16,
+    pub group_id: Option<i64>,
+    pub domain: Option<String>,
+    pub wake: Option<Wake>,
+}
+
+#[cfg(test)]
+impl ServerSpec {
+    /// Port 3389, no group, no domain, no wake.
+    pub fn new(name: &str, host: &str) -> Self {
+        Self {
+            name: name.into(),
+            host: host.into(),
+            port: 3389,
+            group_id: None,
+            domain: None,
+            wake: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -262,6 +298,8 @@ pub struct ImportRow {
     pub group: Option<Option<String>>,
     /// The same for the default domain: absent keeps it, an empty cell clears it.
     pub domain: Option<Option<String>>,
+    /// The same for the MAC address and wake address together.
+    pub wake: Option<Option<Wake>>,
 }
 
 pub struct Store {
@@ -361,6 +399,11 @@ pub fn migrate(conn: &Connection) -> Result<()> {
             "BEGIN; {SCHEMA_V6} PRAGMA user_version = 6; COMMIT;"
         ))?;
     }
+    if found < 7 {
+        conn.execute_batch(&format!(
+            "BEGIN; {SCHEMA_V7} PRAGMA user_version = 7; COMMIT;"
+        ))?;
+    }
     Ok(())
 }
 
@@ -382,6 +425,16 @@ fn user_from(r: &rusqlite::Row<'_>) -> rusqlite::Result<User> {
 const USER_COLS: &str = "u.id, u.username, u.display_name, u.sid, u.is_admin, u.sid_mismatch, u.created, u.last_login, u.local_hash IS NOT NULL, u.incarnation";
 
 fn server_from(r: &rusqlite::Row<'_>) -> rusqlite::Result<Server> {
+    let mac: Option<String> = r.get(6)?;
+    let address: Option<String> = r.get(7)?;
+    // Written only from a parsed `Wake`, so a value that does not parse again is a damaged row.
+    let wake = Wake::parse(
+        mac.as_deref().unwrap_or(""),
+        address.as_deref().unwrap_or(""),
+    )
+    .map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(6, rusqlite::types::Type::Text, e.into())
+    })?;
     Ok(Server {
         id: r.get(0)?,
         name: r.get(1)?,
@@ -389,12 +442,22 @@ fn server_from(r: &rusqlite::Row<'_>) -> rusqlite::Result<Server> {
         port: r.get::<_, i64>(3)? as u16,
         group_id: r.get(4)?,
         domain: r.get(5)?,
+        wake,
     })
 }
 
-const SERVER_COLS: &str = "s.id, s.name, s.host, s.port, s.group_id, s.domain";
+const SERVER_COLS: &str =
+    "s.id, s.name, s.host, s.port, s.group_id, s.domain, s.mac, s.wake_address";
 /// The first column after `SERVER_COLS`.
-const AFTER_SERVER: usize = 6;
+const AFTER_SERVER: usize = 8;
+
+/// The `mac` and `wake_address` columns for a wake setting.
+fn wake_columns(wake: Option<&Wake>) -> (Option<String>, Option<String>) {
+    match wake {
+        None => (None, None),
+        Some(w) => (Some(w.mac.to_string()), w.address.map(|a| a.to_string())),
+    }
+}
 
 impl Store {
     pub fn open(path: &Path) -> Result<Self> {
@@ -870,40 +933,46 @@ impl Store {
             .optional()?)
     }
 
-    pub fn server_create(
-        &self,
-        name: &str,
-        host: &str,
-        port: u16,
-        group_id: Option<i64>,
-        domain: Option<&str>,
-    ) -> Result<i64> {
+    pub fn server_create(&self, spec: &ServerSpec) -> Result<i64> {
         let c = self.c();
-        name_free(&c, name, None)?;
-        group_exists(&c, group_id)?;
+        name_free(&c, &spec.name, None)?;
+        group_exists(&c, spec.group_id)?;
+        let (mac, wake_address) = wake_columns(spec.wake.as_ref());
         c.execute(
-            "INSERT INTO servers (name, host, port, group_id, domain) VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![name, host, port as i64, group_id, domain],
+            "INSERT INTO servers (name, host, port, group_id, domain, mac, wake_address)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                spec.name,
+                spec.host,
+                spec.port as i64,
+                spec.group_id,
+                spec.domain,
+                mac,
+                wake_address
+            ],
         )?;
         Ok(c.last_insert_rowid())
     }
 
-    pub fn server_update(
-        &self,
-        id: i64,
-        name: &str,
-        host: &str,
-        port: u16,
-        group_id: Option<i64>,
-        domain: Option<&str>,
-    ) -> Result<()> {
+    pub fn server_update(&self, id: i64, spec: &ServerSpec) -> Result<()> {
         let c = self.c();
-        name_free(&c, name, Some(id))?;
-        group_exists(&c, group_id)?;
+        name_free(&c, &spec.name, Some(id))?;
+        group_exists(&c, spec.group_id)?;
+        let (mac, wake_address) = wake_columns(spec.wake.as_ref());
         let n = c.execute(
-            "UPDATE servers SET name = ?2, host = ?3, port = ?4, group_id = ?5, domain = ?6
+            "UPDATE servers SET name = ?2, host = ?3, port = ?4, group_id = ?5, domain = ?6,
+                                mac = ?7, wake_address = ?8
              WHERE id = ?1",
-            params![id, name, host, port as i64, group_id, domain],
+            params![
+                id,
+                spec.name,
+                spec.host,
+                spec.port as i64,
+                spec.group_id,
+                spec.domain,
+                mac,
+                wake_address
+            ],
         )?;
         if n == 0 {
             return Err(StoreError::NotFound);
@@ -948,12 +1017,15 @@ impl Store {
                     r.get(0)
                 })
                 .optional()?;
+            let (mac, wake_address) = wake_columns(row.wake.flatten().as_ref());
             match existing {
                 Some(id) => {
                     tx.execute(
                         "UPDATE servers SET host = ?2, port = COALESCE(?3, port),
                            group_id = CASE WHEN ?5 THEN ?4 ELSE group_id END,
-                           domain = CASE WHEN ?7 THEN ?6 ELSE domain END
+                           domain = CASE WHEN ?7 THEN ?6 ELSE domain END,
+                           mac = CASE WHEN ?10 THEN ?8 ELSE mac END,
+                           wake_address = CASE WHEN ?10 THEN ?9 ELSE wake_address END
                          WHERE id = ?1",
                         params![
                             id,
@@ -962,21 +1034,26 @@ impl Store {
                             group_id,
                             row.group.is_some(),
                             row.domain.clone().flatten(),
-                            row.domain.is_some()
+                            row.domain.is_some(),
+                            mac,
+                            wake_address,
+                            row.wake.is_some()
                         ],
                     )?;
                     updated += 1;
                 }
                 None => {
                     tx.execute(
-                        "INSERT INTO servers (name, host, port, group_id, domain)
-                         VALUES (?1, ?2, ?3, ?4, ?5)",
+                        "INSERT INTO servers (name, host, port, group_id, domain, mac, wake_address)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
                         params![
                             row.name,
                             row.host,
                             i64::from(row.port.unwrap_or(3389)),
                             group_id,
-                            row.domain.clone().flatten()
+                            row.domain.clone().flatten(),
+                            mac,
+                            wake_address
                         ],
                     )?;
                     created += 1;
@@ -1514,10 +1591,10 @@ mod tests {
         let s = store();
         let u = s.user_create("jdoe", None).unwrap();
         let a = s
-            .server_create("hist-01", "hist-01.example", 3389, None, None)
+            .server_create(&ServerSpec::new("hist-01", "hist-01.example"))
             .unwrap();
         let b = s
-            .server_create("eng-02", "eng-02.example", 3389, None, None)
+            .server_create(&ServerSpec::new("eng-02", "eng-02.example"))
             .unwrap();
         assert_eq!(s.set_assignments(u, &[a, b]).unwrap(), (2, 0));
         assert_eq!(s.set_assignments(u, &[b]).unwrap(), (0, 1));
@@ -1537,7 +1614,7 @@ mod tests {
     fn removing_an_assignment_removes_its_saved_credential() {
         let s = store();
         let u = s.user_create("jdoe", None).unwrap();
-        let a = s.server_create("hist-01", "h", 3389, None, None).unwrap();
+        let a = s.server_create(&ServerSpec::new("hist-01", "h")).unwrap();
         s.set_assignments(u, &[a]).unwrap();
         let cred = StoredCredential {
             username: "x".into(),
@@ -1555,7 +1632,10 @@ mod tests {
         let s = store();
         let g = s.group_create("Historians").unwrap();
         let sv = s
-            .server_create("hist-01", "h", 3389, Some(g), None)
+            .server_create(&ServerSpec {
+                group_id: Some(g),
+                ..ServerSpec::new("hist-01", "h")
+            })
             .unwrap();
         assert!(matches!(s.group_delete(g), Err(StoreError::Conflict(_))));
         s.server_delete(sv).unwrap();
@@ -1565,9 +1645,9 @@ mod tests {
     #[test]
     fn server_names_are_unique_regardless_of_case() {
         let s = store();
-        s.server_create("Hist-01", "h", 3389, None, None).unwrap();
+        s.server_create(&ServerSpec::new("Hist-01", "h")).unwrap();
         assert!(matches!(
-            s.server_create("hist-01", "h2", 3389, None, None),
+            s.server_create(&ServerSpec::new("hist-01", "h2")),
             Err(StoreError::Conflict(_))
         ));
     }
@@ -1582,6 +1662,7 @@ mod tests {
                 port: Some(3390),
                 group: Some(Some("G1".into())),
                 domain: None,
+                wake: None,
             },
             ImportRow {
                 name: "b".into(),
@@ -1589,6 +1670,7 @@ mod tests {
                 port: None,
                 group: None,
                 domain: None,
+                wake: None,
             },
         ];
         assert_eq!(s.servers_import(&rows).unwrap(), (2, 0));
@@ -1598,6 +1680,7 @@ mod tests {
             port: None,
             group: None,
             domain: None,
+            wake: None,
         }];
         assert_eq!(s.servers_import(&again).unwrap(), (0, 1));
         assert_eq!(s.groups_list().unwrap().len(), 1);
@@ -1622,6 +1705,7 @@ mod tests {
             port: None,
             group: Some(None),
             domain: None,
+            wake: None,
         }];
         s.servers_import(&ungroup).unwrap();
         assert!(find("a").group_id.is_none());
@@ -1649,9 +1733,9 @@ mod tests {
         s.user_delete(alice).unwrap();
         let bob = s.user_create("bob", None).unwrap();
         assert!(bob > alice, "user id {alice} was given to a new row");
-        let a = s.server_create("hist-01", "h", 3389, None, None).unwrap();
+        let a = s.server_create(&ServerSpec::new("hist-01", "h")).unwrap();
         s.server_delete(a).unwrap();
-        let b = s.server_create("eng-01", "e", 3389, None, None).unwrap();
+        let b = s.server_create(&ServerSpec::new("eng-01", "e")).unwrap();
         assert!(b > a, "server id {a} was given to a new row");
         let g = s.group_create("G").unwrap();
         s.group_delete(g).unwrap();
@@ -1861,7 +1945,7 @@ mod tests {
         )
         .unwrap();
         migrate(&conn).unwrap();
-        assert_eq!(schema_version(&conn).unwrap(), 6);
+        assert_eq!(schema_version(&conn).unwrap(), SCHEMA_VERSION);
         let server = conn
             .query_row(
                 &format!("SELECT {SERVER_COLS} FROM servers s WHERE s.name = 'hist-01'"),
@@ -1871,6 +1955,62 @@ mod tests {
             .unwrap();
         assert_eq!((server.port, server.group_id), (3390, Some(1)));
         assert_eq!(server.domain, None);
+    }
+
+    #[test]
+    fn a_version_6_database_gains_no_wake_setting_and_keeps_its_servers() {
+        let conn = Connection::open_in_memory().unwrap();
+        configure(&conn).unwrap();
+        conn.execute_batch(&format!(
+            "{SCHEMA_V1} {SCHEMA_V2} {SCHEMA_V3} PRAGMA user_version = 3;"
+        ))
+        .unwrap();
+        rebuild_with_foreign_keys_off(&conn, SCHEMA_V4, 4).unwrap();
+        rebuild_with_foreign_keys_off(&conn, SCHEMA_V5, 5).unwrap();
+        conn.execute_batch(&format!(
+            "{SCHEMA_V6} PRAGMA user_version = 6;
+             INSERT INTO server_groups (name) VALUES ('G');
+             INSERT INTO servers (name, host, port, group_id, domain)
+                 VALUES ('ws-01', 'ws-01.example', 3390, 1, 'PLANT');"
+        ))
+        .unwrap();
+        let incarnation: i64 = conn
+            .query_row("SELECT incarnation FROM servers", [], |r| r.get(0))
+            .unwrap();
+        migrate(&conn).unwrap();
+        assert_eq!(schema_version(&conn).unwrap(), 7);
+        let (server, kept): (Server, i64) = conn
+            .query_row(
+                &format!("SELECT {SERVER_COLS}, s.incarnation FROM servers s"),
+                [],
+                |r| Ok((server_from(r)?, r.get(AFTER_SERVER)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            (server.name.as_str(), server.host.as_str(), server.port),
+            ("ws-01", "ws-01.example", 3390)
+        );
+        assert_eq!(
+            (server.group_id, server.domain.as_deref()),
+            (Some(1), Some("PLANT"))
+        );
+        assert_eq!((server.wake, kept), (None, incarnation));
+        // The new columns take a wake setting.
+        conn.execute(
+            "UPDATE servers SET mac = 'aa:bb:cc:dd:ee:ff', wake_address = '192.0.2.255'",
+            [],
+        )
+        .unwrap();
+        let server = conn
+            .query_row(
+                &format!("SELECT {SERVER_COLS} FROM servers s"),
+                [],
+                server_from,
+            )
+            .unwrap();
+        let wake = server.wake.unwrap();
+        assert_eq!(wake.mac.to_string(), "aa:bb:cc:dd:ee:ff");
+        assert_eq!(wake.destination(9).to_string(), "192.0.2.255:9");
     }
 
     #[test]
@@ -2033,7 +2173,7 @@ mod tests {
     fn clearing_the_sid_drops_credentials_and_sessions() {
         let s = store();
         let u = s.user_create("jdoe", None).unwrap();
-        let a = s.server_create("hist-01", "h", 3389, None, None).unwrap();
+        let a = s.server_create(&ServerSpec::new("hist-01", "h")).unwrap();
         s.user_record_login(u, inc(&s, u), "S-1-5-21-1", None)
             .unwrap();
         s.credential_put(

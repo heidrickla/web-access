@@ -513,6 +513,7 @@ mod dpapi {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::store::ServerSpec;
 
     fn vault_with(store: &Store, key: [u8; KEY_LEN]) -> Vault {
         Vault::load(store, Box::new(KeyFile::from_key(key))).unwrap()
@@ -645,7 +646,7 @@ mod tests {
         store.meta_set("directory_password", b"sealed").unwrap();
         let user = store.user_create("alice", None).unwrap();
         let server = store
-            .server_create("hist-01", "h", 3389, None, None)
+            .server_create(&ServerSpec::new("hist-01", "h"))
             .unwrap();
         let (nonce, ct) = first.seal(b"aad", b"pw").unwrap();
         store

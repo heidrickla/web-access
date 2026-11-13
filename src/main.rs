@@ -35,6 +35,7 @@ mod settings;
 mod sso;
 mod store;
 mod vault;
+mod wake;
 mod web;
 
 #[cfg(windows)]

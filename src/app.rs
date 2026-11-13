@@ -64,6 +64,8 @@ pub struct App {
     pub scan: Option<Arc<crate::scan::ScanService>>,
     /// Messages for users' pages, such as a file refused by the scan.
     pub notices: crate::scan::Notices,
+    /// Wake-on-LAN requests in flight, one per server.
+    pub wakes: crate::wake::Wakes,
 }
 
 /// The last directory account check. `error` is set while checks fail, and nothing is revoked
@@ -187,6 +189,7 @@ impl App {
             revocation: Mutex::new(RevocationHealth::default()),
             scan,
             notices: crate::scan::Notices::default(),
+            wakes: crate::wake::Wakes::new(crate::wake::PLAN),
         }
     }
 
@@ -217,6 +220,7 @@ impl App {
                 port: Some(t.port),
                 group: Some(Some("Imported".into())),
                 domain: None,
+                wake: None,
             })
             .collect();
         let (created, _) = self.store.servers_import(&rows)?;

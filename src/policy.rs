@@ -45,6 +45,7 @@ pub fn permitted(store: &Store, user_id: i64) -> Result<Vec<ListedServer>, Polic
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::store::ServerSpec;
 
     struct Fixture {
         store: Store,
@@ -59,10 +60,10 @@ mod tests {
         let user = store.user_create("jdoe", None).unwrap();
         let other = store.user_create("asmith", None).unwrap();
         let assigned = store
-            .server_create("historian-01", "historian-01.example", 3389, None, None)
+            .server_create(&ServerSpec::new("historian-01", "historian-01.example"))
             .unwrap();
         let unassigned = store
-            .server_create("dc-01", "dc-01.example", 3389, None, None)
+            .server_create(&ServerSpec::new("dc-01", "dc-01.example"))
             .unwrap();
         store.set_assignments(user, &[assigned]).unwrap();
         Fixture {

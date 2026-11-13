@@ -5,8 +5,9 @@ use crate::app::{META_FREEZE_PENDING, META_FROZEN};
 use crate::directory::normalize_username;
 use crate::migrate;
 use crate::settings::{self, Settings};
-use crate::store::{ImportRow, User};
+use crate::store::{ImportRow, ServerSpec, User};
 use crate::vault::Vault;
+use crate::wake::Wake;
 use crate::web::{revalidate_admin, AdminToken, AdminUser, ApiError, ApiResult, Shared};
 
 use axum::body::Bytes;
@@ -310,6 +311,8 @@ async fn servers(State(app): State<Shared>, _: AdminUser) -> ApiResult<Json<Valu
                 "port": r.server.port,
                 "group_id": r.server.group_id,
                 "domain": r.server.domain,
+                "mac": r.server.wake.map(|w| w.mac.to_string()),
+                "wake_address": r.server.wake.and_then(|w| w.address).map(|a| a.to_string()),
                 "assigned": r.assigned,
             })
         })
@@ -327,6 +330,10 @@ struct ServerForm {
     group_id: Option<i64>,
     #[serde(default)]
     domain: Option<String>,
+    #[serde(default)]
+    mac: Option<String>,
+    #[serde(default)]
+    wake_address: Option<String>,
 }
 
 pub fn valid_name(name: &str) -> Result<String, String> {
@@ -383,15 +390,30 @@ fn valid_port(port: Option<u16>) -> Result<u16, String> {
     }
 }
 
-type ServerFields = (String, String, u16, Option<String>);
+fn server_spec(req: &ServerForm) -> ApiResult<ServerSpec> {
+    let text = |v: &Option<String>| v.as_deref().unwrap_or("").to_owned();
+    Ok(ServerSpec {
+        name: valid_name(&req.name).map_err(ApiError::bad_request)?,
+        host: valid_host(&req.host).map_err(ApiError::bad_request)?,
+        port: valid_port(req.port).map_err(ApiError::bad_request)?,
+        group_id: req.group_id,
+        domain: valid_domain(&text(&req.domain)).map_err(ApiError::bad_request)?,
+        wake: Wake::parse(&text(&req.mac), &text(&req.wake_address))
+            .map_err(ApiError::bad_request)?,
+    })
+}
 
-fn server_fields(req: &ServerForm) -> ApiResult<ServerFields> {
-    Ok((
-        valid_name(&req.name).map_err(ApiError::bad_request)?,
-        valid_host(&req.host).map_err(ApiError::bad_request)?,
-        valid_port(req.port).map_err(ApiError::bad_request)?,
-        valid_domain(req.domain.as_deref().unwrap_or("")).map_err(ApiError::bad_request)?,
-    ))
+/// The audit detail for an added or edited server.
+fn described(spec: &ServerSpec) -> String {
+    let wake = match spec.wake {
+        Some(w) => format!(
+            ", wakes {} at {}",
+            w.mac,
+            w.destination(crate::wake::PLAN.port).ip()
+        ),
+        None => String::new(),
+    };
+    format!("{} ({}:{}{wake})", spec.name, spec.host, spec.port)
 }
 
 async fn add_server(
@@ -400,15 +422,10 @@ async fn add_server(
     Json(req): Json<ServerForm>,
 ) -> ApiResult<Json<Value>> {
     not_frozen(&app)?;
-    let (name, host, port, domain) = server_fields(&req)?;
-    let id = app
-        .store
-        .server_create(&name, &host, port, req.group_id, domain.as_deref())?;
-    app.store.audit(
-        &admin.username,
-        "server.add",
-        &format!("{name} ({host}:{port})"),
-    );
+    let spec = server_spec(&req)?;
+    let id = app.store.server_create(&spec)?;
+    app.store
+        .audit(&admin.username, "server.add", &described(&spec));
     Ok(Json(json!({ "id": id })))
 }
 
@@ -419,14 +436,10 @@ async fn update_server(
     Json(req): Json<ServerForm>,
 ) -> ApiResult<StatusCode> {
     not_frozen(&app)?;
-    let (name, host, port, domain) = server_fields(&req)?;
+    let spec = server_spec(&req)?;
+    app.store.server_update(id, &spec)?;
     app.store
-        .server_update(id, &name, &host, port, req.group_id, domain.as_deref())?;
-    app.store.audit(
-        &admin.username,
-        "server.edit",
-        &format!("{name} ({host}:{port})"),
-    );
+        .audit(&admin.username, "server.edit", &described(&spec));
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -475,7 +488,7 @@ fn csv_fields(line: &str) -> Result<Vec<String>, String> {
     Ok(fields.into_iter().map(|f| f.trim().to_owned()).collect())
 }
 
-/// `name,host[,port[,group[,domain]]]` per line. A header row, blank lines and `#` comments are skipped.
+/// `name,host[,port[,group[,domain[,mac[,wake_address]]]]]` per line. A header row, blank lines and `#` comments are skipped.
 /// Every problem is reported; nothing is imported unless the whole file is good.
 pub fn parse_import(text: &str) -> Result<Vec<ImportRow>, Vec<String>> {
     let mut rows = Vec::new();
@@ -501,9 +514,9 @@ pub fn parse_import(text: &str) -> Result<Vec<ImportRow>, Vec<String>> {
                 continue;
             }
         };
-        if fields.len() < 2 || fields.len() > 5 {
+        if fields.len() < 2 || fields.len() > 7 {
             errors.push(format!(
-                "line {n}: expected name,host[,port[,group[,domain]]]"
+                "line {n}: expected name,host[,port[,group[,domain[,mac[,wake_address]]]]]"
             ));
             continue;
         }
@@ -554,6 +567,18 @@ pub fn parse_import(text: &str) -> Result<Vec<ImportRow>, Vec<String>> {
                 }
             },
         };
+        // The MAC and wake address go together: an absent MAC column keeps both, an empty one
+        // clears both.
+        let wake = match fields.get(5) {
+            None => None,
+            Some(mac) => match Wake::parse(mac, fields.get(6).map_or("", String::as_str)) {
+                Ok(v) => Some(v),
+                Err(e) => {
+                    errors.push(format!("line {n}: {e}"));
+                    continue;
+                }
+            },
+        };
         if !seen.insert(name.to_lowercase()) {
             errors.push(format!("line {n}: {name} appears more than once"));
             continue;
@@ -564,6 +589,7 @@ pub fn parse_import(text: &str) -> Result<Vec<ImportRow>, Vec<String>> {
             port,
             group,
             domain,
+            wake,
         });
     }
     if errors.is_empty() {
@@ -1402,14 +1428,155 @@ mod tests {
     }
 
     #[test]
-    fn a_csv_domain_is_checked_and_a_sixth_column_refused() {
+    fn a_csv_domain_is_checked_and_an_eighth_column_refused() {
         let rows = parse_import("hist-01,h,,,PLANT.example").unwrap();
         assert_eq!(rows[0].domain, Some(Some("PLANT.example".into())));
         assert_eq!(parse_import("hist-01,h").unwrap()[0].domain, None);
         assert_eq!(parse_import("hist-01,h,,,").unwrap()[0].domain, Some(None));
         assert!(parse_import("hist-01,h,,,a b").is_err());
         assert!(parse_import("hist-01,h,,,user@plant").is_err());
-        assert!(parse_import("hist-01,h,,,PLANT,extra").is_err());
+        assert!(parse_import("hist-01,h,,,PLANT,aabbccddeeff,198.51.100.255,extra").is_err());
+    }
+
+    #[test]
+    fn csv_mac_and_wake_address_columns_are_optional_and_checked() {
+        let wake = |line: &str| parse_import(line).map(|rows| rows[0].wake);
+        // Five columns, as before: the wake setting is kept.
+        assert_eq!(wake("hist-01,h,,,PLANT"), Ok(None));
+        // An empty MAC cell clears it.
+        assert_eq!(wake("hist-01,h,,,,"), Ok(Some(None)));
+        assert_eq!(wake("hist-01,h,,,,,"), Ok(Some(None)));
+        let w = wake("hist-01,h,,,,AA-BB-CC-DD-EE-FF")
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (w.mac.to_string(), w.address),
+            ("aa:bb:cc:dd:ee:ff".into(), None)
+        );
+        let w = wake("hist-01,h,,,,aabbccddeeff,192.0.2.255")
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(w.address, Some("192.0.2.255".parse().unwrap()));
+        for refused in [
+            "hist-01,h,,,,,192.0.2.255",
+            "hist-01,h,,,,aa:bb:cc:dd:ee",
+            "hist-01,h,,,,aabbccddeeff,224.0.0.1",
+            "hist-01,h,,,,aabbccddeeff,fe80::1",
+            "hist-01,h,,,,aabbccddeeff,subnet.example",
+        ] {
+            assert!(parse_import(refused).is_err(), "{refused} was taken");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_server_keeps_its_wake_setting_through_edits_and_imports_and_users_see_only_whether_it_has_one(
+    ) {
+        let app = test_app();
+        let (boss, cookie) = signed_in(&app, "boss");
+        let add = |body: Value| {
+            call(
+                &app,
+                "POST",
+                "/api/admin/servers",
+                Some(&cookie),
+                Some(body),
+            )
+        };
+        let (s, v) = add(json!({"name": "ws-01", "host": "ws-01.example", "mac": "AA-BB-CC-DD-EE-FF", "wake_address": "192.0.2.255"})).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        let id = v["id"].as_i64().unwrap();
+        let listed = || async {
+            let (_, v) = call(&app, "GET", "/api/admin/servers", Some(&cookie), None).await;
+            let s = v["servers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|s| s["name"] == "ws-01")
+                .cloned()
+                .unwrap();
+            (s["mac"].clone(), s["wake_address"].clone())
+        };
+        assert_eq!(
+            listed().await,
+            (json!("aa:bb:cc:dd:ee:ff"), json!("192.0.2.255"))
+        );
+
+        // Refused: a wake address alone, a bad MAC, a multicast or IPv6 address.
+        for body in [
+            json!({"name": "ws-02", "host": "h", "wake_address": "192.0.2.255"}),
+            json!({"name": "ws-02", "host": "h", "mac": "aa:bb:cc:dd:ee"}),
+            json!({"name": "ws-02", "host": "h", "mac": "aabbccddeeff", "wake_address": "239.1.1.1"}),
+            json!({"name": "ws-02", "host": "h", "mac": "aabbccddeeff", "wake_address": "fe80::1"}),
+        ] {
+            let (s, _) = add(body.clone()).await;
+            assert_eq!(s, StatusCode::BAD_REQUEST, "{body}");
+        }
+
+        // The user's list says a server can be woken, and never shows the MAC address.
+        call(
+            &app,
+            "PUT",
+            &format!("/api/admin/users/{boss}/servers"),
+            Some(&cookie),
+            Some(json!({"server_ids": [id]})),
+        )
+        .await;
+        let (_, mine) = call(&app, "GET", "/api/me/servers", Some(&cookie), None).await;
+        let listed_server = &mine["groups"][0]["servers"][0];
+        assert_eq!(listed_server["wake"], true, "{mine}");
+        let text = mine.to_string();
+        assert!(
+            !text.contains("aa:bb") && !text.contains("192.0.2.255"),
+            "{text}"
+        );
+
+        // An old five-column CSV keeps it; the sixth and seventh columns change or clear it.
+        let import = |csv: &str| {
+            call(
+                &app,
+                "POST",
+                "/api/admin/servers/import",
+                Some(&cookie),
+                Some(json!({ "csv": csv })),
+            )
+        };
+        let (s, v) = import("ws-01,ws-01.example,,,PLANT").await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        assert_eq!(
+            listed().await,
+            (json!("aa:bb:cc:dd:ee:ff"), json!("192.0.2.255"))
+        );
+        let (s, v) = import(
+            "name,host,port,group,domain,mac,wake_address\nws-01,ws-01.example,,,,112233445566,",
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        assert_eq!(listed().await, (json!("11:22:33:44:55:66"), Value::Null));
+        let (s, _) = import("ws-01,ws-01.example,,,,,192.0.2.255").await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+        let (s, _) = import("ws-01,ws-01.example,,,,").await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(listed().await, (Value::Null, Value::Null));
+        let (_, mine) = call(&app, "GET", "/api/me/servers", Some(&cookie), None).await;
+        assert_eq!(mine["groups"][0]["servers"][0]["wake"], false, "{mine}");
+
+        // Set and cleared from the form.
+        let path = format!("/api/admin/servers/{id}");
+        let edit = |body: Value| call(&app, "PATCH", &path, Some(&cookie), Some(body));
+        let (s, _) =
+            edit(json!({"name": "ws-01", "host": "ws-01.example", "mac": "665544332211"})).await;
+        assert_eq!(s, StatusCode::NO_CONTENT);
+        assert_eq!(listed().await, (json!("66:55:44:33:22:11"), Value::Null));
+        let (s, _) = edit(
+            json!({"name": "ws-01", "host": "ws-01.example", "wake_address": "198.51.100.255"}),
+        )
+        .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+        let (s, _) = edit(json!({"name": "ws-01", "host": "ws-01.example"})).await;
+        assert_eq!(s, StatusCode::NO_CONTENT);
+        assert_eq!(listed().await, (Value::Null, Value::Null));
     }
 
     #[tokio::test]

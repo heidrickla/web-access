@@ -963,6 +963,40 @@ function renewSignIn() {
   });
 }
 
+/* ---- waking a server --------------------------------------------------------------------- */
+
+// The wake whose state the server sign-in shows; a wake from an earlier opening never overwrites it.
+let wakeShown = null;
+
+/// The wake line in the server sign-in, and the status line while that server is being opened.
+function showWake(wake, server, text, bad = false) {
+  if (wakeShown !== wake) return;
+  const line = $('signin-wake');
+  line.hidden = !text;
+  line.textContent = text || '';
+  line.classList.toggle('bad', bad);
+  if (text && opening === server) say(text, bad);
+}
+
+/// Ask the proxy to wake a server and wait until it answers. Resolves to `ok` false, with the text
+/// to show, when it did not answer or could not be woken; never rejects.
+function wakeServer(server) {
+  const wake = {};
+  wakeShown = wake;
+  showWake(wake, server, 'Waking ' + server.name + '…');
+  return api('POST', '/api/me/servers/' + server.id + '/wake').then(r => {
+    const ok = r.state !== 'no_answer';
+    const text = ok ? 'Awake' : server.name + ' did not answer after ' + r.secs + ' s';
+    showWake(wake, server, text, !ok);
+    return { ok, state: r.state, text };
+  }, err => {
+    if (err instanceof SignedOut) return { ok: false, signedOut: true };
+    const text = 'could not wake ' + server.name + ': ' + err.message;
+    showWake(wake, server, text, true);
+    return { ok: false, text };
+  });
+}
+
 // The server being opened or connected. One at a time, from the click until its session ends: a
 // second click meanwhile would start a second session over the same page.
 let opening = null;
@@ -982,6 +1016,10 @@ async function openServer(id) {
 }
 
 async function connectTo(server, id) {
+  // Started at once, so a sleeping server wakes while its credentials are typed.
+  wakeShown = null;
+  showWake(null, server, '');
+  const waking = server.wake ? wakeServer(server) : null;
   let prefill = {};
   // Two rounds at most: a saved credential, then one typed after the saved one was refused.
   for (let round = 0; round < 2; round++) {
@@ -1001,10 +1039,22 @@ async function connectTo(server, id) {
     grant.credential = null;
     if (!creds) { say('cancelled'); return; }
 
-    // A ticket lives 60 seconds and the dialog can take longer, so a fresh one is taken once the
-    // credentials are in hand and the client is loaded, immediately before connecting.
+    // A sleeping server is connected to only once it answers.
+    let woke = false;
+    if (waking) {
+      const wake = await waking;
+      if (wake.signedOut) return showLogin('Your sign-in has expired. Sign in again.');
+      if (!wake.ok) {
+        creds.password = '';
+        return say(wake.text + '. Open it again to try again.', true);
+      }
+      woke = wake.state === 'woke';
+    }
+
+    // A ticket lives 60 seconds and the dialog or a wake can take longer, so a fresh one is taken
+    // once the credentials are in hand and the client is loaded, immediately before connecting.
     let ticket = grant.ticket;
-    if (!fromSaved) {
+    if (!fromSaved || woke) {
       try {
         ticket = (await api('POST', '/api/connect', { server: id })).ticket;
       } catch (err) {

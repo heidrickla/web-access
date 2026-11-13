@@ -22,13 +22,14 @@ Design record: `docs/architecture.md`.
 | Admin pages | `src/admin.rs`, `web/admin.*` | users, servers, groups, activity, migration |
 | Export and import | `src/migrate.rs` | a zip that moves everything, saved credentials included, to a new host |
 | Relay | `src/proxy.rs` | RDCleanPath handshake, then bytes |
+| Wake-on-LAN | `src/wake.rs` | the magic packet to a sleeping server, then its port tried until it answers |
 | File scanning | `src/scan/` | files on the clipboard channel held until AMSI (Trellix, Defender) or a scanner command calls them clean |
 
 ## Using it
 
 1. Browse to the proxy and sign in with a network account: `jdoe`, `CORP\jdoe` or the account's sign-in name such as `john.doe@example.com`, or with single sign-on where it is offered. Closing the browser does not sign out; the sign-in lasts 24 hours. Opening a server with less than 18 hours left asks to renew the sign-in first, by password or single sign-on. Both are set on the Settings tab.
 2. The server list shows the servers assigned to you, in the administrator's groups. Groups collapse and expand; the filter matches names and hosts.
-3. Click a server. Enter its credentials, and tick "Save credentials" to be connected in one click next time. Credentials are saved only after the server accepts them. The domain starts as the server's default, when an administrator set one.
+3. Click a server. Enter its credentials, and tick "Save credentials" to be connected in one click next time. Credentials are saved only after the server accepts them. The domain starts as the server's default, when an administrator set one. A server an administrator gave a MAC address is woken if it sleeps. The proxy tries its port when the server is opened; the sign-in shows "Waking <name>…", then "Awake" once it answers, while the credentials are typed. Connect, and the one-click connection with saved credentials, waits for it. A server that does not answer within 90 seconds is not connected to; opening it again sends another wake. A server already awake connects as before.
 4. The desktop fills the window. The rail at the left edge carries clipboard, file transfer, Ctrl+Alt+Del, fullscreen and Disconnect. Files dropped on the desktop go to the remote clipboard. A file larger than the limit on the Settings tab is refused, both ways; a drop holding one sends nothing. Every file is scanned on the proxy on the way, both ways, and the rail says when it passed or why it was refused.
 5. Disconnecting, or closing the browser, leaves the desktop running on the server. The list marks it Reconnect; clicking the server again returns to the same desktop.
 
@@ -45,9 +46,9 @@ The pages are dark by default; the button beside Sign out switches to a light th
 | Tab | Does |
 |---|---|
 | Users | add users by network username; tick the servers each one gets, with select-all per group and copy-from-user; grant administrator; remove |
-| Servers | add, edit and delete servers, each with an optional default domain for its sign-in; bulk import from CSV (`name,host,port,group,domain`) |
+| Servers | add, edit and delete servers, each with an optional default domain for its sign-in and an optional MAC address and wake address to wake it; bulk import from CSV (`name,host,port,group,domain,mac,wake_address`) |
 | Groups | create, rename, order and delete the groups users see |
-| Activity | sign-ins, refusals, sessions opened, credential saves, every admin change; kept `audit_days` (400) |
+| Activity | sign-ins, refusals, sessions opened, credential saves, servers woken, every admin change; kept `audit_days` (400) |
 | Settings | how long a sign-in lasts (24 h) and when opening a server asks for the password again (under 18 h left; 0 never asks); the largest file sent or fetched (0, no limit). Kept in the database, so they move with an export |
 | Migration | this proxy's version and counts; recovery passphrase; unlock or reset the credential store; export, import, freeze; the directory service account's password and how its account checks last went; the file scanner and its last check |
 
@@ -58,6 +59,17 @@ The pages are dark by default; the button beside Sign out switches to a light th
 A user signs in, but sees no servers until an administrator assigns them. Disabling the account in Active Directory stops sign-in; with a service account configured, it also ends that user's sessions at the next check. An account renamed in Active Directory keeps its servers and saved credentials: the proxy follows the account's SID to its row and renames it at the next sign-in.
 
 The account checks run every `check_interval_secs`. When they cannot run (no domain controller answers, the service account is refused), nothing is revoked; the Migration tab says so in red and the Activity tab records `revocation.failing` once, then `revocation.restored`. An account whose lookup fails is skipped and named on the Migration tab; the others are still checked. The domain controller that last answered is tried first.
+
+A server with a MAC address is woken before a connection. The MAC address is written `aa:bb:cc:dd:ee:ff`, `aa-bb-cc-dd-ee-ff` or as 12 hex digits. The wake address is an IPv4 address, normally the broadcast address of the server's subnet such as `192.0.2.255`; left empty, it is `255.255.255.255`. A wake address needs a MAC address, and a multicast address is refused. In a CSV, the sixth and seventh columns are the MAC and wake address; a five-column file still imports, keeping what each server has, and an empty MAC column clears both.
+
+| Wake step | |
+|---|---|
+| Probe | TCP to the server's host and port, resolved as a connection resolves it, 1.5 s; an answer is "awake" and nothing is sent |
+| Packets | the magic packet (six 0xFF bytes, then the MAC address 16 times) to UDP port 9 at the wake address, three times a second apart |
+| Wait | the port tried every 2 s for up to 90 s: "woke" with the seconds taken, or "did not answer" |
+| Record | one `server.wake` Activity entry for each wake that sent packets; requests for a server already being woken wait for that wake |
+
+The magic packet is a layer-2 broadcast. It reaches a server from a proxy with a network interface in the server's subnet, or through a router that forwards directed broadcasts to that subnet. Many routers do not: a UniFi gateway drops a directed broadcast routed from another VLAN while it passes routed unicast to the same host. The users' pages are told only whether a server is woken, never its MAC address.
 
 Files are scanned by the anti-malware product registered with Windows (AMSI) unless `[scan]` says otherwise. The scanner is shown the EICAR test file and a harmless file at start and hourly; while the last check failed, or is over two hours ten minutes old, every file is refused. The Migration tab shows the scanner, named by its AMSI provider (Trellix registers `MfeAntimalwareProvider Class`), and its last check; the Activity tab records `scan.failing` and `scan.restored`, and one `file.upload` or `file.download` entry per file passed or refused. Each hourly check shows in the anti-malware product's own log as an EICAR detection by `web-access-proxy.exe`, under the name `web-access-check.com`.
 

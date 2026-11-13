@@ -8,6 +8,7 @@ node tests/js/sessions.mjs || status=1
 node tests/js/instance.mjs || status=1
 node tests/js/settings.mjs || status=1
 node tests/js/notices.mjs || status=1
+node tests/js/wake.mjs || status=1
 
 mutant() { # name page sed-expr check
   sed "$3" "$2" > /tmp/page-mutant.js
@@ -28,6 +29,7 @@ S=tests/js/sessions.mjs
 I=tests/js/instance.mjs
 T=tests/js/settings.mjs
 N=tests/js/notices.mjs
+W=tests/js/wake.mjs
 mutant "an upload reply goes to whichever session is current" web/app.js "s/extOn(owner, 'submit_file_contents'/ext('submit_file_contents'/g" $S
 mutant "a download request goes to whichever session is current" web/app.js "s/extOn(owner, 'request_file_contents'/ext('request_file_contents'/" $S
 mutant "a reply goes through an ended session" web/app.js "s/  if (!owner || session !== owner) throw/  if (!owner) throw/" $S
@@ -45,5 +47,10 @@ mutant "notices from before the session are shown" web/app.js "s/      const sho
 mutant "a notice is shown after its session ended" web/app.js "s/      const show = after !== null \&\& session === owner;/      const show = after !== null;/" $N
 mutant "the notices poll outlives its session" web/app.js "s/  return () => clearInterval(timer);/  return () => {};/" $N
 mutant "an upload says paste while it is still being scanned" web/app.js "s/    say(me \&\& me.scanning/    say(false/" $N
+mutant "a server that wakes on LAN is not woken" web/app.js "s/  const waking = server.wake ? wakeServer(server) : null;/  const waking = null;/" $W
+mutant "connect does not wait for the wake" web/app.js "s/      const wake = await waking;/      const wake = { ok: true };/" $W
+mutant "a server that did not answer is connected to" web/app.js "s/      if (!wake.ok) {/      if (false) {/" $W
+mutant "a ticket that aged through the wake is used" web/app.js "s/    if (!fromSaved || woke) {/    if (!fromSaved) {/" $W
+mutant "a late wake overwrites the sign-in line" web/app.js "s/  if (wakeShown !== wake) return;//" $W
 
 exit $status

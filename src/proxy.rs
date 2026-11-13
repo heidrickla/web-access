@@ -879,6 +879,7 @@ mod insecure {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::store::ServerSpec;
     use crate::web::tests::{signed_in, test_app};
 
     mod scanned {
@@ -1201,7 +1202,7 @@ mod tests {
         let (uid, cookie) = signed_in(&app, "jdoe");
         let s = app
             .store
-            .server_create("hist-01", "hist-01.example", 3389, None, None)
+            .server_create(&ServerSpec::new("hist-01", "hist-01.example"))
             .unwrap();
         app.store.set_assignments(uid, &[s]).unwrap();
         let user = app.store.user_by_id(uid).unwrap().unwrap();
@@ -1226,7 +1227,7 @@ mod tests {
         let (uid, cookie) = signed_in(&app, "jdoe");
         let s = app
             .store
-            .server_create("hist-01", "hist-01.example", 3389, None, None)
+            .server_create(&ServerSpec::new("hist-01", "hist-01.example"))
             .unwrap();
         app.store.set_assignments(uid, &[s]).unwrap();
         let user = app.store.user_by_id(uid).unwrap().unwrap();
@@ -1255,7 +1256,7 @@ mod tests {
         let (other, _) = signed_in(&app, "asmith");
         let s = app
             .store
-            .server_create("hist-01", "hist-01.example", 3389, None, None)
+            .server_create(&ServerSpec::new("hist-01", "hist-01.example"))
             .unwrap();
         let user = app.store.user_by_id(uid).unwrap().unwrap();
         let hash = hash_of(&cookie);
@@ -1287,7 +1288,7 @@ mod tests {
         let (uid, cookie) = signed_in(&app, "jdoe");
         let s = app
             .store
-            .server_create("hist-01", "hist-01.example", 3389, None, None)
+            .server_create(&ServerSpec::new("hist-01", "hist-01.example"))
             .unwrap();
         app.store.set_assignments(uid, &[s]).unwrap();
         let user = app.store.user_by_id(uid).unwrap().unwrap();
@@ -1316,7 +1317,7 @@ mod tests {
         let (uid, _) = signed_in(&app, "jdoe");
         let s = app
             .store
-            .server_create("hist-01", "h", 3389, None, None)
+            .server_create(&ServerSpec::new("hist-01", "h"))
             .unwrap();
         let incarnations = app.store.incarnations(uid, s).unwrap();
         let ended = crate::live::Ended {
@@ -1345,7 +1346,7 @@ mod tests {
         let uid = app.store.user_create("jdoe", None).unwrap();
         let s = app
             .store
-            .server_create("hist-01", "h", 3389, None, None)
+            .server_create(&ServerSpec::new("hist-01", "h"))
             .unwrap();
         let ended = crate::live::Ended {
             user_id: uid,
@@ -1394,7 +1395,7 @@ mod tests {
         let (uid, cookie) = signed_in(&app, "jdoe");
         let s = app
             .store
-            .server_create("hist-01", "hist-01.example", 3389, None, None)
+            .server_create(&ServerSpec::new("hist-01", "hist-01.example"))
             .unwrap();
         let server = app.store.server_by_id(s).unwrap().unwrap();
         let user = app.store.user_by_id(uid).unwrap().unwrap();
