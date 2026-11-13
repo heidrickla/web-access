@@ -2490,7 +2490,7 @@ pub mod tests {
 
     // ---- waking a server ------------------------------------------------------------------------
 
-    use crate::wake::{magic_packet, Mac, Plan, Wake, Wakes};
+    use crate::wake::{Plan, Wake, Wakes};
     use std::time::Duration;
     use tokio::net::UdpSocket;
 
@@ -2676,7 +2676,12 @@ pub mod tests {
         });
         let (s, v) = call(&app, "POST", &wake_path(id), Some(&cookie), None).await;
         let (first, _listener) = server.await.unwrap();
-        assert_eq!(first, magic_packet(&Mac::parse(MAC).unwrap()).to_vec());
+        // Built here, not by the code under test: six 0xFF bytes, then the MAC address 16 times.
+        let mut expected = vec![0xff; 6];
+        for _ in 0..16 {
+            expected.extend_from_slice(&[0x02, 0x00, 0x5e, 0x10, 0x20, 0x30]);
+        }
+        assert_eq!(first, expected);
         assert_eq!(s, StatusCode::OK);
         assert_eq!(v["state"], "woke", "{v}");
         assert!(v["secs"].as_u64().unwrap() < 20, "{v}");
