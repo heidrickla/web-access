@@ -86,3 +86,8 @@ flate2 = { version = "1", default-features = false, features = ["rust_backend"] 
 # The build script compresses a multi-megabyte WASM file; optimised, a debug build does it in a moment.
 [profile.dev.build-override]
 opt-level = 3
+
+# bergshamra-keys =0.9.2 pins tsp-ltv 0.5.0, whose chrono is unmaintained (RUSTSEC-2026-0543). This is
+# tsp-ltv 0.5.0 on jiff instead: forge heidrickla/tsp-ltv, commit e752a4f (docs/architecture.md).
+[patch.crates-io]
+tsp-ltv = { path = "patches/tsp-ltv" }

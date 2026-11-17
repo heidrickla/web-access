@@ -119,6 +119,8 @@ With no agents, nothing outside the proxy constrains which hosts it opens a sock
 
 Refused in this version: identity-provider-initiated responses, EncryptedAssertion, single logout. AuthnRequests are unsigned, which ADFS and Entra ID accept by default. Renewal under single sign-on is a full-page round trip through `/api/saml/start`.
 
+`bergshamra-keys` =0.9.2 pins `tsp-ltv` 0.5.0, which kept time with chrono, unmaintained (RUSTSEC-2026-0543) with no patched release; tsp-ltv 0.6.1 still uses it. `patches/tsp-ltv` is tsp-ltv 0.5.0 with chrono replaced by jiff 1.0, applied by `[patch.crates-io]` in `Cargo.toml`; its source is the forge repository `heidrickla/tsp-ltv`, commit `e752a4f`, whose first commit is the published crate. Its time parsing, freshness checks and messages were checked equal to the published crate's on the same inputs. bergshamra reads none of tsp-ltv's time types. The patch goes once a bergshamra release takes a tsp-ltv without chrono.
+
 ### Imports and freezes
 
 Requests hold a shared gate; an import and a freezing export hold it exclusively. An import waits for requests in flight, swaps the database and its key together, and ends every connection, since their identities came from the database it replaced. A freezing export freezes and snapshots with no request in flight, so nothing acknowledged is missing from it.
