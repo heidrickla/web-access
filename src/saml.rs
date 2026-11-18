@@ -1129,6 +1129,9 @@ mod tests {
     const ADFS: &str = include_str!("../tests/fixtures/saml/response-adfs.xml");
     const ENTRA: &str = include_str!("../tests/fixtures/saml/response-entra.xml");
     const FULL_SHAPE: &str = include_str!("../tests/fixtures/saml/response-full-shape.xml");
+    // Keycloak 26.2.5 signing the Response and the Assertion, captured by tests/e2e/saml-capture.sh.
+    const KEYCLOAK: &str = include_str!("../tests/fixtures/saml/keycloak-response.xml");
+    const KEYCLOAK_META: &str = include_str!("../tests/fixtures/saml/keycloak-metadata.xml");
     const META_RSA_1024: &str = include_str!("../tests/fixtures/saml/idp-metadata-rsa-1024.xml");
     const META_RSA_2047: &str = include_str!("../tests/fixtures/saml/idp-metadata-rsa-2047.xml");
     const META_RSA_2048: &str = include_str!("../tests/fixtures/saml/idp-metadata-rsa-2048.xml");
@@ -1353,6 +1356,24 @@ mod tests {
         // The prefix list is read: without it the digest differs.
         let unlisted = FULL_SHAPE.replace(" PrefixList=\"xs\"", " PrefixList=\"\"");
         refused(sp().take(&unlisted), "did not verify");
+    }
+
+    #[test]
+    fn a_response_keycloak_signed_signs_in() {
+        let doc = parse(KEYCLOAK).unwrap();
+        let root = doc.document_element().unwrap();
+        let request = attr(&doc, root, "InResponseTo").unwrap();
+        let now = parse_instant(attr(&doc, root, "IssueInstant").unwrap()).unwrap() + 1;
+        let mut c = cfg();
+        c.url = "https://localhost:8447".into();
+        let sp = sp_with(&c, KEYCLOAK_META);
+        let flow = sp.flow_for(request, now + FLOW_SECS);
+        let v = sp
+            .accept(&STANDARD.encode(KEYCLOAK), Some(&flow), now)
+            .unwrap();
+        assert!(v.sid.starts_with("S-1-5-21-"), "{v:?}");
+        assert_eq!(v.name_id.as_deref(), Some("jdoe"));
+        assert_eq!(signing_key_bits(&sp.idp.certs[0]), Ok(2048));
     }
 
     /// The assertion signature of `SIGNED`, with `from` replaced by `to` once.
