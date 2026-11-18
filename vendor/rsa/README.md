@@ -3,29 +3,41 @@
 [![crates.io][crate-image]][crate-link]
 [![Documentation][doc-image]][doc-link]
 [![Build Status][build-image]][build-link]
-[![dependency status][deps-image]][deps-link]
+[![codecov][coverage-image]][coverage-link]
+![Apache2/MIT licensed][license-image]
 ![MSRV][msrv-image]
 [![Project Chat][chat-image]][chat-link]
 
-A portable RSA implementation in pure Rust.
+A portable RSA implementation in pure Rust, with encryption and signature schemes
+specified in [PKCS#1 v2.2 (RFC8017)][RFC8017].
+
+| Scheme | Purpose | Specification |
+| --- | --- | --- |
+| RSAES-OAEP | Encryption | [RFC8017 §7.1][RSAES-OAEP] |
+| RSAES-PKCS1-v1_5 | Encryption | [RFC8017 §7.2][RSAES-PKCS1-v1_5] |
+| RSASSA-PSS | Signatures | [RFC8017 §8.1][RSASSA-PSS] |
+| RSASSA-PKCS1-v1_5 | Signatures | [RFC8017 §8.2][RSASSA-PKCS1-v1_5] |
+
+PKCS#1 v1.5 is provided as opt-in through feature `pkcs1v15` for compatibility
+ with legacy applications only. Prefer OAEP and PSS for new applications.
+
+See the security warning below for known implementation vulnerabilities.
 
 ## Example
 
 ```rust
-use rsa::{Pkcs1v15Encrypt, RsaPrivateKey, RsaPublicKey};
+use rsa::{Generate, PrivateKey, sha2::Sha256};
 
-let mut rng = rand::thread_rng(); // rand@0.8
-let bits = 2048;
-let priv_key = RsaPrivateKey::new(&mut rng, bits).expect("failed to generate a key");
-let pub_key = RsaPublicKey::from(&priv_key);
+let private_key = PrivateKey::generate();
+let public_key = private_key.to_public_key();
 
 // Encrypt
 let data = b"hello world";
-let enc_data = pub_key.encrypt(&mut rng, Pkcs1v15Encrypt, &data[..]).expect("failed to encrypt");
+let enc_data = public_key.oaep_encrypt::<Sha256>(data).expect("failed to encrypt");
 assert_ne!(&data[..], &enc_data[..]);
 
 // Decrypt
-let dec_data = priv_key.decrypt(Pkcs1v15Encrypt, &enc_data).expect("failed to decrypt");
+let dec_data = private_key.oaep_decrypt::<Sha256>(&enc_data).expect("failed to decrypt");
 assert_eq!(&data[..], &dec_data[..]);
 ```
 
@@ -34,56 +46,37 @@ assert_eq!(&data[..], &dec_data[..]);
 > [profile.debug]
 > opt-level = 3
 > ```
-> If you don't want to turn on optimizations for all dependencies,
-> you can only optimize the `num-bigint-dig` dependency. This should
-> give most of the speedups.
-> ```toml
-> [profile.dev.package.num-bigint-dig]
-> opt-level = 3
-> ```
-
-## Status
-
-Currently at Phase 1 (v) 🚧
-
-There will be three phases before `1.0` 🚢 can be released.
-
-1. 🚧  Make it work
-    - [x] Prime generation ✅
-    - [x] Key generation ✅
-    - [x] PKCS1v1.5: Encryption & Decryption ✅
-    - [x] PKCS1v1.5: Sign & Verify ✅
-    - [ ] PKCS1v1.5 (session key): Encryption & Decryption
-    - [x] OAEP: Encryption & Decryption
-    - [x] PSS: Sign & Verify
-    - [x] Key import & export
-2. 🚀 Make it fast
-    - [x] Benchmarks ✅
-    - [ ] compare to other implementations 🚧
-    - [ ] optimize 🚧
-3. 🔐 Make it secure
-    - [ ] Fuzz testing
-    - [ ] Security Audits
 
 ## ⚠️Security Warning
 
-This crate has received one [security audit by Include Security][audit], with
-only one minor finding which has since been addressed.
+Though this crate has been [previously audited][audit] the implementation has
+diverged significantly since then, and several security issues have been
+discovered which have been resolved in the 0.10 release.
 
 See the [open security issues] on our issue tracker for other known problems.
+This crate was previously vulnerable to the [Marvin Attack] which could enable
+ private key recovery by a network attacker (see [RUSTSEC-2023-0071]).
 
-~~Notably the implementation of [modular exponentiation is not constant time],
-but timing variability is masked using [random blinding], a commonly used
-technique.~~ This crate is vulnerable to the [Marvin Attack] which could enable
-private key recovery by a network attacker (see [RUSTSEC-2023-0071]).
+You can follow our work on constant-time hardening in [#711].
 
-You can follow our work on mitigating this issue in [#390].
+Users are advised to migrate to 0.10 in order to avoid the discovered side channels.
 
-## Minimum Supported Rust Version (MSRV)
+## ⚠️ PCKS#1 1.5 Warning
 
-All crates in this repository support Rust 1.65 or higher.
+Additionally legacy PKCS#1 1.5 implementations, including the implementation of
+it within this crate, has seen a long running source of Bleichenbacher and
+[Marvin Attacks](https://eprint.iacr.org/2023/1442) related vulnerabilities.
 
-In the future MSRV can be changed, but it will be done with a minor version bump.
+For this reason, users who require the use of this legacy padding scheme i.e.
+ in legacy protocols must explicitly enable the `pkcs1v15` feature to use it.
+
+## Minimum Supported Rust Version (MSRV) Policy
+
+MSRV increases are not considered breaking changes and can happen in patch
+releases.
+
+The crate MSRV accounts for all supported targets and crate feature
+combinations.
 
 ## License
 
@@ -102,25 +95,30 @@ dual licensed as above, without any additional terms or conditions.
 
 [//]: # (badges)
 
-[crate-image]: https://buildstats.info/crate/rsa
+[crate-image]: https://img.shields.io/crates/v/rsa?logo=rust
 [crate-link]: https://crates.io/crates/rsa
 [doc-image]: https://docs.rs/rsa/badge.svg
 [doc-link]: https://docs.rs/rsa
-[build-image]: https://github.com/rustcrypto/RSA/workflows/CI/badge.svg
-[build-link]: https://github.com/RustCrypto/RSA/actions?query=workflow%3ACI+branch%3Amaster
-[msrv-image]: https://img.shields.io/badge/rustc-1.65+-blue.svg
+[build-image]: https://github.com/RustCrypto/RSA/actions/workflows/ci.yml/badge.svg
+[build-link]: https://github.com/RustCrypto/RSA/actions/workflows/ci.yml
+[coverage-image]: https://codecov.io/gh/RustCrypto/RSA/graph/badge.svg?token=2HyUy96elu
+[coverage-link]: https://codecov.io/gh/RustCrypto/RSA
+[license-image]: https://img.shields.io/badge/license-Apache2.0/MIT-blue.svg
+[msrv-image]: https://img.shields.io/badge/rustc-1.87+-blue.svg
 [chat-image]: https://img.shields.io/badge/zulip-join_chat-blue.svg
 [chat-link]: https://rustcrypto.zulipchat.com/#narrow/stream/260047-RSA
-[deps-image]: https://deps.rs/repo/github/RustCrypto/RSA/status.svg
-[deps-link]: https://deps.rs/repo/github/RustCrypto/RSA
 
 [//]: # (links)
 
 [RustCrypto]: https://github.com/RustCrypto/
-[audit]: https://www.opentech.fund/results/security-safety-audits/deltachat/
+[audit]: https://public.opentech.fund/documents/1907_OTF_DeltaChat_RPGP_RustRSA_GB_Report_v1.pdf
 [open security issues]: https://github.com/RustCrypto/RSA/issues?q=is%3Aissue+is%3Aopen+label%3Asecurity
-[modular exponentiation is not constant time]: https://github.com/RustCrypto/RSA/issues/19
-[random blinding]: https://en.wikipedia.org/wiki/Blinding_(cryptography)
 [Marvin Attack]: https://people.redhat.com/~hkario/marvin/
 [RUSTSEC-2023-0071]: https://rustsec.org/advisories/RUSTSEC-2023-0071.html
-[#390]: https://github.com/RustCrypto/RSA/issues/390
+[#711]: https://github.com/RustCrypto/RSA/issues/711
+
+[RFC8017]: https://www.rfc-editor.org/rfc/rfc8017.html
+[RSAES-OAEP]: https://www.rfc-editor.org/rfc/rfc8017.html#section-7.1
+[RSAES-PKCS1-v1_5]: https://www.rfc-editor.org/rfc/rfc8017.html#section-7.2
+[RSASSA-PSS]: https://www.rfc-editor.org/rfc/rfc8017.html#section-8.1
+[RSASSA-PKCS1-v1_5]: https://www.rfc-editor.org/rfc/rfc8017.html#section-8.2

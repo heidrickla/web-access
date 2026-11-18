@@ -1,6 +1,5 @@
 #![no_std]
-#![forbid(unsafe_code)]
-#![warn(missing_docs, rust_2018_idioms)]
+#![cfg_attr(docsrs, feature(doc_cfg))]
 #![doc = include_str!("../README.md")]
 #![doc(
     html_logo_url = "https://raw.githubusercontent.com/RustCrypto/media/8f1a9894/logo.svg",
@@ -12,23 +11,33 @@
 //!
 //! Generate a DSA keypair
 //!
-//! ```
-//! # use dsa::{KeySize, Components, SigningKey};
-//! let mut csprng = rand::thread_rng();
-//! let components = Components::generate(&mut csprng, KeySize::DSA_2048_256);
-//! let signing_key = SigningKey::generate(&mut csprng, components);
+#![cfg_attr(feature = "getrandom", doc = "```")]
+#![cfg_attr(not(feature = "getrandom"), doc = "```ignore")]
+//! # fn main() -> Result<(), core::convert::Infallible> {
+//! // Note: requires `getrandom` feature is enabled.
+//!
+//! use dsa::{KeySize, Components, Generate, SigningKey};
+//!
+//! let signing_key = SigningKey::generate();
 //! let verifying_key = signing_key.verifying_key();
+//! # Ok(())
+//! # }
 //! ```
 //!
 //! Create keypair from existing components
 //!
-//! ```
+#![cfg_attr(feature = "hazmat", doc = "```")]
+#![cfg_attr(not(feature = "hazmat"), doc = "```ignore")]
 //! # use dsa::{Components, SigningKey, VerifyingKey};
-//! # use num_bigint::BigUint;
-//! # use num_traits::One;
-//! # let read_common_parameters = || (BigUint::one(), BigUint::one(), BigUint::one());
-//! # let read_public_component = || BigUint::one();
-//! # let read_private_component = || BigUint::one();
+//! # use crypto_bigint::{BoxedUint, NonZero, Odd};
+//! # let read_common_parameters = ||
+//! #     (
+//! #          BoxedUint::one(),
+//! #          BoxedUint::one(),
+//! #          BoxedUint::one(),
+//! #     );
+//! # let read_public_component = || BoxedUint::one();
+//! # let read_private_component = || BoxedUint::one();
 //! # || -> signature::Result<()> {
 //! let (p, q, g) = read_common_parameters();
 //! let components = Components::from_components(p, q, g)?;
@@ -46,92 +55,105 @@
 
 extern crate alloc;
 
-pub use crate::{
-    components::Components, signing_key::SigningKey, size::KeySize, verifying_key::VerifyingKey,
-};
+#[cfg(feature = "hazmat")]
+pub use crate::signing_key::SigningKey;
 
-pub use num_bigint::BigUint;
-pub use pkcs8;
+pub use crate::{components::Components, key_size::KeySize, verifying_key::VerifyingKey};
+
+pub use crypto_bigint::BoxedUint;
+pub use crypto_common::Generate;
 pub use signature;
 
-use pkcs8::spki::ObjectIdentifier;
+#[cfg(feature = "pkcs8")]
+pub use pkcs8;
+
+use crypto_bigint::NonZero;
 
 mod components;
 mod generate;
+mod key_size;
 mod signing_key;
-mod size;
 mod verifying_key;
+
+use alloc::{boxed::Box, vec::Vec};
+use der::{
+    Decode, DecodeValue, Encode, EncodeValue, FixedTag, Length, Reader, Sequence, Writer,
+    asn1::UintRef,
+};
+use signature::SignatureEncoding;
+
+#[cfg(feature = "pkcs8")]
+use pkcs8::ObjectIdentifier;
 
 /// DSA object identifier as defined by [RFC3279 § 2.3.2].
 ///
 /// [RFC3279 2.3.2]: https://www.rfc-editor.org/rfc/rfc3279#section-2.3.2
+#[cfg(feature = "pkcs8")]
 pub const OID: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10040.4.1");
-
-use alloc::{boxed::Box, vec::Vec};
-use num_traits::Zero;
-use pkcs8::der::{
-    self, asn1::UintRef, Decode, DecodeValue, Encode, EncodeValue, Header, Length, Reader,
-    Sequence, Writer,
-};
-use signature::SignatureEncoding;
 
 /// Container of the DSA signature
 #[derive(Clone, Debug)]
 #[must_use]
 pub struct Signature {
     /// Signature part r
-    r: BigUint,
+    r: NonZero<BoxedUint>,
 
     /// Signature part s
-    s: BigUint,
+    s: NonZero<BoxedUint>,
 }
 
 impl Signature {
     /// Create a new Signature container from its components
-    pub fn from_components(r: BigUint, s: BigUint) -> signature::Result<Self> {
-        if r.is_zero() || s.is_zero() {
-            return Err(signature::Error::new());
-        }
-
-        Ok(Self { r, s })
+    #[must_use]
+    pub fn from_components(r: BoxedUint, s: BoxedUint) -> Option<Self> {
+        let r = NonZero::new(r).into_option()?;
+        let s = NonZero::new(s).into_option()?;
+        Some(Self { r, s })
     }
 
     /// Signature part r
     #[must_use]
-    pub fn r(&self) -> &BigUint {
+    pub fn r(&self) -> &NonZero<BoxedUint> {
         &self.r
     }
 
     /// Signature part s
     #[must_use]
-    pub fn s(&self) -> &BigUint {
+    pub fn s(&self) -> &NonZero<BoxedUint> {
         &self.s
     }
 }
 
 impl<'a> DecodeValue<'a> for Signature {
-    fn decode_value<R: Reader<'a>>(reader: &mut R, header: Header) -> der::Result<Self> {
-        reader.read_nested(header.length, |reader| {
-            let r = UintRef::decode(reader)?;
-            let s = UintRef::decode(reader)?;
+    type Error = der::Error;
 
-            let r = BigUint::from_bytes_be(r.as_bytes());
-            let s = BigUint::from_bytes_be(s.as_bytes());
+    #[allow(
+        clippy::as_conversions,
+        clippy::cast_possible_truncation,
+        reason = "TODO"
+    )]
+    fn decode_value<R: Reader<'a>>(reader: &mut R, _header: der::Header) -> der::Result<Self> {
+        let r = UintRef::decode(reader)?;
+        let s = UintRef::decode(reader)?;
 
-            Self::from_components(r, s).map_err(|_| der::Tag::Integer.value_error())
-        })
+        let r = BoxedUint::from_be_slice(r.as_bytes(), r.as_bytes().len() as u32 * 8)
+            .map_err(|_| UintRef::TAG.value_error())?;
+        let s = BoxedUint::from_be_slice(s.as_bytes(), s.as_bytes().len() as u32 * 8)
+            .map_err(|_| UintRef::TAG.value_error())?;
+
+        Self::from_components(r, s).ok_or_else(|| reader.error(UintRef::TAG.value_error()))
     }
 }
 
 impl EncodeValue for Signature {
     fn value_len(&self) -> der::Result<Length> {
-        UintRef::new(&self.r.to_bytes_be())?.encoded_len()?
-            + UintRef::new(&self.s.to_bytes_be())?.encoded_len()?
+        UintRef::new(&self.r.to_be_bytes())?.encoded_len()?
+            + UintRef::new(&self.s.to_be_bytes())?.encoded_len()?
     }
 
     fn encode_value(&self, writer: &mut impl Writer) -> der::Result<()> {
-        UintRef::new(&self.r.to_bytes_be())?.encode(writer)?;
-        UintRef::new(&self.s.to_bytes_be())?.encode(writer)?;
+        UintRef::new(&self.r.to_be_bytes())?.encode(writer)?;
+        UintRef::new(&self.s.to_be_bytes())?.encode(writer)?;
         Ok(())
     }
 }
@@ -154,7 +176,7 @@ impl PartialOrd for Signature {
     }
 }
 
-impl<'a> Sequence<'a> for Signature {}
+impl Sequence<'_> for Signature {}
 
 impl SignatureEncoding for Signature {
     type Repr = Box<[u8]>;
@@ -172,13 +194,12 @@ impl TryFrom<&[u8]> for Signature {
     type Error = signature::Error;
 
     fn try_from(bytes: &[u8]) -> signature::Result<Self> {
-        // TODO(tarcieri): capture error source when `std` feature enabled
-        Self::from_der(bytes).map_err(|_| signature::Error::new())
+        Self::from_der(bytes).map_err(signature::Error::from_source)
     }
 }
 
-/// Returns a `BigUint` with the value 2
+/// Returns a `BoxedUint` with the value 2
 #[inline]
-fn two() -> BigUint {
-    BigUint::from(2_u8)
+fn two() -> BoxedUint {
+    BoxedUint::from(2_u8)
 }

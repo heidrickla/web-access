@@ -29,12 +29,12 @@ PEM encoded RSA public keys begin with:
 -----BEGIN RSA PUBLIC KEY-----
 ```
 
-## Minimum Supported Rust Version
+## Minimum Supported Rust Version (MSRV) Policy
 
-This crate requires **Rust 1.65** at a minimum.
+MSRV increases are not considered breaking changes and can happen in patch releases.
 
-We may change the MSRV in the future, but it will be accompanied by a minor
-version bump.
+The crate MSRV accounts for all supported targets and crate feature combinations, excluding
+explicitly unstable features.
 
 ## License
 
@@ -53,18 +53,18 @@ dual licensed as above, without any additional terms or conditions.
 
 [//]: # (badges)
 
-[crate-image]: https://buildstats.info/crate/pkcs1
+[crate-image]: https://img.shields.io/crates/v/pkcs1
 [crate-link]: https://crates.io/crates/pkcs1
 [docs-image]: https://docs.rs/pkcs1/badge.svg
 [docs-link]: https://docs.rs/pkcs1/
+[build-image]: https://github.com/RustCrypto/formats/actions/workflows/pkcs1.yml/badge.svg
+[build-link]: https://github.com/RustCrypto/formats/actions/workflows/pkcs1.yml
 [license-image]: https://img.shields.io/badge/license-Apache2.0/MIT-blue.svg
-[rustc-image]: https://img.shields.io/badge/rustc-1.65+-blue.svg
+[rustc-image]: https://img.shields.io/badge/rustc-1.85+-blue.svg
 [chat-image]: https://img.shields.io/badge/zulip-join_chat-blue.svg
 [chat-link]: https://rustcrypto.zulipchat.com/#narrow/stream/300570-formats
-[build-image]: https://github.com/RustCrypto/formats/workflows/pkcs1/badge.svg?branch=master&event=push
-[build-link]: https://github.com/RustCrypto/formats/actions
 
 [//]: # (links)
 
 [RustCrypto]: https://github.com/rustcrypto
-[RFC 8017]: https://datatracker.ietf.org/doc/html/rfc8017
+[RFC 8017]: https://www.rfc-editor.org/info/rfc8017

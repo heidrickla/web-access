@@ -4,9 +4,9 @@ description = """
 Pure Rust implementation of ML-DSA (formerly known as CRYSTALS-Dilithium) as
 described in FIPS-204 (final)
 """
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.87"
 license = "Apache-2.0 OR MIT"
 homepage = "https://github.com/RustCrypto/signatures/tree/master/ml-dsa"
 repository = "https://github.com/RustCrypto/signatures"
@@ -31,13 +31,13 @@ alloc = ["hybrid-array/alloc", "module-lattice/alloc", "pkcs8?/alloc", "signatur
 getrandom = ["common/getrandom", "rand_core"]
 pkcs8 = ["dep:const-oid", "dep:pkcs8"]
 rand_core = ["common/rand_core", "signature/rand_core"]
-zeroize = ["dep:zeroize", "hybrid-array/zeroize", "module-lattice/zeroize"]
+zeroize = ["dep:zeroize", "hybrid-array/zeroize", "module-lattice/zeroize", "shake/zeroize"]
 
 [dependencies]
 common = { package = "crypto-common", version = "0.2", default-features = false }
-ctutils = { version = "0.4", default-features = false }
+ctutils = { version = "0.4.7", default-features = false }
 hybrid-array = { version = "0.4", features = ["extra-sizes"] }
-module-lattice = { version = "0.2.3", features = ["ctutils"] }
+module-lattice = { version = "0.2.4", features = ["ctutils"] }
 shake = { version = "0.1", default-features = false }
 signature = { version = "3", default-features = false, features = ["digest"] }
 

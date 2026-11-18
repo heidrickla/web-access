@@ -7,6 +7,138 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.12.1] - 2026-11-09
+
+### Fixed
+
+- Preserve namespace URIs on attributes copied by XSLT `xsl:copy` and
+  `xsl:copy-of`, including whole-element copies. Declare missing prefixes on
+  result elements and assign fresh prefixes when bindings conflict, so output
+  remains namespace-well-formed when source ancestors are omitted.
+  Preserve literal and computed attribute namespaces, respect shadowed bindings,
+  and handle prefixless DOM attributes while reusing generated namespace bindings.
+  ([pyuppsala#36](https://github.com/kushaldas/pyuppsala/issues/36)).
+
+- Honor explicit namespace AVTs and complete prefix bindings for computed XSLT
+  attributes. Charge attribute-name growth during namespace fixup against the
+  result-tree memory limit before allocating replacement names.
+
+- Keep the reserved XML prefix bound to its standard namespace during attribute
+  fixup. Reject computed attributes that normalize to `xmlns` or use the reserved
+  XMLNS namespace.
+
+## [0.12.0] - 2026-10-09
+
+### Added
+
+- `Document::write_node_to_with_options` serializes one node into any
+  `fmt::Write` sink, and `Document::node_serialized_size_hint` suggests a
+  capacity for it, so repeated fragment serialization can reuse one buffer.
+- Add allocation-free `Document::children_count()` and double-ended child
+  iteration, including mixed forward/backward traversal.
+- Add `XPathEvaluator::clear_cache()` to release cached compiled expressions.
+- Add a Criterion benchmark harness covering parsing, DOM traversal, XPath,
+  attribute-node preparation, serialization, and pull parsing, plus a dedicated
+  profiling build profile.
+
+### Changed
+
+- XPath `//child::T` and `//attribute::T` pairs without predicates are
+  evaluated as one descendant walk that tests nodes in place, and every step
+  resolves its node test's namespace prefix once instead of once per
+  candidate. Over a 7 MB SAML aggregate,
+  `//md:EntityDescriptor/md:IDPSSODescriptor` drops from 23.7 ms to 5.3 ms
+  (libxml2: 8.7 ms), `//md:EntityDescriptor/@entityID` from 22.8 ms to
+  5.4 ms (libxml2: 6.9 ms), and `count(//*)` from 24.6 ms to 3.5 ms. Results
+  and ordering are unchanged. See ADR 0020.
+- The explicit `descendant::` and `descendant-or-self::` axes walk the
+  subtree by sibling/parent links and test in place rather than collecting
+  the subtree first.
+- Serialization pre-sizes its output buffer from the node's source range
+  (`to_xml`, `node_to_xml`, and the `_with_options` variants) while the
+  parsed tree is unmodified, avoiding the doubling reallocations on
+  multi-megabyte documents; any mutation withdraws the hint so a pruned tree
+  never reserves its old input size. Elements with few namespace
+  declarations skip the per-element prefix hash map.
+- Reduce temporary allocations in DOM and XPath traversal by using child
+  iterators. `Document::descendants()` now uses an iterative depth-first walk
+  instead of recursive traversal.
+- Cache compiled XPath expressions within each evaluator to avoid repeated
+  tokenization and parsing. Oversized expressions still evaluate without being
+  cached, and only successful evaluations populate the cache.
+- Use dependency-free fast hashing for internal node-ID maps and sets while
+  retaining randomized hashing for XML-derived entity names and namespace
+  prefixes.
+- Enable fat LTO, a single codegen unit, and stripping for this crate's release
+  builds. Applications using Uppsala as a dependency control their own profiles.
+- Stream XPath child and attribute steps directly into their result, compact
+  predicate results in place, and skip redundant document-order sorting.
+  Node-visit budgets and per-parent predicate positions remain enforced.
+- Reserve virtual-attribute arena and index capacity before initial XPath
+  preparation to avoid repeated growth on attribute-heavy documents.
+
+### Fixed
+
+- Preserve document order before evaluating positional XPath descendant
+  predicates, and share exhaustion state between both ends of child iterators
+  so mixed traversal cannot return the same child twice.
+- Register the SAML namespace in the one-shot XPath benchmark so it performs
+  the same query as the repeated-evaluation benchmark.
+- Use fixed-width values in the hash byte-equivalence test for portability to
+  both 32-bit and 64-bit targets.
+- Restore direct DOM construction in `Parser::parse`. Since 0.9.0 the DOM
+  parser consumed `PullParser` events, copying a 144-byte event several times
+  per node; on node-dense inputs that doubled parse time and erased the
+  parse-speed lead over libxml2. A shared crate-private tokenizer now drives
+  either a DOM sink (arena nodes built in place) or the pull-event sink, so
+  the public `PullParser`/`PullEvent` API and the `document_from_pull`
+  signature are unchanged while DOM parsing is back to its pre-0.9.0 speed.
+  See ADR 0019.
+  `document_from_pull` now returns an error when handed a `PullParser` that
+  has already produced events, instead of silently building a tree missing
+  the consumed declaration, DOCTYPE, or ancestors.
+
+
+### Security
+
+- Bound the XPath cache to 128 entries, 4 KiB of source per entry, 64 KiB of
+  owned key/AST capacity per entry, and 1 MiB of that capacity overall, plus
+  bounded table and allocator overhead. These limits bound retained cache data,
+  not total parsing or evaluation memory.
+- Clear compiled expressions when the evaluator's depth limit changes so
+  cached programs cannot bypass the new limit. Bypass a poisoned advisory
+  cache instead of panicking.
+
+## [0.11.0] - 2026-10-07
+
+### Added
+
+- Add `xslt::ParameterValue` and `Stylesheet::transform_with_params()` for
+  invocation-local top-level XSLT parameters. Parameters accept literal Unicode
+  strings or XPath expressions that retain their result types, including node
+  sets. Call parameters override builder defaults without changing the compiled
+  stylesheet or leaking values between transformations.
+- Support unprefixed, namespace-qualified, and expanded parameter names. Literal
+  arguments bind before expression arguments, which evaluate in supplied order.
+
+### Fixed
+
+- Resolve XSLT global variable and parameter dependencies, including forward
+  references, and report unresolved or circular dependencies. Buffer
+  `xsl:message` output during deferred global initialization so retries do not
+  emit duplicate messages.
+- Preserve declaration-site namespace bindings for XSLT expressions, match
+  patterns, and local variable and parameter names.
+- Ignore `with_param()` defaults that do not name declared top-level parameters
+  before evaluating invocation-local expressions, preventing ignored defaults
+  from becoming visible as variables.
+- Provide the implicit reserved `xml` namespace binding in XPath and XSLT,
+  including match patterns, and prevent public XPath namespace additions or
+  programmatically constructed stylesheet declarations from rebinding it.
+
+- Validate inherited simple-content values against their underlying simple type
+  and reject child elements inside simple-content elements ([#43](https://github.com/kushaldas/uppsala/issues/43)).
+
 ## [0.10.1] - 2026-09-02
 
 ### Fixed

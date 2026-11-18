@@ -10,46 +10,74 @@
 //! Apache License (Version 2.0), and the BSD 1-Clause License;
 //! users may pick which license to apply.
 
-#![allow(
-    clippy::should_implement_trait,
-    clippy::suspicious_op_assign_impl,
-    clippy::unused_unit,
-    clippy::unnecessary_cast,
-    clippy::too_many_arguments,
-    clippy::identity_op,
-    rustdoc::bare_urls
-)]
-
-// TODO(tarcieri): 32-bit backend?
-#[path = "field/p521_64.rs"]
-mod field_impl;
-mod loose;
-
-pub(crate) use self::loose::LooseFieldElement;
-
-use self::field_impl::*;
-use crate::{FieldBytes, NistP521, U576};
+use crate::{FieldBytes, NistP521, Uint};
 use core::{
+    cmp::Ordering,
     fmt::{self, Debug},
     iter::{Product, Sum},
     ops::{Add, AddAssign, Mul, MulAssign, Neg, Sub, SubAssign},
 };
 use elliptic_curve::{
+    Error, Generate,
+    array::Array,
+    bigint::{self, Limb, Odd, Word, cpubits, modular::Retrieve},
     ff::{self, Field, PrimeField},
-    generic_array::GenericArray,
-    rand_core::RngCore,
+    field::bytes_to_uint,
+    ops::{BatchInvert, Invert},
+    rand_core::TryRng,
     subtle::{Choice, ConditionallySelectable, ConstantTimeEq, ConstantTimeLess, CtOption},
     zeroize::DefaultIsZeroes,
-    Error, FieldBytesEncoding,
+};
+use primefield::{FieldExt, PrimeFieldExt};
+
+// TODO(tarcieri): remove `allow(dead_code)` when we can use `const _` to silence warnings
+cpubits! {
+    32 => {
+        #[allow(dead_code, missing_debug_implementations, trivial_numeric_casts)]
+        #[allow(
+            clippy::cast_possible_truncation,
+            clippy::cast_possible_wrap,
+            clippy::cast_sign_loss,
+            clippy::needless_lifetimes,
+            clippy::unnecessary_cast
+        )]
+        #[rustfmt::skip]
+        #[path = "field/p521_32.rs"]
+        mod field_impl;
+    }
+    64 => {
+        #[allow(dead_code, missing_debug_implementations, trivial_numeric_casts)]
+        #[allow(
+            clippy::cast_possible_truncation,
+            clippy::cast_possible_wrap,
+            clippy::cast_sign_loss,
+            clippy::needless_lifetimes,
+            clippy::unnecessary_cast
+        )]
+        #[rustfmt::skip]
+        #[path = "field/p521_64.rs"]
+        mod field_impl;
+    }
+}
+
+mod loose;
+
+use self::field_impl::*;
+pub(crate) use self::loose::LooseFieldElement;
+
+const MODULUS_HEX: &str = {
+    cpubits! {
+        32 => {
+            "000001ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+        }
+        64 => {
+            "00000000000001ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+        }
+    }
 };
 
-use super::util::u576_to_le_bytes;
-
-/// Constant representing the modulus serialized as hex.
-/// p = 2^{521} − 1
-const MODULUS_HEX: &str = "00000000000001ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff";
-
-pub(crate) const MODULUS: U576 = U576::from_be_hex(MODULUS_HEX);
+/// Field modulus: p = 2^{521} − 1
+pub(crate) const MODULUS: Uint = Uint::from_be_hex(MODULUS_HEX);
 
 /// Element of the secp521r1 base field used for curve coordinates.
 #[derive(Clone, Copy)]
@@ -62,58 +90,111 @@ impl FieldElement {
     /// Multiplicative identity.
     pub const ONE: Self = Self::from_u64(1);
 
-    /// Number of bytes in the serialized representation.
-    const BYTES: usize = 66;
+    cpubits! {
+        32 => { const LIMBS: usize = 19; }
+        64 => { const LIMBS: usize = 9; }
+    }
 
     /// Create a [`FieldElement`] from a canonical big-endian representation.
     pub fn from_bytes(repr: &FieldBytes) -> CtOption<Self> {
-        let uint = <U576 as FieldBytesEncoding<NistP521>>::decode_field_bytes(repr);
-        Self::from_uint(uint)
+        Self::from_uint(bytes_to_uint::<NistP521>(repr))
     }
 
     /// Decode [`FieldElement`] from a big endian byte slice.
     pub fn from_slice(slice: &[u8]) -> elliptic_curve::Result<Self> {
-        if slice.len() != Self::BYTES {
-            return Err(Error);
-        }
-
-        Option::from(Self::from_bytes(GenericArray::from_slice(slice))).ok_or(Error)
+        let field_bytes = FieldBytes::try_from(slice).map_err(|_| Error)?;
+        Self::from_bytes(&field_bytes).into_option().ok_or(Error)
     }
 
-    /// Decode [`FieldElement`] from [`U576`].
-    pub fn from_uint(uint: U576) -> CtOption<Self> {
+    /// Decode [`FieldElement`] from [`Uint`].
+    pub fn from_uint(uint: Uint) -> CtOption<Self> {
         let is_some = uint.ct_lt(&MODULUS);
         CtOption::new(Self::from_uint_unchecked(uint), is_some)
     }
 
     /// Parse a [`FieldElement`] from big endian hex-encoded bytes.
     ///
-    /// Does *not* perform a check that the field element does not overflow the order.
-    ///
     /// This method is primarily intended for defining internal constants.
+    ///
+    /// # Panics
+    /// - if the input in hex is not the correct length
+    /// - if the given value when decoded from hex overflows the modulus
     pub(crate) const fn from_hex(hex: &str) -> Self {
-        Self::from_uint_unchecked(U576::from_be_hex(hex))
+        assert!(
+            hex.len() == 521usize.div_ceil(8) * 2,
+            "hex is the wrong length (expected 132 hex chars)"
+        );
+
+        // Build a hex string of the expected size, regardless of the size of `Uint`
+        let mut hex_bytes = [b'0'; { Uint::BITS as usize / 4 }];
+
+        let offset = hex_bytes.len() - hex.len();
+        let mut i = 0;
+        while i < hex.len() {
+            hex_bytes[i + offset] = hex.as_bytes()[i];
+            i += 1;
+        }
+
+        let uint = match core::str::from_utf8(&hex_bytes) {
+            Ok(padded_hex) => Uint::from_be_hex(padded_hex),
+            Err(_) => panic!("invalid hex string"),
+        };
+
+        assert!(matches!(uint.cmp_vartime(&MODULUS), Ordering::Less));
+        Self::from_uint_unchecked(uint)
     }
 
     /// Convert a `u64` into a [`FieldElement`].
     pub const fn from_u64(w: u64) -> Self {
-        Self::from_uint_unchecked(U576::from_u64(w))
+        Self::from_uint_unchecked(Uint::from_u64(w))
     }
 
-    /// Decode [`FieldElement`] from [`U576`].
+    /// Decode [`FieldElement`] from [`Uint`].
     ///
     /// Does *not* perform a check that the field element does not overflow the order.
     ///
     /// Used incorrectly this can lead to invalid results!
-    pub(crate) const fn from_uint_unchecked(w: U576) -> Self {
-        Self(fiat_p521_from_bytes(&u576_to_le_bytes(w)))
+    pub(crate) const fn from_uint_unchecked(w: Uint) -> Self {
+        // Converts the saturated representation used by `Uint` into a 66-byte array with a
+        // little-endian byte ordering.
+        // TODO(tarcieri): use `FieldBytesEncoding::encode_field_bytes` when `const impl` is stable
+        let le_bytes_wide = w.to_le_bytes();
+
+        let mut le_bytes = [0u8; 66];
+        let mut i = 0;
+
+        // Extract the first 66-bytes of the 72-byte (576-bit) little endian serialized value
+        while i < le_bytes.len() {
+            le_bytes[i] = le_bytes_wide.as_slice()[i];
+            i += 1;
+        }
+
+        // Decode the little endian serialization into the unsaturated big integer form used by
+        // the fiat-crypto synthesized code.
+        let mut out = fiat_p521_tight_field_element([0; Self::LIMBS]);
+        fiat_p521_from_bytes(&mut out, &le_bytes);
+        Self(out)
     }
 
     /// Returns the big-endian encoding of this [`FieldElement`].
-    pub fn to_bytes(self) -> FieldBytes {
-        let mut ret = fiat_p521_to_bytes(&self.0);
-        ret.reverse();
-        GenericArray::clone_from_slice(&ret)
+    pub const fn to_bytes(self) -> FieldBytes {
+        const BYTES: usize = 66;
+
+        let mut ret = [0u8; BYTES];
+        fiat_p521_to_bytes(&mut ret, &self.0);
+
+        // TODO(tarcieri): use `reverse` when const-stable (MSRV 1.90)
+        // ret.reverse();
+        let mut i = 0;
+        while i < (BYTES / 2) {
+            let j = BYTES - i - 1;
+            let tmp = ret[i];
+            ret[i] = ret[j];
+            ret[j] = tmp;
+            i += 1;
+        }
+
+        Array(ret)
     }
 
     /// Determine if this [`FieldElement`] is odd in the SEC1 sense: `self mod 2 == 1`.
@@ -122,7 +203,7 @@ impl FieldElement {
     ///
     /// If odd, return `Choice(1)`.  Otherwise, return `Choice(0)`.
     pub fn is_odd(&self) -> Choice {
-        Choice::from(self.0[0] as u8 & 1)
+        Choice::from((self.0[0] & 1) as u8)
     }
 
     /// Determine if this [`FieldElement`] is even in the SEC1 sense: `self mod 2 == 0`.
@@ -144,91 +225,103 @@ impl FieldElement {
     }
 
     /// Add elements.
-    #[allow(dead_code)] // TODO(tarcieri): currently unused
-    pub(crate) const fn add_loose(&self, rhs: &Self) -> LooseFieldElement {
-        LooseFieldElement(fiat_p521_add(&self.0, &rhs.0))
+    #[inline]
+    pub const fn add_loose(&self, rhs: &Self) -> LooseFieldElement {
+        let mut out = fiat_p521_loose_field_element([0; Self::LIMBS]);
+        fiat_p521_add(&mut out, &self.0, &rhs.0);
+        LooseFieldElement(out)
     }
 
     /// Double element (add it to itself).
-    #[allow(dead_code)] // TODO(tarcieri): currently unused
+    #[inline]
     #[must_use]
-    pub(crate) const fn double_loose(&self) -> LooseFieldElement {
-        Self::add_loose(self, self)
+    pub const fn double_loose(&self) -> LooseFieldElement {
+        self.add_loose(self)
     }
 
     /// Subtract elements, returning a loose field element.
-    #[allow(dead_code)] // TODO(tarcieri): currently unused
-    pub(crate) const fn sub_loose(&self, rhs: &Self) -> LooseFieldElement {
-        LooseFieldElement(fiat_p521_sub(&self.0, &rhs.0))
+    #[inline]
+    pub const fn sub_loose(&self, rhs: &Self) -> LooseFieldElement {
+        let mut out = fiat_p521_loose_field_element([0; Self::LIMBS]);
+        fiat_p521_sub(&mut out, &self.0, &rhs.0);
+        LooseFieldElement(out)
     }
 
     /// Negate element, returning a loose field element.
-    #[allow(dead_code)] // TODO(tarcieri): currently unused
-    pub(crate) const fn neg_loose(&self) -> LooseFieldElement {
-        LooseFieldElement(fiat_p521_opp(&self.0))
+    #[inline]
+    pub const fn neg_loose(&self) -> LooseFieldElement {
+        let mut out = fiat_p521_loose_field_element([0; Self::LIMBS]);
+        fiat_p521_opp(&mut out, &self.0);
+        LooseFieldElement(out)
     }
 
     /// Add two field elements.
+    #[inline]
     pub const fn add(&self, rhs: &Self) -> Self {
-        Self(fiat_p521_carry_add(&self.0, &rhs.0))
+        let mut out = fiat_p521_tight_field_element([0; Self::LIMBS]);
+        fiat_p521_carry_add(&mut out, &self.0, &rhs.0);
+        Self(out)
     }
 
     /// Subtract field elements.
+    #[inline]
     pub const fn sub(&self, rhs: &Self) -> Self {
-        Self(fiat_p521_carry_sub(&self.0, &rhs.0))
+        let mut out = fiat_p521_tight_field_element([0; Self::LIMBS]);
+        fiat_p521_carry_sub(&mut out, &self.0, &rhs.0);
+        Self(out)
     }
 
     /// Negate element.
+    #[inline]
     pub const fn neg(&self) -> Self {
-        Self(fiat_p521_carry_opp(&self.0))
+        let mut out = fiat_p521_tight_field_element([0; Self::LIMBS]);
+        fiat_p521_carry_opp(&mut out, &self.0);
+        Self(out)
     }
 
     /// Double element (add it to itself).
+    #[inline]
     #[must_use]
     pub const fn double(&self) -> Self {
         self.add(self)
     }
 
     /// Multiply elements.
+    #[inline]
     pub const fn multiply(&self, rhs: &Self) -> Self {
-        LooseFieldElement::mul(&self.relax(), &rhs.relax())
+        self.relax().multiply(&rhs.relax())
     }
 
     /// Square element.
+    #[inline]
     pub const fn square(&self) -> Self {
         self.relax().square()
     }
 
     /// Returns self^(2^n) mod p
     const fn sqn(&self, n: usize) -> Self {
-        let mut x = self.square();
-        let mut i = 1;
-        while i < n {
-            x = x.square();
-            i += 1;
-        }
-        x
+        self.sqn_vartime(n)
     }
 
     /// Returns `self^exp`, where `exp` is a little-endian integer exponent.
     ///
-    /// **This operation is variable time with respect to the exponent.**
+    /// **This operation is variable time with respect to the exponent `exp`.**
     ///
-    /// If the exponent is fixed, this operation is effectively constant time.
-    pub const fn pow_vartime(&self, exp: &[u64]) -> Self {
+    /// If the exponent is fixed, this operation is constant time.
+    pub const fn pow_vartime<const RHS_LIMBS: usize>(&self, exp: &bigint::Uint<RHS_LIMBS>) -> Self {
         let mut res = Self::ONE;
-        let mut i = exp.len();
+        let mut i = RHS_LIMBS;
 
         while i > 0 {
             i -= 1;
 
-            let mut j = 64;
+            let mut j = Limb::BITS;
             while j > 0 {
                 j -= 1;
                 res = res.square();
 
-                if ((exp[i] >> j) & 1) == 1 {
-                    res = Self::multiply(&res, self);
+                if ((exp.as_limbs()[i].0 >> j) & 1) == 1 {
+                    res = res.multiply(self);
                 }
             }
         }
@@ -236,42 +329,47 @@ impl FieldElement {
         res
     }
 
+    /// Returns `self^(2^n) mod p`.
+    ///
+    /// **This operation is variable time with respect to the exponent `n`.**
+    ///
+    /// If the exponent is fixed, this operation is constant time.
+    pub const fn sqn_vartime(&self, n: usize) -> Self {
+        let mut x = *self;
+        let mut i = 0;
+        while i < n {
+            x = x.square();
+            i += 1;
+        }
+        x
+    }
+
     /// Compute [`FieldElement`] inversion: `1 / self`.
     pub fn invert(&self) -> CtOption<Self> {
-        CtOption::new(self.invert_unchecked(), !self.is_zero())
+        self.to_uint()
+            .invert_odd_mod(const { &Odd::from_be_hex(MODULUS_HEX) })
+            .map(Self::from_uint_unchecked)
+            .into()
+    }
+
+    /// Compute [`FieldElement`] inversion: `1 / self` in variable-time.
+    pub fn invert_vartime(&self) -> CtOption<Self> {
+        self.to_uint()
+            .invert_odd_mod_vartime(const { &Odd::from_be_hex(MODULUS_HEX) })
+            .map(Self::from_uint_unchecked)
+            .into()
     }
 
     /// Returns the multiplicative inverse of self.
     ///
-    /// Does not check that self is non-zero.
-    const fn invert_unchecked(&self) -> Self {
-        // Adapted from addchain: github.com/mmcloughlin/addchain
-        let z = self.square();
-        let z = self.multiply(&z);
-        let t0 = z.sqn(2);
-        let z = z.multiply(&t0);
-        let t0 = z.sqn(4);
-        let z = z.multiply(&t0);
-        let t0 = z.sqn(8);
-        let z = z.multiply(&t0);
-        let t0 = z.sqn(16);
-        let z = z.multiply(&t0);
-        let t0 = z.sqn(32);
-        let z = z.multiply(&t0);
-        let t0 = z.square();
-        let t0 = self.multiply(&t0);
-        let t0 = t0.sqn(64);
-        let z = z.multiply(&t0);
-        let t0 = z.square();
-        let t0 = self.multiply(&t0);
-        let t0 = t0.sqn(129);
-        let z = z.multiply(&t0);
-        let t0 = z.square();
-        let t0 = self.multiply(&t0);
-        let t0 = t0.sqn(259);
-        let z = z.multiply(&t0);
-        let z = z.sqn(2);
-        self.multiply(&z)
+    /// # Panics
+    /// Will panic in the event `self` is zero
+    const fn invert_unwrap(&self) -> Self {
+        Self::from_uint_unchecked(
+            self.to_uint()
+                .invert_odd_mod(const { &Odd::from_be_hex(MODULUS_HEX) })
+                .expect_copied("input should be non-zero"),
+        )
     }
 
     /// Returns the square root of self mod p, or `None` if no square root
@@ -291,8 +389,27 @@ impl FieldElement {
     }
 
     /// Relax a tight field element into a loose one.
-    pub(crate) const fn relax(&self) -> LooseFieldElement {
-        LooseFieldElement(fiat_p521_relax(&self.0))
+    #[inline]
+    pub const fn relax(&self) -> LooseFieldElement {
+        let mut out = fiat_p521_loose_field_element([0; Self::LIMBS]);
+        fiat_p521_relax(&mut out, &self.0);
+        LooseFieldElement(out)
+    }
+
+    /// Raise this field element into a canonical integer representative.
+    #[inline]
+    pub(crate) const fn to_uint(self) -> Uint {
+        let field_bytes = self.to_bytes();
+        let mut uint_bytes = [0u8; Uint::LIMBS * Limb::BYTES];
+
+        let offset = uint_bytes.len() - field_bytes.0.len();
+        let mut i = 0;
+        while i < field_bytes.0.len() {
+            uint_bytes[i + offset] = field_bytes.0[i];
+            i += 1;
+        }
+
+        Uint::from_be_slice(&uint_bytes)
     }
 }
 
@@ -301,6 +418,8 @@ impl AsRef<fiat_p521_tight_field_element> for FieldElement {
         &self.0
     }
 }
+
+impl BatchInvert for FieldElement {}
 
 impl Default for FieldElement {
     fn default() -> Self {
@@ -333,9 +452,7 @@ impl Debug for FieldElement {
     ///
     /// This makes debugging easier.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mut bytes = fiat_p521_to_bytes(&self.0);
-        bytes.reverse();
-
+        let bytes = self.to_bytes();
         let formatter = base16ct::HexDisplay(&bytes);
         f.debug_tuple("FieldElement")
             .field(&format_args!("0x{formatter:X}"))
@@ -352,38 +469,33 @@ impl PartialEq for FieldElement {
 
 impl From<u32> for FieldElement {
     fn from(n: u32) -> FieldElement {
-        Self::from_uint_unchecked(U576::from(n))
+        Self::from_uint_unchecked(Uint::from(n))
     }
 }
 
 impl From<u64> for FieldElement {
     fn from(n: u64) -> FieldElement {
-        Self::from_uint_unchecked(U576::from(n))
+        Self::from_uint_unchecked(Uint::from(n))
     }
 }
 
 impl From<u128> for FieldElement {
     fn from(n: u128) -> FieldElement {
-        Self::from_uint_unchecked(U576::from(n))
+        Self::from_uint_unchecked(Uint::from(n))
     }
 }
 
 impl ConditionallySelectable for FieldElement {
     fn conditional_select(a: &Self, b: &Self, choice: Choice) -> Self {
-        let mut ret = Self::ZERO;
-
-        for i in 0..ret.0.len() {
-            ret.0[i] = u64::conditional_select(&a.0[i], &b.0[i], choice);
-        }
-
-        ret
+        let out = <[Word; Self::LIMBS]>::conditional_select(&a.0.0, &b.0.0, choice);
+        Self(fiat_p521_tight_field_element(out))
     }
 }
 
 impl ConstantTimeEq for FieldElement {
     fn ct_eq(&self, other: &Self) -> Choice {
-        let a = fiat_p521_to_bytes(&self.0);
-        let b = fiat_p521_to_bytes(&other.0);
+        let a = self.to_bytes();
+        let b = other.to_bytes();
         a.ct_eq(&b)
     }
 }
@@ -394,14 +506,14 @@ impl Field for FieldElement {
     const ZERO: Self = Self::ZERO;
     const ONE: Self = Self::ONE;
 
-    fn random(mut rng: impl RngCore) -> Self {
-        // NOTE: can't use ScalarPrimitive::random due to CryptoRng bound
+    fn try_random<R: TryRng + ?Sized>(rng: &mut R) -> Result<Self, R::Error> {
+        // NOTE: can't use ScalarValue::random due to CryptoRng bound
         let mut bytes = <FieldBytes>::default();
 
         loop {
-            rng.fill_bytes(&mut bytes);
+            rng.try_fill_bytes(&mut bytes)?;
             if let Some(fe) = Self::from_bytes(&bytes).into() {
-                return fe;
+                return Ok(fe);
             }
         }
     }
@@ -410,12 +522,10 @@ impl Field for FieldElement {
         Self::ZERO.ct_eq(self)
     }
 
-    #[must_use]
     fn square(&self) -> Self {
         self.square()
     }
 
-    #[must_use]
     fn double(&self) -> Self {
         self.double()
     }
@@ -433,17 +543,28 @@ impl Field for FieldElement {
     }
 }
 
+impl FieldExt for FieldElement {}
+impl PrimeFieldExt for FieldElement {}
+
+impl Generate for FieldElement {
+    fn try_generate_from_rng<R: TryRng + ?Sized>(rng: &mut R) -> Result<Self, R::Error> {
+        Self::try_random(rng)
+    }
+}
+
 impl PrimeField for FieldElement {
     type Repr = FieldBytes;
 
     const MODULUS: &'static str = MODULUS_HEX;
     const NUM_BITS: u32 = 521;
     const CAPACITY: u32 = 520;
-    const TWO_INV: Self = Self::from_u64(2).invert_unchecked();
+    const TWO_INV: Self = Self::from_u64(2).invert_unwrap();
     const MULTIPLICATIVE_GENERATOR: Self = Self::from_u64(3);
     const S: u32 = 1;
-    const ROOT_OF_UNITY: Self = Self::from_hex("00000000000001fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffe");
-    const ROOT_OF_UNITY_INV: Self = Self::ROOT_OF_UNITY.invert_unchecked();
+    const ROOT_OF_UNITY: Self = Self::from_hex(
+        "01fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffe",
+    );
+    const ROOT_OF_UNITY_INV: Self = Self::ROOT_OF_UNITY.invert_unwrap();
     const DELTA: Self = Self::from_u64(9);
 
     #[inline]
@@ -604,7 +725,7 @@ impl Neg for FieldElement {
 
 impl Sum for FieldElement {
     fn sum<I: Iterator<Item = Self>>(iter: I) -> Self {
-        iter.reduce(core::ops::Add::add).unwrap_or(Self::ZERO)
+        iter.reduce(Add::add).unwrap_or(Self::ZERO)
     }
 }
 
@@ -616,7 +737,7 @@ impl<'a> Sum<&'a FieldElement> for FieldElement {
 
 impl Product for FieldElement {
     fn product<I: Iterator<Item = Self>>(iter: I) -> Self {
-        iter.reduce(core::ops::Mul::mul).unwrap_or(Self::ONE)
+        iter.reduce(Mul::mul).unwrap_or(Self::ONE)
     }
 }
 
@@ -626,39 +747,50 @@ impl<'a> Product<&'a FieldElement> for FieldElement {
     }
 }
 
+// `crypto-bigint` trait impls
+
+impl Invert for FieldElement {
+    type Output = CtOption<Self>;
+
+    fn invert(&self) -> CtOption<Self> {
+        self.invert()
+    }
+
+    fn invert_vartime(&self) -> CtOption<Self> {
+        self.invert_vartime()
+    }
+}
+
+impl Retrieve for FieldElement {
+    type Output = Uint;
+
+    fn retrieve(&self) -> Uint {
+        self.to_uint()
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::FieldElement;
-    use elliptic_curve::ff::PrimeField;
+    use super::{FieldElement, Uint};
     use hex_literal::hex;
-    use primeorder::{
-        impl_field_identity_tests, impl_field_invert_tests, impl_field_sqrt_tests,
-        impl_primefield_tests,
-    };
 
-    /// t = (modulus - 1) >> S
-    const T: [u64; 9] = [
-        0xffffffffffffffff,
-        0xffffffffffffffff,
-        0xffffffffffffffff,
-        0xffffffffffffffff,
-        0xffffffffffffffff,
-        0xffffffffffffffff,
-        0xffffffffffffffff,
-        0xffffffffffffffff,
-        0x00000000000000ff,
-    ];
-
-    impl_field_identity_tests!(FieldElement);
-    impl_field_invert_tests!(FieldElement);
-    impl_field_sqrt_tests!(FieldElement);
-    impl_primefield_tests!(FieldElement, T);
+    primefield::test_primefield!(FieldElement, Uint);
 
     /// Regression test for RustCrypto/elliptic-curves#965
     #[test]
     fn decode_invalid_field_element_returns_err() {
-        let overflowing_bytes = hex!("FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF");
-        let ct_option = FieldElement::from_bytes(overflowing_bytes.as_ref().into());
+        let overflowing_bytes = hex!(
+            "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF"
+        );
+        let ct_option = FieldElement::from_bytes(&overflowing_bytes.into());
         assert!(bool::from(ct_option.is_none()));
+    }
+
+    #[test]
+    fn sqn_edge_cases() {
+        let a = FieldElement::from_u64(5);
+        assert_eq!(a.sqn(0), a);
+        assert_eq!(a.sqn(1), a.square());
+        assert_eq!(a.sqn(2), a.square().square());
     }
 }

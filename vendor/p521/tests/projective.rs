@@ -4,15 +4,15 @@
 
 use elliptic_curve::{
     group::ff::PrimeField,
-    sec1::{self, ToEncodedPoint},
+    sec1::{self, ToSec1Point},
 };
 use p521::{
-    test_vectors::group::{ADD_TEST_VECTORS, MUL_TEST_VECTORS},
     AffinePoint, ProjectivePoint, Scalar,
+    test_vectors::group::{ADD_TEST_VECTORS, MUL_TEST_VECTORS},
 };
-use primeorder::{impl_projective_arithmetic_tests, Double};
+use primeorder::{Double, test_projective_arithmetic};
 
-impl_projective_arithmetic_tests!(
+test_projective_arithmetic!(
     AffinePoint,
     ProjectivePoint,
     Scalar,

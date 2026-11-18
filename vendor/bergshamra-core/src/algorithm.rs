@@ -91,6 +91,15 @@ pub const ML_DSA_44: &str = "http://www.aleksey.com/xmlsec/2025/12/xmldsig-more#
 pub const ML_DSA_65: &str = "http://www.aleksey.com/xmlsec/2025/12/xmldsig-more#ml-dsa-65";
 pub const ML_DSA_87: &str = "http://www.aleksey.com/xmlsec/2025/12/xmldsig-more#ml-dsa-87";
 
+// W3C `xmldsig-more` (2026/08) identifiers for the same ML-DSA parameter
+// sets, as used by SAML metadata feeds signed with the W3C namespace. They
+// are accepted wherever the xmlsec identifiers above are; a template keeps
+// whichever identifier it declares.
+
+pub const ML_DSA_44_W3C: &str = "http://www.w3.org/2026/08/xmldsig-more#ml-dsa-44";
+pub const ML_DSA_65_W3C: &str = "http://www.w3.org/2026/08/xmldsig-more#ml-dsa-65";
+pub const ML_DSA_87_W3C: &str = "http://www.w3.org/2026/08/xmldsig-more#ml-dsa-87";
+
 // ── SLH-DSA (FIPS-205) signature algorithms ───────────────────────────
 
 pub const SLH_DSA_SHA2_128F: &str =
@@ -105,6 +114,19 @@ pub const SLH_DSA_SHA2_256F: &str =
     "http://www.aleksey.com/xmlsec/2025/12/xmldsig-more#slh-dsa-sha2-256f";
 pub const SLH_DSA_SHA2_256S: &str =
     "http://www.aleksey.com/xmlsec/2025/12/xmldsig-more#slh-dsa-sha2-256s";
+
+// W3C `xmldsig-more` (2026/08) identifiers for the same SLH-DSA SHA2
+// parameter sets (draft-eastlake-rfc9231bis-xmlsec-uris, section 3.3.16).
+// Accepted wherever the xmlsec identifiers above are; a template keeps
+// whichever identifier it declares. The SHAKE parameter sets defined there
+// are not implemented.
+
+pub const SLH_DSA_SHA2_128F_W3C: &str = "http://www.w3.org/2026/08/xmldsig-more#slh-dsa-sha2-128f";
+pub const SLH_DSA_SHA2_128S_W3C: &str = "http://www.w3.org/2026/08/xmldsig-more#slh-dsa-sha2-128s";
+pub const SLH_DSA_SHA2_192F_W3C: &str = "http://www.w3.org/2026/08/xmldsig-more#slh-dsa-sha2-192f";
+pub const SLH_DSA_SHA2_192S_W3C: &str = "http://www.w3.org/2026/08/xmldsig-more#slh-dsa-sha2-192s";
+pub const SLH_DSA_SHA2_256F_W3C: &str = "http://www.w3.org/2026/08/xmldsig-more#slh-dsa-sha2-256f";
+pub const SLH_DSA_SHA2_256S_W3C: &str = "http://www.w3.org/2026/08/xmldsig-more#slh-dsa-sha2-256s";
 
 // ── Block cipher algorithms ──────────────────────────────────────────
 

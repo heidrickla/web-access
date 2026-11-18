@@ -13,7 +13,7 @@
 edition = "2021"
 rust-version = "1.88"
 name = "tsp-ltv"
-version = "0.5.0"
+version = "0.6.1"
 build = false
 autolib = false
 autobins = false
@@ -31,6 +31,8 @@ keywords = [
 ]
 categories = ["cryptography"]
 license = "BSD-2-Clause"
+repository = "https://github.com/kushaldas/tsp-ltv"
+resolver = "3"
 
 [features]
 aws-lc = ["kryptering/aws-lc"]
@@ -75,7 +77,6 @@ path = "tests/fips_initialization.rs"
 [dependencies.base64]
 version = "0.22"
 
-
 [dependencies.cms]
 version = "0.2"
 features = ["alloc"]
@@ -100,7 +101,7 @@ features = ["std"]
 default-features = false
 
 [dependencies.kryptering]
-version = "0.6.0"
+version = "0.7.0"
 default-features = false
 
 [dependencies.log]
@@ -148,42 +149,13 @@ optional = true
 version = "0.2"
 features = ["pem"]
 
-[dev-dependencies.digest]
-version = "0.10"
-
-[dev-dependencies.dsa]
-version = "0.6"
-
-[dev-dependencies.ecdsa]
-version = "0.16"
-features = [
-    "signing",
-    "verifying",
-    "der",
-]
-
-[dev-dependencies.ed25519-dalek]
-version = "2"
-features = ["pem"]
-
-[dev-dependencies.md-5]
-version = "0.10"
-features = ["oid"]
-
 [dev-dependencies.p256]
-version = "0.13"
+version = "0.14"
 features = ["ecdsa"]
 
 [dev-dependencies.p384]
-version = "0.13"
+version = "0.14"
 features = ["ecdsa"]
-
-[dev-dependencies.p521]
-version = "0.13"
-features = [
-    "ecdsa",
-    "pkcs8",
-]
 
 [dev-dependencies.rand]
 version = "0.8"
@@ -201,12 +173,6 @@ features = ["oid"]
 
 [dev-dependencies.sha2]
 version = "0.10"
-
-[dev-dependencies.sha3]
-version = "0.10"
-
-[dev-dependencies.signature]
-version = "2"
 
 [dev-dependencies.tempfile]
 version = "3"

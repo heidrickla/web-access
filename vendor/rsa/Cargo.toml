@@ -10,15 +10,20 @@
 # See Cargo.toml.orig for the original contents.
 
 [package]
-edition = "2021"
-rust-version = "1.65"
+edition = "2024"
+rust-version = "1.87"
 name = "rsa"
-version = "0.9.10"
+version = "0.10.0"
 authors = [
     "RustCrypto Developers",
     "dignifiedquire <dignifiedquire@gmail.com>",
 ]
 build = false
+exclude = [
+    "checkct/",
+    "marvin-toolkit/",
+    "thirdparty/",
+]
 autolib = false
 autobins = false
 autoexamples = false
@@ -38,48 +43,52 @@ license = "MIT OR Apache-2.0"
 repository = "https://github.com/RustCrypto/RSA"
 
 [package.metadata.docs.rs]
-features = [
-    "std",
-    "pem",
-    "serde",
-    "hazmat",
-    "sha2",
-]
-rustdoc-args = [
-    "--cfg",
-    "docsrs",
-]
+all-features = true
 
 [features]
 default = [
     "std",
-    "pem",
-    "u64_digit",
+    "encoding",
+    "getrandom",
 ]
-getrandom = ["rand_core/getrandom"]
+encoding = [
+    "dep:pkcs1",
+    "dep:pkcs8",
+    "dep:spki",
+]
+getrandom = [
+    "crypto-bigint/getrandom",
+    "crypto-common/getrandom",
+]
 hazmat = []
-nightly = ["num-bigint/nightly"]
-pem = [
-    "pkcs1/pem",
-    "pkcs8/pem",
-]
+pkcs1v15 = []
 pkcs5 = ["pkcs8/encryption"]
 serde = [
+    "encoding",
     "dep:serde",
-    "num-bigint/serde",
+    "dep:serdect",
+    "crypto-bigint/serde",
 ]
 std = [
-    "digest/std",
-    "pkcs1/std",
-    "pkcs8/std",
-    "rand_core/std",
-    "signature/std",
+    "pkcs1?/std",
+    "pkcs8?/std",
 ]
-u64_digit = ["num-bigint/u64_digit"]
 
 [lib]
 name = "rsa"
 path = "src/lib.rs"
+
+[[test]]
+name = "crt_coefficient"
+path = "tests/crt_coefficient.rs"
+
+[[test]]
+name = "generate"
+path = "tests/generate.rs"
+
+[[test]]
+name = "key_size"
+path = "tests/key_size.rs"
 
 [[test]]
 name = "pkcs1"
@@ -94,59 +103,87 @@ name = "pkcs8"
 path = "tests/pkcs8.rs"
 
 [[test]]
+name = "private_key"
+path = "tests/private_key.rs"
+
+[[test]]
 name = "proptests"
 path = "tests/proptests.rs"
+
+[[test]]
+name = "rfc8017"
+path = "tests/rfc8017.rs"
+
+[[test]]
+name = "signature_size"
+path = "tests/signature_size.rs"
+
+[[test]]
+name = "signing_blinding"
+path = "tests/signing_blinding.rs"
+
+[[test]]
+name = "wycheproof"
+path = "tests/wycheproof.rs"
 
 [[bench]]
 name = "key"
 path = "benches/key.rs"
 
 [dependencies.const-oid]
-version = "0.9"
+version = "0.10"
+default-features = false
+
+[dependencies.crypto-bigint]
+version = "0.7.11"
+features = [
+    "zeroize",
+    "alloc",
+]
+default-features = false
+
+[dependencies.crypto-common]
+version = "0.2"
+features = ["rand_core"]
+default-features = false
+
+[dependencies.crypto-primes]
+version = "0.7"
 default-features = false
 
 [dependencies.digest]
-version = "0.10.5"
+version = "0.11"
 features = [
     "alloc",
     "oid",
 ]
 default-features = false
 
-[dependencies.num-bigint]
-version = "0.8.6"
-features = [
-    "i128",
-    "prime",
-    "zeroize",
-]
-default-features = false
-package = "num-bigint-dig"
-
-[dependencies.num-integer]
-version = "0.1.39"
-default-features = false
-
-[dependencies.num-traits]
-version = "0.2.9"
-features = ["libm"]
+[dependencies.hmac]
+version = "0.13"
+features = ["zeroize"]
 default-features = false
 
 [dependencies.pkcs1]
-version = "0.7.5"
+version = "0.8"
 features = [
     "alloc",
-    "pkcs8",
+    "pem",
 ]
+optional = true
 default-features = false
 
 [dependencies.pkcs8]
-version = "0.10.2"
-features = ["alloc"]
+version = "0.11"
+features = [
+    "alloc",
+    "pem",
+]
+optional = true
 default-features = false
 
 [dependencies.rand_core]
-version = "0.6.4"
+version = "0.10"
 default-features = false
 
 [dependencies.serde]
@@ -155,20 +192,26 @@ features = ["derive"]
 optional = true
 default-features = false
 
+[dependencies.serdect]
+version = "0.4"
+optional = true
+
 [dependencies.sha1]
-version = "0.10.5"
+version = "0.11"
 features = ["oid"]
 optional = true
 default-features = false
 
 [dependencies.sha2]
-version = "0.10.6"
-features = ["oid"]
-optional = true
+version = "0.11"
+features = [
+    "oid",
+    "zeroize",
+]
 default-features = false
 
 [dependencies.signature]
-version = ">2.0, <2.3"
+version = "3"
 features = [
     "alloc",
     "digest",
@@ -177,58 +220,102 @@ features = [
 default-features = false
 
 [dependencies.spki]
-version = "0.7.3"
+version = "0.8"
 features = ["alloc"]
-default-features = false
-
-[dependencies.subtle]
-version = "2.1.1"
+optional = true
 default-features = false
 
 [dependencies.zeroize]
-version = "1.5"
+version = "1.8"
 features = ["alloc"]
+default-features = true
 
 [dev-dependencies.base64ct]
 version = "1"
 features = ["alloc"]
 
+[dev-dependencies.hex]
+version = "0.4.3"
+features = ["serde"]
+
 [dev-dependencies.hex-literal]
-version = "0.4.1"
+version = "1"
 
 [dev-dependencies.proptest]
 version = "1"
 
 [dev-dependencies.rand]
-version = "0.8"
-
-[dev-dependencies.rand_chacha]
-version = "0.3"
+version = "0.10"
+features = ["chacha"]
 
 [dev-dependencies.rand_core]
-version = "0.6"
+version = "0.10"
 default-features = false
 
-[dev-dependencies.rand_xorshift]
-version = "0.3"
+[dev-dependencies.rstest]
+version = "0.28"
+
+[dev-dependencies.serde]
+version = "1.0.184"
+features = ["derive"]
+
+[dev-dependencies.serde_json]
+version = "1.0.138"
 
 [dev-dependencies.serde_test]
 version = "1.0.89"
 
 [dev-dependencies.sha1]
-version = "0.10.5"
-features = ["oid"]
-default-features = false
-
-[dev-dependencies.sha2]
-version = "0.10.6"
+version = "0.11"
 features = ["oid"]
 default-features = false
 
 [dev-dependencies.sha3]
-version = "0.10.7"
+version = "0.12"
 features = ["oid"]
 default-features = false
+
+[lints.clippy]
+borrow_as_ptr = "warn"
+cast_lossless = "warn"
+cast_possible_truncation = "warn"
+cast_possible_wrap = "warn"
+cast_precision_loss = "warn"
+cast_sign_loss = "warn"
+checked_conversions = "warn"
+implicit_saturating_sub = "warn"
+integer_division_remainder_used = "warn"
+manual_assert = "warn"
+map_unwrap_or = "warn"
+missing_errors_doc = "warn"
+missing_panics_doc = "warn"
+mod_module_files = "warn"
+must_use_candidate = "warn"
+needless_range_loop = "allow"
+ptr_as_ptr = "warn"
+redundant_closure_for_method_calls = "warn"
+ref_as_ptr = "warn"
+return_self_not_must_use = "warn"
+semicolon_if_nothing_returned = "warn"
+std_instead_of_alloc = "warn"
+std_instead_of_core = "warn"
+trivially_copy_pass_by_ref = "warn"
+undocumented_unsafe_blocks = "warn"
+unnecessary_safety_comment = "warn"
+unwrap_in_result = "warn"
+unwrap_used = "warn"
+
+[lints.rust]
+missing_copy_implementations = "warn"
+missing_debug_implementations = "warn"
+missing_docs = "warn"
+trivial_casts = "warn"
+trivial_numeric_casts = "warn"
+unused_lifetimes = "warn"
+unused_qualifications = "warn"
+
+[profile.bench]
+debug = 2
 
 [profile.dev]
 opt-level = 2

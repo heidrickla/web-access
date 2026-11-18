@@ -16,41 +16,46 @@
 //!
 //! ## Signing/Verification Example
 //!
-//! This example requires the `ecdsa` Cargo feature is enabled:
-//!
-//! ```
-//! # #[cfg(feature = "ecdsa")]
-//! # {
-//! use p384::ecdsa::{signature::Signer, Signature, SigningKey};
-//! use rand_core::OsRng; // requires 'getrandom' feature
+#![cfg_attr(all(feature = "ecdsa", feature = "getrandom"), doc = "```")]
+#![cfg_attr(not(all(feature = "ecdsa", feature = "getrandom")), doc = "```ignore")]
+//! # fn main() -> Result<(), Box<dyn core::error::Error>> {
+//! // NOTE: requires the `ecdsa` and `getrandom` crate features are enabled
+//! use p384::{
+//!     ecdsa::{SigningKey, Signature, signature::Signer},
+//!     elliptic_curve::Generate,
+//!     SecretKey,
+//! };
 //!
 //! // Signing
-//! let signing_key = SigningKey::random(&mut OsRng); // Serialize with `::to_bytes()`
+//! let signing_key = SigningKey::generate(); // Serialize with `::to_bytes()`
+//! let verifying_key_bytes = signing_key.verifying_key().to_sec1_point(false); // 97-bytes
+//!
 //! let message = b"ECDSA proves knowledge of a secret number in the context of a single message";
 //! let signature: Signature = signing_key.sign(message);
 //!
 //! // Verification
-//! use p384::ecdsa::{signature::Verifier, VerifyingKey};
+//! use p384::{Sec1Point, ecdsa::{VerifyingKey, signature::Verifier}};
 //!
-//! let verifying_key = VerifyingKey::from(&signing_key); // Serialize with `::to_encoded_point()`
-//! assert!(verifying_key.verify(message, &signature).is_ok());
+//! let verifying_key = VerifyingKey::from_sec1_bytes(verifying_key_bytes.as_ref())?;
+//! verifying_key.verify(message, &signature)?;
+//! # Ok(())
 //! # }
 //! ```
 
 pub use ecdsa_core::signature::{self, Error};
-#[cfg(feature = "ecdsa")]
-use {
-    crate::{AffinePoint, Scalar},
-    ecdsa_core::hazmat::{SignPrimitive, VerifyPrimitive},
-};
 
 use super::NistP384;
+use ecdsa_core::EcdsaCurve;
 
 /// ECDSA/P-384 signature (fixed-size)
 pub type Signature = ecdsa_core::Signature<NistP384>;
 
 /// ECDSA/P-384 signature (ASN.1 DER encoded)
 pub type DerSignature = ecdsa_core::der::Signature<NistP384>;
+
+impl EcdsaCurve for NistP384 {
+    const NORMALIZE_S: bool = false;
+}
 
 /// ECDSA/P-384 signing key
 #[cfg(feature = "ecdsa")]
@@ -61,28 +66,22 @@ pub type SigningKey = ecdsa_core::SigningKey<NistP384>;
 pub type VerifyingKey = ecdsa_core::VerifyingKey<NistP384>;
 
 #[cfg(feature = "sha384")]
-impl ecdsa_core::hazmat::DigestPrimitive for NistP384 {
+impl ecdsa_core::DigestAlgorithm for NistP384 {
     type Digest = sha2::Sha384;
 }
-
-#[cfg(feature = "ecdsa")]
-impl SignPrimitive<NistP384> for Scalar {}
-
-#[cfg(feature = "ecdsa")]
-impl VerifyPrimitive<NistP384> for AffinePoint {}
 
 #[cfg(all(test, feature = "ecdsa"))]
 mod tests {
     use crate::{
+        AffinePoint, Sec1Point, SecretKey,
         ecdsa::{
-            signature::hazmat::{PrehashSigner, PrehashVerifier},
-            signature::Signer,
             Signature, SigningKey, VerifyingKey,
+            signature::Signer,
+            signature::hazmat::{PrehashSigner, PrehashVerifier},
         },
-        AffinePoint, EncodedPoint, SecretKey,
     };
 
-    use elliptic_curve::{generic_array::GenericArray, sec1::FromEncodedPoint};
+    use elliptic_curve::sec1::FromSec1Point;
     use hex_literal::hex;
     use sha2::Digest;
 
@@ -90,7 +89,9 @@ mod tests {
     // <https://tools.ietf.org/html/rfc6979#appendix-A.2.6>
     #[test]
     fn rfc6979() {
-        let x = hex!("6b9d3dad2e1b8c1c05b19875b6659f4de23c3b667bf297ba9aa47740787137d896d5724e4c70a825f872c9ea60d2edf5");
+        let x = hex!(
+            "6b9d3dad2e1b8c1c05b19875b6659f4de23c3b667bf297ba9aa47740787137d896d5724e4c70a825f872c9ea60d2edf5"
+        );
         let signer = SigningKey::from_bytes(&x.into()).unwrap();
         let signature: Signature = signer.sign(b"sample");
         assert_eq!(
@@ -111,10 +112,12 @@ mod tests {
         );
     }
 
-    // Test signing with PrehashSigner using SHA-256 which output is smaller than P-384 field size.
+    // Test signing with PrehashSigner using SHA-256 whose output is smaller than P-384 field size.
     #[test]
     fn prehash_signer_signing_with_sha256() {
-        let x = hex!("6b9d3dad2e1b8c1c05b19875b6659f4de23c3b667bf297ba9aa47740787137d896d5724e4c70a825f872c9ea60d2edf5");
+        let x = hex!(
+            "6b9d3dad2e1b8c1c05b19875b6659f4de23c3b667bf297ba9aa47740787137d896d5724e4c70a825f872c9ea60d2edf5"
+        );
         let signer = SigningKey::from_bytes(&x.into()).unwrap();
         let digest = sha2::Sha256::digest(b"test");
         let signature: Signature = signer.sign_prehash(&digest).unwrap();
@@ -127,24 +130,24 @@ mod tests {
         );
     }
 
-    // Test verifying with PrehashVerifier using SHA-256 which output is smaller than P-384 field size.
+    // Test verifying with PrehashVerifier using SHA-256 whose output is smaller than P-384 field size.
     #[test]
     fn prehash_signer_verification_with_sha256() {
         // The following test vector adapted from the FIPS 186-4 ECDSA test vectors
         // (P-384, SHA-256, from `SigGen.txt` in `186-4ecdsatestvectors.zip`)
         // <https://csrc.nist.gov/projects/cryptographic-algorithm-validation-program/digital-signatures>
         let verifier = VerifyingKey::from_affine(
-            AffinePoint::from_encoded_point(
-                &EncodedPoint::from_affine_coordinates(
-                    GenericArray::from_slice(&hex!("0400193b21f07cd059826e9453d3e96dd145041c97d49ff6b7047f86bb0b0439e909274cb9c282bfab88674c0765bc75")),
-                    GenericArray::from_slice(&hex!("f70d89c52acbc70468d2c5ae75c76d7f69b76af62dcf95e99eba5dd11adf8f42ec9a425b0c5ec98e2f234a926b82a147")),
+            AffinePoint::from_sec1_point(
+                &Sec1Point::from_affine_coordinates(
+                    &hex!("0400193b21f07cd059826e9453d3e96dd145041c97d49ff6b7047f86bb0b0439e909274cb9c282bfab88674c0765bc75").into(),
+                    &hex! ("f70d89c52acbc70468d2c5ae75c76d7f69b76af62dcf95e99eba5dd11adf8f42ec9a425b0c5ec98e2f234a926b82a147").into(),
                     false,
                 ),
             ).unwrap()
         ).unwrap();
         let signature = Signature::from_scalars(
-            GenericArray::clone_from_slice(&hex!("b11db00cdaf53286d4483f38cd02785948477ed7ebc2ad609054551da0ab0359978c61851788aa2ec3267946d440e878")),
-            GenericArray::clone_from_slice(&hex!("16007873c5b0604ce68112a8fee973e8e2b6e3319c683a762ff5065a076512d7c98b27e74b7887671048ac027df8cbf2")),
+            hex!("b11db00cdaf53286d4483f38cd02785948477ed7ebc2ad609054551da0ab0359978c61851788aa2ec3267946d440e878"),
+            hex!("16007873c5b0604ce68112a8fee973e8e2b6e3319c683a762ff5065a076512d7c98b27e74b7887671048ac027df8cbf2"),
         ).unwrap();
         let result = verifier.verify_prehash(
             &hex!("bbbd0a5f645d3fda10e288d172b299455f9dff00e0fbc2833e18cd017d7f3ed1"),
@@ -169,12 +172,12 @@ mod tests {
     }
 
     mod sign {
-        use crate::{test_vectors::ecdsa::ECDSA_TEST_VECTORS, NistP384};
+        use crate::{NistP384, test_vectors::ecdsa::ECDSA_TEST_VECTORS};
         ecdsa_core::new_signing_test!(NistP384, ECDSA_TEST_VECTORS);
     }
 
     mod verify {
-        use crate::{test_vectors::ecdsa::ECDSA_TEST_VECTORS, NistP384};
+        use crate::{NistP384, test_vectors::ecdsa::ECDSA_TEST_VECTORS};
         ecdsa_core::new_verification_test!(NistP384, ECDSA_TEST_VECTORS);
     }
 

@@ -10,15 +10,21 @@
 # See Cargo.toml.orig for the original contents.
 
 [package]
-edition = "2018"
+edition = "2024"
+rust-version = "1.85"
 name = "ripemd"
-version = "0.1.3"
+version = "0.2.0"
 authors = ["RustCrypto Developers"]
+build = false
+autolib = false
+autobins = false
+autoexamples = false
+autotests = false
+autobenches = false
 description = "Pure Rust implementation of the RIPEMD hash functions"
 documentation = "https://docs.rs/ripemd"
 readme = "README.md"
 keywords = [
-    "crypto",
     "ripemd",
     "hash",
     "digest",
@@ -30,17 +36,36 @@ categories = [
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/RustCrypto/hashes"
 
+[package.metadata.docs.rs]
+all-features = true
+
+[features]
+alloc = ["digest/alloc"]
+default = [
+    "alloc",
+    "oid",
+]
+oid = ["digest/oid"]
+zeroize = ["digest/zeroize"]
+
+[lib]
+name = "ripemd"
+path = "src/lib.rs"
+
+[[test]]
+name = "mod"
+path = "tests/mod.rs"
+
+[[bench]]
+name = "mod"
+path = "benches/mod.rs"
+
 [dependencies.digest]
-version = "0.10.4"
+version = "0.11"
 
 [dev-dependencies.digest]
-version = "0.10.4"
+version = "0.11"
 features = ["dev"]
 
 [dev-dependencies.hex-literal]
-version = "0.2.2"
-
-[features]
-default = ["std"]
-oid = ["digest/oid"]
-std = ["digest/std"]
+version = "1"

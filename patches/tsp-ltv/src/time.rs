@@ -132,8 +132,11 @@ impl Sub<SignedDuration> for UtcDateTime {
 }
 
 /// A duration in chrono's `TimeDelta` text, ISO 8601 seconds (`PT86400S`).
+/// Only the freshness errors of the `ltv` feature print one.
+#[cfg(feature = "ltv")]
 pub(crate) struct IsoSeconds(pub SignedDuration);
 
+#[cfg(feature = "ltv")]
 impl fmt::Display for IsoSeconds {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let sign = if self.0.is_negative() { "-" } else { "" };
@@ -201,6 +204,7 @@ mod tests {
         assert!(start.duration_since(end).is_negative());
     }
 
+    #[cfg(feature = "ltv")]
     #[test]
     fn durations_read_as_chrono_did() {
         assert_eq!(

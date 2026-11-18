@@ -3,6 +3,7 @@ use crate::{
     crypto::{G, H},
     param::{Eta, MaskSamplingSize},
 };
+use ctutils::{CtLt, CtSelect};
 use hybrid_array::Array;
 use module_lattice::{ArraySize, Field, Truncate};
 #[cfg(feature = "zeroize")]
@@ -31,26 +32,11 @@ fn coeff_from_three_bytes(b: [u8; 3]) -> Option<Elem> {
 fn coeff_from_half_byte(b: u8, eta: Eta) -> Option<Elem> {
     match eta {
         Eta::Two if b < 15 => {
-            let b = Int::from(match b {
-                b if b < 5 => b,
-                b if b < 10 => b - 5,
-                _ => b - 10,
-            });
-
-            if b <= 2 {
-                Some(Elem::new(2 - b))
-            } else {
-                Some(-Elem::new(b - 2))
-            }
-        }
-        Eta::Four if b < 9 => {
             let b = Int::from(b);
-            if b <= 4 {
-                Some(Elem::new(4 - b))
-            } else {
-                Some(-Elem::new(b - 4))
-            }
+            let sub = Int::ct_select(&10, &Int::ct_select(&5, &0, b.ct_lt(&5)), b.ct_lt(&10));
+            Some(Elem::new(2) - Elem::new(b - sub))
         }
+        Eta::Four if b < 9 => Some(Elem::new(4) - Elem::new(b.into())),
         _ => None,
     }
 }
@@ -186,11 +172,11 @@ fn rej_bounded_poly(rho: &[u8], eta: Eta, r: u16) -> Polynomial {
 
 // Algorithm 32 ExpandA
 pub(crate) fn expand_a<K: ArraySize, L: ArraySize>(rho: &[u8]) -> NttMatrix<K, L> {
-    NttMatrix::new(Array::from_fn(|r| {
+    NttMatrix::from_fn(|r| {
         NttVector::new(Array::from_fn(|s| {
             rej_ntt_poly(rho, Truncate::truncate(r), Truncate::truncate(s))
         }))
-    }))
+    })
 }
 
 // Algorithm 33 ExpandS
@@ -215,13 +201,22 @@ where
 {
     Vector::new(Array::from_fn(|r| {
         let r: u16 = Truncate::truncate(r);
-        let v = H::default()
-            .absorb(rho)
-            .absorb(&(mu + r).to_le_bytes())
-            .squeeze_new::<Gamma1::SampleSize>();
+        let v = expand_mask_xof::<Gamma1>(rho, mu + r);
 
         Gamma1::unpack(&v)
     }))
+}
+
+/// Expand one mask polynomial's seed before decoding it into coefficients.
+#[inline]
+pub(crate) fn expand_mask_xof<Gamma1: MaskSamplingSize>(
+    rho: &[u8],
+    nonce: u16,
+) -> Array<u8, Gamma1::SampleSize> {
+    H::default()
+        .absorb(rho)
+        .absorb(&nonce.to_le_bytes())
+        .squeeze_new::<Gamma1::SampleSize>()
 }
 
 #[cfg(test)]

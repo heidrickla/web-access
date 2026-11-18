@@ -1,11 +1,17 @@
+//! Integration tests for `dsa::SigningKey`.
+
 // We abused the deprecated attribute for unsecure key sizes
 // But we want to use those small key sizes for fast tests
 #![allow(deprecated)]
+#![cfg(all(feature = "hazmat", feature = "pkcs8"))]
 
+use crypto_bigint::{
+    BoxedUint, Odd,
+    modular::{BoxedMontyForm, BoxedMontyParams},
+};
 use digest::Digest;
 use dsa::{Components, KeySize, SigningKey};
-use num_bigint::BigUint;
-use num_traits::Zero;
+use getrandom::{SysRng, rand_core::UnwrapErr};
 use pkcs8::{DecodePrivateKey, EncodePrivateKey, LineEnding};
 use sha1::Sha1;
 use signature::{DigestVerifier, RandomizedDigestSigner};
@@ -13,9 +19,10 @@ use signature::{DigestVerifier, RandomizedDigestSigner};
 const OPENSSL_PEM_PRIVATE_KEY: &str = include_str!("pems/private.pem");
 
 fn generate_keypair() -> SigningKey {
-    let mut rng = rand::thread_rng();
-    let components = Components::generate(&mut rng, KeySize::DSA_1024_160);
-    SigningKey::generate(&mut rng, components)
+    let mut rng = UnwrapErr(SysRng);
+    let components =
+        Components::try_generate_from_rng_with_key_size(&mut rng, KeySize::DSA_1024_160).unwrap();
+    SigningKey::try_generate_from_rng_with_components(&mut rng, components).unwrap()
 }
 
 #[test]
@@ -45,13 +52,22 @@ fn sign_and_verify() {
 
     let signing_key = generate_keypair();
     let verifying_key = signing_key.verifying_key();
+    let mut rng = UnwrapErr(SysRng);
 
     let signature =
-        signing_key.sign_digest_with_rng(&mut rand::thread_rng(), Sha1::new().chain_update(DATA));
+        signing_key.sign_digest_with_rng(&mut rng, |digest: &mut Sha1| digest.update(DATA));
 
-    assert!(verifying_key
-        .verify_digest(Sha1::new().chain_update(DATA), &signature)
-        .is_ok());
+    assert!(
+        verifying_key
+            .verify_digest(
+                |digest: &mut Sha1| {
+                    digest.update(DATA);
+                    Ok(())
+                },
+                &signature
+            )
+            .is_ok()
+    );
 }
 
 #[test]
@@ -59,13 +75,16 @@ fn verify_validity() {
     let signing_key = generate_keypair();
     let components = signing_key.verifying_key().components();
 
+    let params = BoxedMontyParams::new(Odd::new((**components.p()).clone()).unwrap());
+    let form = BoxedMontyForm::new((**components.g()).clone(), &params);
+
     assert!(
-        BigUint::zero() < *signing_key.x() && signing_key.x() < components.q(),
+        BoxedUint::zero() < **signing_key.x() && signing_key.x() < components.q(),
         "Requirement 0<x<q not met"
     );
     assert_eq!(
-        *signing_key.verifying_key().y(),
-        components.g().modpow(signing_key.x(), components.p()),
+        **signing_key.verifying_key().y(),
+        form.pow(signing_key.x()).retrieve(),
         "Requirement y=(g^x)%p not met"
     );
 }

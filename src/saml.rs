@@ -922,6 +922,7 @@ mod tests {
     const BOTH: &str = include_str!("../tests/fixtures/saml/response-both-signed.xml");
     const RESPONSE_ONLY: &str = include_str!("../tests/fixtures/saml/response-response-signed.xml");
     const KEY_B: &str = include_str!("../tests/fixtures/saml/response-key-b.xml");
+    const ELSEWHERE: &str = include_str!("../tests/fixtures/saml/response-signed-elsewhere.xml");
     const SID: &str = "S-1-5-21-1004336348-1177238915-682003330-1105";
     const ACS: &str = "https://access.example.test/api/saml/acs";
 
@@ -1046,6 +1047,32 @@ mod tests {
             SIGNED.replace(signed, &hidden),
         ] {
             refused(sp().take(&xml), "exactly one assertion");
+        }
+    }
+
+    #[test]
+    fn a_valid_signature_on_another_element_is_refused() {
+        // Signed by the identity provider's key over the element that holds it, beside a valid
+        // assertion signature: only the Response and the Assertion may carry a signature.
+        refused(
+            sp().take(ELSEWHERE),
+            "somewhere other than the Response or the Assertion",
+        );
+    }
+
+    #[test]
+    fn an_id_on_two_elements_is_refused() {
+        // The assertion's ID on a second element before it, after it, and under another ID
+        // attribute name: a reference must name one element, whichever one an ID map would keep.
+        for xml in [
+            SIGNED.replacen("<saml:Issuer>", "<saml:Issuer ID=\"_a1\">", 1),
+            SIGNED.replacen("<saml:Issuer>", "<saml:Issuer Id=\"_a1\">", 1),
+            SIGNED.replace(
+                "</samlp:Response>",
+                "<samlp:Extensions ID=\"_a1\"/></samlp:Response>",
+            ),
+        ] {
+            refused(sp().take(&xml), "duplicate ID");
         }
     }
 
@@ -1175,6 +1202,10 @@ mod tests {
             (
                 "<ds:Transform Algorithm=\"http://www.w3.org/2001/10/xml-exc-c14n#\"/>",
                 "",
+            ),
+            (
+                "<ds:Transform Algorithm=\"http://www.w3.org/2001/10/xml-exc-c14n#\"/>",
+                "<ds:Transform Algorithm=\"http://www.w3.org/TR/2001/REC-xml-c14n-20010315\"/>",
             ),
         ] {
             assert!(SIGNED.contains(from), "{from}");

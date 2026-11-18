@@ -61,7 +61,7 @@
 //! # fn main() {
 //! use bigint::{ToBigInt, RandBigInt};
 //!
-//! let mut rng = rand::thread_rng();
+//! let mut rng = rand::rng();
 //! let a = rng.gen_bigint(1000);
 //!
 //! let low = -10000.to_bigint().unwrap();
@@ -79,7 +79,7 @@
 //!
 //! ## Compatibility
 //!
-//! The `num-bigint-dig` crate is tested for rustc 1.56 and greater.
+//! The `num-bigint-dig` crate is tested for rustc 1.65 and greater.
 //!
 //! ## `no_std` compatibility
 //!
@@ -111,8 +111,7 @@ extern crate std;
 extern crate smallvec;
 
 #[cfg(feature = "prime")]
-#[macro_use]
-extern crate lazy_static;
+extern crate once_cell;
 
 extern crate num_integer as integer;
 

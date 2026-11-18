@@ -1,19 +1,48 @@
+#![cfg(feature = "hazmat")]
 //!
 //! Generate a DSA keypair
 //!
 
-use crate::{generate::components, Components, SigningKey, VerifyingKey};
-use num_bigint::{BigUint, RandBigInt};
-use num_traits::One;
-use signature::rand_core::CryptoRngCore;
+use crate::{Components, VerifyingKey, generate::components, signing_key::SigningKey};
+use crypto_bigint::{BoxedUint, NonZero, RandomMod};
+use signature::rand_core::TryCryptoRng;
 
-/// Generate a new keypair
+/// Generate a new signing keypair.
 #[inline]
-pub fn keypair(rng: &mut impl CryptoRngCore, components: Components) -> SigningKey {
-    let x = rng.gen_biguint_range(&BigUint::one(), components.q());
-    let y = components::public(&components, &x);
+pub(crate) fn signing_keypair<R: TryCryptoRng + ?Sized>(
+    rng: &mut R,
+    components: Components,
+) -> Result<SigningKey, R::Error> {
+    #[inline]
+    fn find_non_zero_x<R: TryCryptoRng + ?Sized>(
+        rng: &mut R,
+        components: &Components,
+    ) -> Result<NonZero<BoxedUint>, R::Error> {
+        loop {
+            let x = BoxedUint::try_random_mod_vartime(rng, components.q())?;
+            if let Some(x) = NonZero::new(x).into() {
+                return Ok(x);
+            }
+        }
+    }
 
-    VerifyingKey::from_components(components, y)
-        .and_then(|verifying_key| SigningKey::from_components(verifying_key, x))
-        .expect("[Bug] Newly generated keypair considered invalid")
+    #[inline]
+    fn find_components<R: TryCryptoRng + ?Sized>(
+        rng: &mut R,
+        components: &Components,
+    ) -> Result<(NonZero<BoxedUint>, NonZero<BoxedUint>), R::Error> {
+        loop {
+            let x = find_non_zero_x(rng, components)?;
+
+            if let Some(y) = components::public(components, &x).into_option() {
+                return Ok((x, y));
+            }
+        }
+    }
+
+    let (x, y) = find_components(rng, &components)?;
+
+    Ok(VerifyingKey::from_components(components, y.get())
+        .and_then(|verifying_key| SigningKey::from_components(verifying_key, x.get()))
+        .expect("[Bug] Newly generated keypair considered invalid"))
 }

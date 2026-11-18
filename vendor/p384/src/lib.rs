@@ -1,5 +1,5 @@
 #![no_std]
-#![cfg_attr(docsrs, feature(doc_auto_cfg))]
+#![cfg_attr(docsrs, feature(doc_cfg))]
 #![doc(
     html_logo_url = "https://raw.githubusercontent.com/RustCrypto/meta/master/logo.svg",
     html_favicon_url = "https://raw.githubusercontent.com/RustCrypto/meta/master/logo.svg"
@@ -8,43 +8,69 @@
 #![warn(missing_docs, rust_2018_idioms, unused_qualifications)]
 #![doc = include_str!("../README.md")]
 
+//! ## Backends
+//!
+//! This crate has support for two different field arithmetic backends which can be selected using
+//! `cfg(p384_backend)`, e.g. to select the formally verified `fiat` backend:
+//!
+//! ```console
+//! $ RUSTFLAGS='--cfg p384_backend="fiat"' cargo test
+//! ```
+//!
+//! Or it can be set through [`.cargo/config`][buildrustflags]:
+//!
+//! ```toml
+//! [build]
+//! rustflags = ['--cfg', 'p384_backend="fiat"']
+//! ```
+//!
+//! The available backends are:
+//! - `bigint` (default): backend provided by [crypto-bigint], which should provide better
+//!   performance as well as smaller code size and fewer dependencies, but isn't formally verified
+//!   and may contain bugs
+//! - `fiat`: formally verified implementation synthesized by [fiat-crypto] which should
+//!   be correct for all inputs (though there's a possibility of bugs in the code which glues to it)
+//!
+//! [buildrustflags]: https://doc.rust-lang.org/cargo/reference/config.html#buildrustflags
+//! [crypto-bigint]: https://github.com/RustCrypto/crypto-bigint
+//! [fiat-crypto]: https://github.com/mit-plv/fiat-crypto
+//!
 //! ## `serde` support
 //!
 //! When the `serde` feature of this crate is enabled, `Serialize` and
 //! `Deserialize` are impl'd for the following types:
 //!
 //! - [`AffinePoint`]
+//! - [`ProjectivePoint`]
 //! - [`Scalar`]
 //! - [`ecdsa::VerifyingKey`]
 //!
 //! Please see type-specific documentation for more information.
 
-#[cfg(feature = "arithmetic")]
-mod arithmetic;
-
 #[cfg(feature = "ecdh")]
 pub mod ecdh;
-
 #[cfg(feature = "ecdsa-core")]
 pub mod ecdsa;
-
 #[cfg(any(feature = "test-vectors", test))]
 pub mod test_vectors;
 
-pub use elliptic_curve::{self, bigint::U384, consts::U48};
+#[cfg(feature = "arithmetic")]
+mod arithmetic;
+
+pub use elliptic_curve::{
+    self,
+    bigint::{Odd, U384},
+    consts::U48,
+};
 
 #[cfg(feature = "arithmetic")]
-pub use arithmetic::{scalar::Scalar, AffinePoint, ProjectivePoint};
-
-#[cfg(feature = "expose-field")]
-pub use arithmetic::field::FieldElement;
-
+pub use arithmetic::{AffinePoint, ProjectivePoint, scalar::Scalar};
 #[cfg(feature = "pkcs8")]
 pub use elliptic_curve::pkcs8;
+#[cfg(feature = "hash2curve")]
+pub use hash2curve;
 
-use elliptic_curve::{
-    bigint::ArrayEncoding, consts::U49, generic_array::GenericArray, FieldBytesEncoding,
-};
+use elliptic_curve::{array::Array, consts::U49};
 
 /// Order of NIST P-384's elliptic curve group (i.e. scalar modulus) in hexadecimal.
 const ORDER_HEX: &str = "ffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196accc52973";
@@ -61,7 +87,7 @@ impl elliptic_curve::Curve for NistP384 {
     type Uint = U384;
 
     /// Order of NIST P-384's elliptic curve group (i.e. scalar modulus).
-    const ORDER: U384 = U384::from_be_hex(ORDER_HEX);
+    const ORDER: Odd<U384> = Odd::<U384>::from_be_hex(ORDER_HEX);
 }
 
 impl elliptic_curve::PrimeCurve for NistP384 {}
@@ -76,37 +102,22 @@ impl elliptic_curve::point::PointCompaction for NistP384 {
     const COMPACT_POINTS: bool = false;
 }
 
-#[cfg(feature = "jwk")]
-impl elliptic_curve::JwkParameters for NistP384 {
-    const CRV: &'static str = "P-384";
-}
-
 #[cfg(feature = "pkcs8")]
 impl pkcs8::AssociatedOid for NistP384 {
     const OID: pkcs8::ObjectIdentifier = pkcs8::ObjectIdentifier::new_unwrap("1.3.132.0.34");
 }
 
 /// Compressed SEC1-encoded NIST P-384 curve point.
-pub type CompressedPoint = GenericArray<u8, U49>;
+pub type CompressedPoint = Array<u8, U49>;
 
 /// NIST P-384 SEC1 encoded point.
-pub type EncodedPoint = elliptic_curve::sec1::EncodedPoint<NistP384>;
+pub type Sec1Point = elliptic_curve::sec1::Sec1Point<NistP384>;
 
 /// NIST P-384 field element serialized as bytes.
 ///
 /// Byte array containing a serialized field element value (base field or
 /// scalar).
 pub type FieldBytes = elliptic_curve::FieldBytes<NistP384>;
-
-impl FieldBytesEncoding<NistP384> for U384 {
-    fn decode_field_bytes(field_bytes: &FieldBytes) -> Self {
-        U384::from_be_byte_array(*field_bytes)
-    }
-
-    fn encode_field_bytes(&self) -> FieldBytes {
-        self.to_be_byte_array()
-    }
-}
 
 /// Non-zero NIST P-384 scalar field element.
 #[cfg(feature = "arithmetic")]
@@ -122,15 +133,8 @@ pub type SecretKey = elliptic_curve::SecretKey<NistP384>;
 #[cfg(not(feature = "arithmetic"))]
 impl elliptic_curve::sec1::ValidatePublicKey for NistP384 {}
 
-/// Bit representation of a NIST P-384 scalar field element.
-#[cfg(feature = "bits")]
-pub type ScalarBits = elliptic_curve::scalar::ScalarBits<NistP384>;
-
-#[cfg(feature = "voprf")]
-impl elliptic_curve::VoprfParameters for NistP384 {
-    /// See <https://www.ietf.org/archive/id/draft-irtf-cfrg-voprf-19.html#name-oprfp-384-sha-384-2>.
-    const ID: &'static str = "P384-SHA384";
-
-    /// See <https://www.ietf.org/archive/id/draft-irtf-cfrg-voprf-08.html#section-4.4-1.2>.
-    type Hash = sha2::Sha384;
+#[cfg(feature = "oprf")]
+impl hash2curve::OprfParameters for NistP384 {
+    /// See <https://www.rfc-editor.org/rfc/rfc9497.html#section-4.4-1>.
+    const ID: &'static [u8] = b"P384-SHA384";
 }

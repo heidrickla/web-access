@@ -4,8 +4,8 @@ XML Security library implementing the W3C XML Digital Signatures
 (XML-DSig), XML Encryption (XML-Enc), and XML Canonicalization (C14N)
 specifications. Document cryptography is selectable between RustCrypto and
 AWS-LC through Kryptering; XML parsing uses
-[Uppsala](https://crates.io/crates/uppsala) 0.10.1. Bergshamra 0.9.2 is
-released on September 28, 2026, and requires Rust 1.88.
+[Uppsala](https://crates.io/crates/uppsala) 0.12.1. Bergshamra 0.12.0 is
+released on November 9, 2026, and requires Rust 1.88.
 
 ## Features
 
@@ -36,7 +36,7 @@ released on September 28, 2026, and requires Rust 1.88.
 | Signature (RSA) | RSA PKCS#1 v1.5 (SHA-1/224/256/384/512, MD5†, RIPEMD-160†), RSA-PSS (SHA-1/224/256/384/512, SHA3-224/256/384/512) |
 | Signature (EC) | ECDSA (P-256/P-384/P-521 × SHA-1/224/256/384/512, SHA3-224/256/384/512, RIPEMD-160†) |
 | Signature (other) | DSA (SHA-1, SHA-256), Ed25519, HMAC (SHA-1/224/256/384/512, MD5†, RIPEMD-160†) |
-| Post-quantum | ML-DSA-44/65/87 (FIPS 204), SLH-DSA SHA2-128f/128s/192f/192s/256f/256s (FIPS 205) |
+| Post-quantum | ML-DSA-44/65/87 (FIPS 204) and SLH-DSA SHA2-128f/128s/192f/192s/256f/256s (FIPS 205), each under the xmlsec and the W3C `2026/08/xmldsig-more` identifiers |
 | Block cipher | AES-128/192/256-CBC, AES-128/192/256-GCM, 3DES-CBC |
 | Key wrap | AES-KW-128/192/256 (RFC 3394), 3DES-KW (RFC 3217) |
 | Key transport | RSA PKCS#1 v1.5, RSA-OAEP (SHA-1/224/256/384/512 digest, MGF1-SHA-1/224/256/384/512) |
@@ -70,6 +70,10 @@ selects AWS-LC, is incompatible with RustCrypto, and requires explicit
 intentionally invalid. AWS-LC builds are initially supported on Linux
 x86_64/aarch64.
 
+Bergshamra ships no C code: every crate in the default dependency graph is
+Rust. Benchmarks, methodology, and measured trade-offs are recorded in
+`performance.md`.
+
 ## xmlsec test suite compatibility
 
 Bergshamra's default RustCrypto configuration is tested against the full
@@ -80,14 +84,22 @@ the W3C, Merlin, Aleksey, IAIK, NIST, and Phaos interop suites.
 | Suite | Passed | Failed | Skipped |
 |-------|--------|--------|---------|
 | Enc   | 700    | 0      | 1       |
-| DSig  | 447    | 0      | 3       |
-| **Total** | **1147** | **0** | **4** |
+| DSig  | 364    | 0      | 86      |
+| **Total** | **1064** | **0** | **87** |
 
-The three skipped DSig cases are GOST signature transform fixtures (GOST R
+Three skipped DSig cases are GOST signature transform fixtures (GOST R
 34.10-2001, GOST R 34.10-2012-256, GOST R 34.10-2012-512) which require special
 OS cryptographic libraries not available in the RustCrypto ecosystem, thus
 outside Kryptering's algorithm contract. Alternate providers use focused
 capability and policy tests rather than this XMLSEC compatibility gate.
+
+The other 83 skipped DSig phases use historical 512-bit RSA certificates
+(the `ca2cert` intermediate or the RSA-MD5 fixture's signer). RSA 0.10 rejects
+RSA keys below 1024 bits, including with `legacy-algorithms`. The runner
+executes those verification commands and records only their known key-import
+failures as skips; signature creation and negative tests still run. Positive
+certificate-chain tests use RSA-2048/SHA-256 rollover fixtures with both
+providers. See [dependency status](docs/ecosystem.md).
 
 The skipped Enc case is existing-document decryption of the
 `xmlenc11-interop-2012` DH-1024 fixture. Its subgroup order `q` is even and
@@ -167,8 +179,8 @@ let signed = bergshamra::sign(&ctx, template_xml)?;
 let signed = bergshamra::dsig::sign::sign_owned(&ctx, template_xml_string)?;
 ```
 
-Document-native APIs use Uppsala 0.10 types. Callers that pass an
-`uppsala::Document` directly must also use Uppsala 0.10; the same types are
+Document-native APIs use Uppsala 0.12 types. Callers that pass an
+`uppsala::Document` directly must also use Uppsala 0.12; the same types are
 available through the `bergshamra::xml` re-exports.
 
 Use `sign_owned` when the caller already owns a generated template `String` and
@@ -260,6 +272,36 @@ pre-loaded into the `KeysManager`. Without this, an attacker who controls the
 XML can embed their own key and sign with it — the signature will verify, but
 against the wrong key. This is essential for SAML Service Providers and any
 deployment where the signing key is known ahead of time.
+
+Every key in the `KeysManager` that fits the `SignatureMethod` is tried, and
+the signature is valid when any one of them verifies it. This makes
+certificate rollover seamless: load the signer's current and next certificate
+together, and documents signed with either verify. `<KeyInfo>` only decides
+which trusted key is tried first; keys embedded in the document are never
+used. Each key still has to pass its own chain and expiry checks when trust
+anchors are configured, and `VerifyResult::Valid.key_info` reports which key
+verified.
+
+```rust
+let mut keys = KeysManager::new();
+keys.add_keys([
+    loader::load_x509_cert_pem(&old_cert_pem)?,
+    loader::load_x509_cert_pem(&new_cert_pem)?,
+]);
+let ctx = DsigContext::new(keys); // trusted_keys_only = true
+let result = verify::verify(&ctx, &metadata_xml)?;
+```
+
+```bash
+bergshamra verify --trusted-keys-only --cert old.pem --cert new.pem metadata.xml
+```
+
+A `KeysManager` is therefore one trust set: every entry is an accepted signer,
+including unnamed HMAC secrets and raw public keys that previously only
+verified when they were first. Audit managers when upgrading, and put keys for
+signers that must not vouch for each other (two IdPs, two countries) in
+separate managers. See
+`docs/adr/0013-trusted-key-set-verification.md`.
 
 When trust anchors are configured, Bergshamra rejects raw inline `<KeyValue>`
 and `<DEREncodedKeyValue>` keys because they have no certificate chain to

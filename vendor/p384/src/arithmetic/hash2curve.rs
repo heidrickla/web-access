@@ -1,33 +1,35 @@
 use super::FieldElement;
 use crate::{AffinePoint, FieldBytes, NistP384, ProjectivePoint, Scalar};
 use elliptic_curve::{
+    array::Array,
     bigint::{ArrayEncoding, U384},
-    consts::U72,
-    generic_array::GenericArray,
-    hash2curve::{FromOkm, GroupDigest, MapToCurve, OsswuMap, OsswuMapParams, Sgn0},
+    consts::{U24, U72},
     ops::Reduce,
-    point::DecompressPoint,
     subtle::Choice,
 };
+use hash2curve::MapToCurve;
+use primeorder::osswu::{AffineOsswuMap, OsswuMap, OsswuMapParams, Sgn0};
 
-impl GroupDigest for NistP384 {
-    type FieldElement = FieldElement;
+#[cfg(feature = "group-digest")]
+impl hash2curve::GroupDigest for NistP384 {
+    const HASH_TO_CURVE_ID: &[u8] = b"P384_XMD:SHA-384_SSWU_RO_";
+    const ENCODE_TO_CURVE_ID: &[u8] = b"P384_XMD:SHA-384_SSWU_NU_";
+
+    type ExpandMsg = hash2curve::ExpandMsgXmd<sha2::Sha384>;
 }
 
-impl FromOkm for FieldElement {
-    type Length = U72;
-
-    fn from_okm(data: &GenericArray<u8, Self::Length>) -> Self {
-        const F_2_288: FieldElement = FieldElement::from_hex(
+impl Reduce<Array<u8, U72>> for FieldElement {
+    fn reduce(value: &Array<u8, U72>) -> Self {
+        const F_2_288: FieldElement = FieldElement::from_hex_vartime(
             "000000000000000000000001000000000000000000000000000000000000000000000000000000000000000000000000",
         );
 
         let mut d0 = FieldBytes::default();
-        d0[12..].copy_from_slice(&data[0..36]);
+        d0[12..].copy_from_slice(&value[0..36]);
         let d0 = FieldElement::from_uint_unchecked(U384::from_be_byte_array(d0));
 
         let mut d1 = FieldBytes::default();
-        d1[12..].copy_from_slice(&data[36..]);
+        d1[12..].copy_from_slice(&value[36..]);
         let d1 = FieldElement::from_uint_unchecked(U384::from_be_byte_array(d1));
 
         d0 * F_2_288 + d1
@@ -50,49 +52,40 @@ impl OsswuMap for FieldElement {
             0xffff_ffff_ffff_ffff,
             0x3fff_ffff_ffff_ffff,
         ],
-        c2: FieldElement::from_hex(
-            "019877cc1041b7555743c0ae2e3a3e61fb2aaa2e0e87ea557a563d8b598a0940d0a697a9e0b9e92cfaa314f583c9d066",
+        c2: FieldElement::from_hex_vartime(
+            "2accb4a656b0249c71f0500e83da2fdd7f98e383d68b53871f872fcb9ccb80c53c0de1f8a80f7e1914e2ec69f5a626b3",
         ),
-        map_a: FieldElement::from_hex(
-            "fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffeffffffff0000000000000000fffffffc",
-        ),
-        map_b: FieldElement::from_hex(
+        map_a: FieldElement::from_u64(3).neg(),
+        map_b: FieldElement::from_hex_vartime(
             "b3312fa7e23ee7e4988e056be3f82d19181d9c6efe8141120314088f5013875ac656398d8a2ed19d2a85c8edd3ec2aef",
         ),
-        z: FieldElement::from_hex(
-            "fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffeffffffff0000000000000000fffffff3",
-        ),
+        z: FieldElement::from_u64(12).neg(),
     };
 }
 
-impl MapToCurve for FieldElement {
-    type Output = ProjectivePoint;
+impl MapToCurve for NistP384 {
+    type SecurityLevel = U24;
+    type FieldElement = FieldElement;
+    type Length = U72;
 
-    fn map_to_curve(&self) -> Self::Output {
-        let (qx, qy) = self.osswu();
-
-        // TODO(tarcieri): assert that `qy` is correct? less circuitous conversion?
-        AffinePoint::decompress(&qx.to_bytes(), qy.is_odd())
-            .unwrap()
-            .into()
+    fn map_to_curve(element: FieldElement) -> ProjectivePoint {
+        AffinePoint::osswu(&element).into()
     }
 }
 
-impl FromOkm for Scalar {
-    type Length = U72;
-
-    fn from_okm(data: &GenericArray<u8, Self::Length>) -> Self {
-        const F_2_288: Scalar = Scalar::from_hex(
+impl Reduce<Array<u8, U72>> for Scalar {
+    fn reduce(value: &Array<u8, U72>) -> Self {
+        const F_2_288: Scalar = Scalar::from_hex_vartime(
             "000000000000000000000001000000000000000000000000000000000000000000000000000000000000000000000000",
         );
 
         let mut d0 = FieldBytes::default();
-        d0[12..].copy_from_slice(&data[0..36]);
-        let d0 = Scalar::reduce(U384::from_be_byte_array(d0));
+        d0[12..].copy_from_slice(&value[0..36]);
+        let d0 = Scalar::reduce(&U384::from_be_byte_array(d0));
 
         let mut d1 = FieldBytes::default();
-        d1[12..].copy_from_slice(&data[36..]);
-        let d1 = Scalar::reduce(U384::from_be_byte_array(d1));
+        d1[12..].copy_from_slice(&value[36..]);
+        let d1 = Scalar::reduce(&U384::from_be_byte_array(d1));
 
         d0 * F_2_288 + d1
     }
@@ -100,20 +93,45 @@ impl FromOkm for Scalar {
 
 #[cfg(test)]
 mod tests {
-    use crate::{FieldElement, NistP384, Scalar};
+    use crate::{NistP384, Scalar, arithmetic::field::FieldElement};
     use elliptic_curve::{
-        bigint::{ArrayEncoding, NonZero, U384, U576},
-        consts::U72,
-        generic_array::GenericArray,
-        group::cofactor::CofactorGroup,
-        hash2curve::{self, ExpandMsgXmd, FromOkm, GroupDigest, MapToCurve},
-        ops::Reduce,
-        sec1::{self, ToEncodedPoint},
         Curve,
+        array::Array,
+        bigint::{ArrayEncoding, CheckedSub, NonZero, U384, U576, modular::ConstMontyParams},
+        consts::U72,
+        ff::Field,
+        group::cofactor::CofactorGroup,
+        ops::Reduce,
+        sec1::{self, ToSec1Point},
     };
+    use hash2curve::{self, ExpandMsgXmd, MapToCurve};
     use hex_literal::hex;
+    use primeorder::osswu::OsswuMap;
     use proptest::{num::u64::ANY, prelude::ProptestConfig, proptest};
     use sha2::Sha384;
+
+    #[test]
+    fn params() {
+        let params = <FieldElement as OsswuMap>::PARAMS;
+
+        let c1 = <FieldElement as ConstMontyParams<{ U384::LIMBS }>>::PARAMS
+            .modulus()
+            .checked_sub(&U384::from_u8(3))
+            .unwrap()
+            / NonZero::new(U384::from_u8(4)).unwrap();
+        assert_eq!(
+            c1.to_be_byte_array(),
+            params
+                .c1
+                .iter()
+                .rev()
+                .flat_map(|v| v.to_be_bytes())
+                .collect::<Array<_, _>>()
+        );
+
+        let c2 = FieldElement::from_u64(12).sqrt().unwrap();
+        assert_eq!(params.c2, c2);
+    }
 
     #[test]
     fn hash_to_curve() {
@@ -191,19 +209,20 @@ mod tests {
 
         for test_vector in TEST_VECTORS {
             // in parts
-            let mut u = [FieldElement::default(), FieldElement::default()];
-            hash2curve::hash_to_field::<ExpandMsgXmd<Sha384>, FieldElement>(
-                &[test_vector.msg],
-                &[DST],
-                &mut u,
-            )
+            let u = hash2curve::hash_to_field::<
+                2,
+                ExpandMsgXmd<Sha384>,
+                <NistP384 as MapToCurve>::SecurityLevel,
+                FieldElement,
+                <NistP384 as MapToCurve>::Length,
+            >(&[test_vector.msg], &[DST])
             .unwrap();
 
             /// Assert that the provided projective point matches the given test vector.
             // TODO(tarcieri): use coordinate APIs. See zkcrypto/group#30
             macro_rules! assert_point_eq {
                 ($actual:expr, $expected_x:expr, $expected_y:expr) => {
-                    let point = $actual.to_affine().to_encoded_point(false);
+                    let point = $actual.to_affine().to_sec1_point(false);
                     let (actual_x, actual_y) = match point.coordinates() {
                         sec1::Coordinates::Uncompressed { x, y } => (x, y),
                         _ => unreachable!(),
@@ -217,23 +236,26 @@ mod tests {
             assert_eq!(u[0].to_bytes().as_slice(), test_vector.u_0);
             assert_eq!(u[1].to_bytes().as_slice(), test_vector.u_1);
 
-            let q0 = u[0].map_to_curve();
+            let q0 = NistP384::map_to_curve(u[0]);
             assert_point_eq!(q0, test_vector.q0_x, test_vector.q0_y);
 
-            let q1 = u[1].map_to_curve();
+            let q1 = NistP384::map_to_curve(u[1]);
             assert_point_eq!(q1, test_vector.q1_x, test_vector.q1_y);
 
-            let p = q0.clear_cofactor() + q1.clear_cofactor();
+            let p = (q0 + q1).clear_cofactor();
             assert_point_eq!(p, test_vector.p_x, test_vector.p_y);
 
             // complete run
-            let pt = NistP384::hash_from_bytes::<ExpandMsgXmd<Sha384>>(&[test_vector.msg], &[DST])
-                .unwrap();
+            let pt = hash2curve::hash_from_bytes::<NistP384, ExpandMsgXmd<Sha384>>(
+                &[test_vector.msg],
+                &[DST],
+            )
+            .unwrap();
             assert_point_eq!(pt, test_vector.p_x, test_vector.p_y);
         }
     }
 
-    /// Taken from <https://www.ietf.org/archive/id/draft-irtf-cfrg-voprf-16.html#name-oprfp-384-sha-384-2>.
+    /// Taken from <https://datatracker.ietf.org/doc/html/draft-irtf-cfrg-voprf#appendix-A.4>.
     #[test]
     fn hash_to_scalar_voprf() {
         struct TestVector {
@@ -245,22 +267,28 @@ mod tests {
 
         const TEST_VECTORS: &[TestVector] = &[
             TestVector {
-                dst: b"DeriveKeyPairVOPRF10-\x00\x00\x04",
+                dst: b"DeriveKeyPairOPRFV1-\x00-P384-SHA384",
                 key_info: b"test key",
-                seed: &hex!("a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3"),
-                sk_sm: &hex!("c0503759ddd1e31d8c7eae9304c9b1c16f83d1f6d962e3e7b789cd85fd581800e96c5c4256131aafcff9a76919abbd55"),
+                seed: &hex!("a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3"),
+                sk_sm: &hex!(
+                    "dfe7ddc41a4646901184f2b432616c8ba6d452f9bcd0c4f75a5150ef2b2ed02ef40b8b92f60ae591bcabd72a6518f188"
+                ),
             },
             TestVector {
-                dst: b"DeriveKeyPairVOPRF10-\x01\x00\x04",
+                dst: b"DeriveKeyPairOPRFV1-\x01-P384-SHA384",
                 key_info: b"test key",
-                seed: &hex!("a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3"),
-                sk_sm: &hex!("514fb6fe2e66af1383840759d56f71730331280f062930ee2a2f7ea42f935acf94087355699d788abfdf09d19a5c85ac"),
+                seed: &hex!("a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3"),
+                sk_sm: &hex!(
+                    "051646b9e6e7a71ae27c1e1d0b87b4381db6d3595eeeb1adb41579adbf992f4278f9016eafc944edaa2b43183581779d"
+                ),
             },
             TestVector {
-                dst: b"DeriveKeyPairVOPRF10-\x02\x00\x04",
+                dst: b"DeriveKeyPairOPRFV1-\x02-P384-SHA384",
                 key_info: b"test key",
-                seed: &hex!("a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3"),
-                sk_sm: &hex!("0fcba4a204f67d6c13f780e613915f755319aaa3cb03cd20a5a4a6c403a4812a4fff5d3223e2c309aa66b05cb7611fd4"),
+                seed: &hex!("a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3"),
+                sk_sm: &hex!(
+                    "5b2690d6954b8fbb159f19935d64133f12770c00b68422559c65431942d721ff79d47d7a75906c30b7818ec0f38b7fb2"
+                ),
             },
         ];
 
@@ -270,7 +298,7 @@ mod tests {
                 .to_be_bytes();
 
             for counter in 0_u8..=u8::MAX {
-                let scalar = NistP384::hash_to_scalar::<ExpandMsgXmd<Sha384>>(
+                let scalar = hash2curve::hash_to_scalar::<NistP384, ExpandMsgXmd<Sha384>, U72>(
                     &[
                         test_vector.seed,
                         &key_info_len,
@@ -293,21 +321,21 @@ mod tests {
 
     #[test]
     fn from_okm_fuzz() {
-        let mut wide_order = GenericArray::default();
+        let mut wide_order = Array::default();
         wide_order[24..].copy_from_slice(&NistP384::ORDER.to_be_byte_array());
-        let wide_order = NonZero::new(U576::from_be_byte_array(wide_order)).unwrap();
+        let wide_order = NonZero::<U576>::from_be_byte_array(wide_order).unwrap();
 
-        let simple_from_okm = move |data: GenericArray<u8, U72>| -> Scalar {
+        let simple_from_okm = move |data: Array<u8, U72>| -> Scalar {
             let data = U576::from_be_slice(&data);
 
             let scalar = data % wide_order;
             let reduced_scalar = U384::from_be_slice(&scalar.to_be_byte_array()[24..]);
 
-            Scalar::reduce(reduced_scalar)
+            Scalar::reduce(&reduced_scalar)
         };
 
         proptest!(ProptestConfig::with_cases(1000), |(b0 in ANY, b1 in ANY, b2 in ANY, b3 in ANY, b4 in ANY, b5 in ANY, b6 in ANY, b7 in ANY, b8 in ANY)| {
-            let mut data = GenericArray::default();
+            let mut data = Array::default();
             data[..8].copy_from_slice(&b0.to_be_bytes());
             data[8..16].copy_from_slice(&b1.to_be_bytes());
             data[16..24].copy_from_slice(&b2.to_be_bytes());
@@ -318,7 +346,7 @@ mod tests {
             data[56..64].copy_from_slice(&b7.to_be_bytes());
             data[64..].copy_from_slice(&b8.to_be_bytes());
 
-            let from_okm = Scalar::from_okm(&data);
+            let from_okm = Scalar::reduce(&data);
             let simple_from_okm = simple_from_okm(data);
             assert_eq!(from_okm, simple_from_okm);
         });

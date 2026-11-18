@@ -10,21 +10,97 @@ mod encrypting_key;
 pub use self::{decrypting_key::DecryptingKey, encrypting_key::EncryptingKey};
 
 use alloc::boxed::Box;
-use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::fmt;
 
-use digest::{Digest, DynDigest, FixedOutputReset};
-use num_bigint::BigUint;
-use rand_core::CryptoRngCore;
-use zeroize::Zeroizing;
+use digest::{Digest, FixedOutputReset};
+use rand_core::TryCryptoRng;
 
 use crate::algorithms::oaep::*;
-use crate::algorithms::pad::{uint_to_be_pad, uint_to_zeroizing_be_pad};
+use crate::algorithms::pad::{i2osp, i2osp_zeroizing, os2ip, os2ip_zeroizing};
 use crate::algorithms::rsa::{rsa_decrypt_and_check, rsa_encrypt};
 use crate::errors::{Error, Result};
-use crate::key::{self, RsaPrivateKey, RsaPublicKey};
 use crate::traits::{PaddingScheme, PublicKeyParts};
+use crate::{PrivateKey, PublicKey, public_key};
+
+#[cfg(feature = "getrandom")]
+use crypto_common::getrandom::SysRng;
+
+impl PublicKey {
+    /// Encrypt `plaintext` using OAEP and the operating system RNG.
+    ///
+    /// Uses `D` for both OAEP and MGF1, with an empty label. For a different MGF1
+    /// digest or a nonempty label, use [`EncryptingKey`].
+    ///
+    /// # Errors
+    /// Returns an error if the key is invalid, the plaintext is too long, or the RNG fails.
+    #[cfg(feature = "getrandom")]
+    pub fn oaep_encrypt<D>(&self, plaintext: &[u8]) -> Result<Vec<u8>>
+    where
+        D: Digest + FixedOutputReset,
+    {
+        self.oaep_encrypt_with_rng::<D, _>(&mut SysRng, plaintext)
+    }
+
+    /// Encrypt `plaintext` using OAEP and the provided RNG.
+    ///
+    /// Uses `D` for both OAEP and MGF1, with an empty label. For a different MGF1
+    /// digest or a nonempty label, use [`EncryptingKey`].
+    ///
+    /// # Errors
+    /// Returns an error if the key is invalid, the plaintext is too long, or the RNG fails.
+    pub fn oaep_encrypt_with_rng<D, R>(&self, rng: &mut R, plaintext: &[u8]) -> Result<Vec<u8>>
+    where
+        D: Digest + FixedOutputReset,
+        R: TryCryptoRng + ?Sized,
+    {
+        encrypt_digest::<_, D, D>(rng, self, plaintext, None)
+    }
+}
+
+impl PrivateKey {
+    /// Decrypt `ciphertext` using OAEP.
+    ///
+    /// Uses `D` for both OAEP and MGF1, with an empty label. For a different MGF1
+    /// digest or a nonempty label, use [`DecryptingKey`].
+    ///
+    /// Uses the operating system RNG for blinding when `getrandom` is enabled.
+    /// Otherwise, this operation is unblinded; use [`Self::oaep_decrypt_with_rng`]
+    /// to provide blinding randomness.
+    ///
+    /// # Errors
+    /// Returns an error if the key or ciphertext is invalid or the private operation
+    /// fails, including RNG failures.
+    pub fn oaep_decrypt<D>(&self, ciphertext: &[u8]) -> Result<Vec<u8>>
+    where
+        D: Digest + FixedOutputReset,
+    {
+        #[cfg(feature = "getrandom")]
+        {
+            self.oaep_decrypt_with_rng::<D, _>(&mut SysRng, ciphertext)
+        }
+        #[cfg(not(feature = "getrandom"))]
+        {
+            decrypt_digest::<crate::dummy_rng::DummyRng, D, D>(None, self, ciphertext, None)
+        }
+    }
+
+    /// Decrypt `ciphertext` using OAEP, using the provided RNG for blinding.
+    ///
+    /// Uses `D` for both OAEP and MGF1, with an empty label. For a different MGF1
+    /// digest or a nonempty label, use [`DecryptingKey`].
+    ///
+    /// # Errors
+    /// Returns an error if the key or ciphertext is invalid or the private operation
+    /// fails, including RNG failures.
+    pub fn oaep_decrypt_with_rng<D, R>(&self, rng: &mut R, ciphertext: &[u8]) -> Result<Vec<u8>>
+    where
+        D: Digest + FixedOutputReset,
+        R: TryCryptoRng + ?Sized,
+    {
+        decrypt_digest::<_, D, D>(Some(rng), self, ciphertext, None)
+    }
+}
 
 /// Encryption and Decryption using [OAEP padding](https://datatracker.ietf.org/doc/html/rfc8017#section-7.1).
 ///
@@ -37,54 +113,74 @@ use crate::traits::{PaddingScheme, PublicKeyParts};
 ///
 /// A prominent example is the [`AndroidKeyStore`](https://developer.android.com/guide/topics/security/cryptography#oaep-mgf1-digest).
 /// It uses SHA-1 for `mgf_digest` and a user-chosen SHA flavour for `digest`.
-pub struct Oaep {
+pub struct Oaep<D, MGD = D> {
     /// Digest type to use.
-    pub digest: Box<dyn DynDigest + Send + Sync>,
+    pub digest: D,
 
     /// Digest to use for Mask Generation Function (MGF).
-    pub mgf_digest: Box<dyn DynDigest + Send + Sync>,
+    pub mgf_digest: MGD,
 
     /// Optional label.
-    pub label: Option<String>,
+    pub label: Option<Box<[u8]>>,
 }
 
-impl Oaep {
+impl<D> Default for Oaep<D>
+where
+    D: Digest + FixedOutputReset,
+{
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<D> Oaep<D>
+where
+    D: Digest + FixedOutputReset,
+{
     /// Create a new OAEP `PaddingScheme`, using `T` as the hash function for both the default (empty) label and for MGF1.
     ///
     /// # Example
     /// ```
     /// use sha1::Sha1;
     /// use sha2::Sha256;
-    /// use rsa::{BigUint, RsaPublicKey, Oaep, };
+    /// use rsa::{PublicKey, Oaep};
     /// use base64ct::{Base64, Encoding};
+    /// use crypto_bigint::BoxedUint;
     ///
-    /// let n = Base64::decode_vec("ALHgDoZmBQIx+jTmgeeHW6KsPOrj11f6CvWsiRleJlQpW77AwSZhd21ZDmlTKfaIHBSUxRUsuYNh7E2SHx8rkFVCQA2/gXkZ5GK2IUbzSTio9qXA25MWHvVxjMfKSL8ZAxZyKbrG94FLLszFAFOaiLLY8ECs7g+dXOriYtBwLUJK+lppbd+El+8ZA/zH0bk7vbqph5pIoiWggxwdq3mEz4LnrUln7r6dagSQzYErKewY8GADVpXcq5mfHC1xF2DFBub7bFjMVM5fHq7RK+pG5xjNDiYITbhLYrbVv3X0z75OvN0dY49ITWjM7xyvMWJXVJS7sJlgmCCL6RwWgP8PhcE=").unwrap();
-    /// let e = Base64::decode_vec("AQAB").unwrap();
+    /// let n_bytes = Base64::decode_vec("seAOhmYFAjH6NOaB54dboqw86uPXV/oK9ayJGV4mVClbvsDBJmF3bVkOaVMp9ogcFJTFFSy5g2HsTZIfHyuQVUJADb+BeRnkYrYhRvNJOKj2pcDbkxYe9XGMx8pIvxkDFnIpusb3gUsuzMUAU5qIstjwQKzuD51c6uJi0HAtQkr6Wmlt34SX7xkD/MfRuTu9uqmHmkiiJaCDHB2reYTPguetSWfuvp1qBJDNgSsp7BjwYANWldyrmZ8cLXEXYMUG5vtsWMxUzl8ertEr6kbnGM0OJghNuEtittW/dfTPvk683R1jj0hNaMzvHK8xYldUlLuwmWCYIIvpHBaA/w+FwQ==").unwrap();
+    /// let e_bytes = Base64::decode_vec("AQAB").unwrap();
+    /// let n = BoxedUint::from_be_slice(&n_bytes, 2048).unwrap();
+    /// let e = BoxedUint::from_be_slice(&e_bytes, 32).unwrap();
     ///
-    /// let mut rng = rand::thread_rng(); // rand@0.8
-    /// let key = RsaPublicKey::new(BigUint::from_bytes_be(&n), BigUint::from_bytes_be(&e)).unwrap();
-    /// let padding = Oaep::new::<Sha256>();
+    /// let mut rng = rand::rng();
+    /// let key = PublicKey::new(n, e).unwrap();
+    /// let padding = Oaep::<Sha256>::new();
     /// let encrypted_data = key.encrypt(&mut rng, padding, b"secret").unwrap();
     /// ```
-    pub fn new<T: 'static + Digest + DynDigest + Send + Sync>() -> Self {
+    #[must_use]
+    pub fn new() -> Self {
         Self {
-            digest: Box::new(T::new()),
-            mgf_digest: Box::new(T::new()),
+            digest: D::new(),
+            mgf_digest: D::new(),
             label: None,
         }
     }
 
     /// Create a new OAEP `PaddingScheme` with an associated `label`, using `T` as the hash function for both the label and for MGF1.
-    pub fn new_with_label<T: 'static + Digest + DynDigest + Send + Sync, S: AsRef<str>>(
-        label: S,
-    ) -> Self {
+    pub fn new_with_label<S: Into<Box<[u8]>>>(label: S) -> Self {
         Self {
-            digest: Box::new(T::new()),
-            mgf_digest: Box::new(T::new()),
-            label: Some(label.as_ref().to_string()),
+            digest: D::new(),
+            mgf_digest: D::new(),
+            label: Some(label.into()),
         }
     }
+}
 
+impl<D, MGD> Oaep<D, MGD>
+where
+    D: Digest + FixedOutputReset,
+    MGD: Digest + FixedOutputReset,
+{
     /// Create a new OAEP `PaddingScheme`, using `T` as the hash function for the default (empty) label, and `U` as the hash function for MGF1.
     /// If a label is needed use `PaddingScheme::new_oaep_with_label` or `PaddingScheme::new_oaep_with_mgf_hash_with_label`.
     ///
@@ -92,79 +188,78 @@ impl Oaep {
     /// ```
     /// use sha1::Sha1;
     /// use sha2::Sha256;
-    /// use rsa::{BigUint, RsaPublicKey, Oaep, };
+    /// use rsa::{PublicKey, Oaep};
     /// use base64ct::{Base64, Encoding};
+    /// use crypto_bigint::BoxedUint;
     ///
-    /// let n = Base64::decode_vec("ALHgDoZmBQIx+jTmgeeHW6KsPOrj11f6CvWsiRleJlQpW77AwSZhd21ZDmlTKfaIHBSUxRUsuYNh7E2SHx8rkFVCQA2/gXkZ5GK2IUbzSTio9qXA25MWHvVxjMfKSL8ZAxZyKbrG94FLLszFAFOaiLLY8ECs7g+dXOriYtBwLUJK+lppbd+El+8ZA/zH0bk7vbqph5pIoiWggxwdq3mEz4LnrUln7r6dagSQzYErKewY8GADVpXcq5mfHC1xF2DFBub7bFjMVM5fHq7RK+pG5xjNDiYITbhLYrbVv3X0z75OvN0dY49ITWjM7xyvMWJXVJS7sJlgmCCL6RwWgP8PhcE=").unwrap();
-    /// let e = Base64::decode_vec("AQAB").unwrap();
+    /// let n_bytes = Base64::decode_vec("seAOhmYFAjH6NOaB54dboqw86uPXV/oK9ayJGV4mVClbvsDBJmF3bVkOaVMp9ogcFJTFFSy5g2HsTZIfHyuQVUJADb+BeRnkYrYhRvNJOKj2pcDbkxYe9XGMx8pIvxkDFnIpusb3gUsuzMUAU5qIstjwQKzuD51c6uJi0HAtQkr6Wmlt34SX7xkD/MfRuTu9uqmHmkiiJaCDHB2reYTPguetSWfuvp1qBJDNgSsp7BjwYANWldyrmZ8cLXEXYMUG5vtsWMxUzl8ertEr6kbnGM0OJghNuEtittW/dfTPvk683R1jj0hNaMzvHK8xYldUlLuwmWCYIIvpHBaA/w+FwQ==").unwrap();
+    /// let e_bytes = Base64::decode_vec("AQAB").unwrap();
+    /// let n = BoxedUint::from_be_slice(&n_bytes, 2048).unwrap();
+    /// let e = BoxedUint::from_be_slice(&e_bytes, 32).unwrap();
     ///
-    /// let mut rng = rand::thread_rng(); // rand@0.8
-    /// let key = RsaPublicKey::new(BigUint::from_bytes_be(&n), BigUint::from_bytes_be(&e)).unwrap();
-    /// let padding = Oaep::new_with_mgf_hash::<Sha256, Sha1>();
+    /// let mut rng = rand::rng();
+    /// let key = PublicKey::new(n, e).unwrap();
+    /// let padding = Oaep::<Sha256, Sha1>::new_with_mgf_hash();
     /// let encrypted_data = key.encrypt(&mut rng, padding, b"secret").unwrap();
     /// ```
-    pub fn new_with_mgf_hash<
-        T: 'static + Digest + DynDigest + Send + Sync,
-        U: 'static + Digest + DynDigest + Send + Sync,
-    >() -> Self {
+    #[must_use]
+    pub fn new_with_mgf_hash() -> Self {
         Self {
-            digest: Box::new(T::new()),
-            mgf_digest: Box::new(U::new()),
+            digest: D::new(),
+            mgf_digest: MGD::new(),
             label: None,
         }
     }
 
     /// Create a new OAEP `PaddingScheme` with an associated `label`, using `T` as the hash function for the label, and `U` as the hash function for MGF1.
-    pub fn new_with_mgf_hash_and_label<
-        T: 'static + Digest + DynDigest + Send + Sync,
-        U: 'static + Digest + DynDigest + Send + Sync,
-        S: AsRef<str>,
-    >(
-        label: S,
-    ) -> Self {
+    pub fn new_with_mgf_hash_and_label<S: Into<Box<[u8]>>>(label: S) -> Self {
         Self {
-            digest: Box::new(T::new()),
-            mgf_digest: Box::new(U::new()),
-            label: Some(label.as_ref().to_string()),
+            digest: D::new(),
+            mgf_digest: MGD::new(),
+            label: Some(label.into()),
         }
     }
 }
 
-impl PaddingScheme for Oaep {
-    fn decrypt<Rng: CryptoRngCore>(
+impl<D, MGD> PaddingScheme for Oaep<D, MGD>
+where
+    D: Digest + FixedOutputReset,
+    MGD: Digest + FixedOutputReset,
+{
+    fn decrypt<Rng: TryCryptoRng + ?Sized>(
         mut self,
         rng: Option<&mut Rng>,
-        priv_key: &RsaPrivateKey,
+        priv_key: &PrivateKey,
         ciphertext: &[u8],
     ) -> Result<Vec<u8>> {
         decrypt(
             rng,
             priv_key,
             ciphertext,
-            &mut *self.digest,
-            &mut *self.mgf_digest,
+            &mut self.digest,
+            &mut self.mgf_digest,
             self.label,
         )
     }
 
-    fn encrypt<Rng: CryptoRngCore>(
+    fn encrypt<Rng: TryCryptoRng + ?Sized>(
         mut self,
         rng: &mut Rng,
-        pub_key: &RsaPublicKey,
+        pub_key: &PublicKey,
         msg: &[u8],
     ) -> Result<Vec<u8>> {
         encrypt(
             rng,
             pub_key,
             msg,
-            &mut *self.digest,
-            &mut *self.mgf_digest,
+            &mut self.digest,
+            &mut self.mgf_digest,
             self.label,
         )
     }
 }
 
-impl fmt::Debug for Oaep {
+impl<D, MGD> fmt::Debug for Oaep<D, MGD> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("OAEP")
             .field("digest", &"...")
@@ -182,20 +277,25 @@ impl fmt::Debug for Oaep {
 ///
 /// [PKCS#1 OAEP]: https://datatracker.ietf.org/doc/html/rfc8017#section-7.1
 #[inline]
-fn encrypt<R: CryptoRngCore + ?Sized>(
+fn encrypt<R, D, MGD>(
     rng: &mut R,
-    pub_key: &RsaPublicKey,
+    pub_key: &PublicKey,
     msg: &[u8],
-    digest: &mut dyn DynDigest,
-    mgf_digest: &mut dyn DynDigest,
-    label: Option<String>,
-) -> Result<Vec<u8>> {
-    key::check_public(pub_key)?;
+    digest: &mut D,
+    mgf_digest: &mut MGD,
+    label: Option<Box<[u8]>>,
+) -> Result<Vec<u8>>
+where
+    R: TryCryptoRng + ?Sized,
+    D: Digest + FixedOutputReset,
+    MGD: Digest + FixedOutputReset,
+{
+    public_key::check_public(pub_key)?;
 
     let em = oaep_encrypt(rng, msg, digest, mgf_digest, label, pub_key.size())?;
 
-    let int = Zeroizing::new(BigUint::from_bytes_be(&em));
-    uint_to_be_pad(rsa_encrypt(pub_key, &int)?, pub_key.size())
+    let int = os2ip_zeroizing(em, pub_key.n_bits_precision())?;
+    Ok(i2osp(rsa_encrypt(pub_key, &int)?, pub_key.size()))
 }
 
 /// Encrypts the given message with RSA and the padding scheme from
@@ -205,18 +305,23 @@ fn encrypt<R: CryptoRngCore + ?Sized>(
 /// `2 + (2 * hash.size())`.
 ///
 /// [PKCS#1 OAEP]: https://datatracker.ietf.org/doc/html/rfc8017#section-7.1
-fn encrypt_digest<R: CryptoRngCore + ?Sized, D: Digest, MGD: Digest + FixedOutputReset>(
+fn encrypt_digest<R, D, MGD>(
     rng: &mut R,
-    pub_key: &RsaPublicKey,
+    pub_key: &PublicKey,
     msg: &[u8],
-    label: Option<String>,
-) -> Result<Vec<u8>> {
-    key::check_public(pub_key)?;
+    label: Option<Box<[u8]>>,
+) -> Result<Vec<u8>>
+where
+    R: TryCryptoRng + ?Sized,
+    D: Digest,
+    MGD: Digest + FixedOutputReset,
+{
+    public_key::check_public(pub_key)?;
 
     let em = oaep_encrypt_digest::<_, D, MGD>(rng, msg, label, pub_key.size())?;
 
-    let int = Zeroizing::new(BigUint::from_bytes_be(&em));
-    uint_to_be_pad(rsa_encrypt(pub_key, &int)?, pub_key.size())
+    let int = os2ip_zeroizing(em, pub_key.n_bits_precision())?;
+    Ok(i2osp(rsa_encrypt(pub_key, &int)?, pub_key.size()))
 }
 
 /// Decrypts a plaintext using RSA and the padding scheme from [PKCS#1 OAEP].
@@ -232,22 +337,27 @@ fn encrypt_digest<R: CryptoRngCore + ?Sized, D: Digest, MGD: Digest + FixedOutpu
 ///
 /// [PKCS#1 OAEP]: https://datatracker.ietf.org/doc/html/rfc8017#section-7.1
 #[inline]
-fn decrypt<R: CryptoRngCore + ?Sized>(
+fn decrypt<R, D, MGD>(
     rng: Option<&mut R>,
-    priv_key: &RsaPrivateKey,
+    priv_key: &PrivateKey,
     ciphertext: &[u8],
-    digest: &mut dyn DynDigest,
-    mgf_digest: &mut dyn DynDigest,
-    label: Option<String>,
-) -> Result<Vec<u8>> {
-    key::check_public(priv_key)?;
-
+    digest: &mut D,
+    mgf_digest: &mut MGD,
+    label: Option<Box<[u8]>>,
+) -> Result<Vec<u8>>
+where
+    R: TryCryptoRng + ?Sized,
+    D: Digest + FixedOutputReset,
+    MGD: Digest + FixedOutputReset,
+{
     if ciphertext.len() != priv_key.size() {
         return Err(Error::Decryption);
     }
 
-    let em = rsa_decrypt_and_check(priv_key, rng, &BigUint::from_bytes_be(ciphertext))?;
-    let mut em = uint_to_zeroizing_be_pad(em, priv_key.size())?;
+    let ciphertext = os2ip(ciphertext, priv_key.n_bits_precision())?;
+
+    let em = rsa_decrypt_and_check(priv_key, rng, &ciphertext)?;
+    let mut em = i2osp_zeroizing(em, priv_key.size());
 
     oaep_decrypt(&mut em, digest, mgf_digest, label, priv_key.size())
 }
@@ -265,44 +375,47 @@ fn decrypt<R: CryptoRngCore + ?Sized>(
 ///
 /// [PKCS#1 OAEP]: https://datatracker.ietf.org/doc/html/rfc8017#section-7.1
 #[inline]
-fn decrypt_digest<R: CryptoRngCore + ?Sized, D: Digest, MGD: Digest + FixedOutputReset>(
+fn decrypt_digest<R, D, MGD>(
     rng: Option<&mut R>,
-    priv_key: &RsaPrivateKey,
+    priv_key: &PrivateKey,
     ciphertext: &[u8],
-    label: Option<String>,
-) -> Result<Vec<u8>> {
-    key::check_public(priv_key)?;
+    label: Option<Box<[u8]>>,
+) -> Result<Vec<u8>>
+where
+    R: TryCryptoRng + ?Sized,
+    D: Digest,
+    MGD: Digest + FixedOutputReset,
+{
+    public_key::check_public(priv_key)?;
 
     if ciphertext.len() != priv_key.size() {
         return Err(Error::Decryption);
     }
 
-    let em = rsa_decrypt_and_check(priv_key, rng, &BigUint::from_bytes_be(ciphertext))?;
-    let mut em = uint_to_zeroizing_be_pad(em, priv_key.size())?;
+    let ciphertext = os2ip(ciphertext, priv_key.n_bits_precision())?;
+    let em = rsa_decrypt_and_check(priv_key, rng, &ciphertext)?;
+    let mut em = i2osp_zeroizing(em, priv_key.size());
 
     oaep_decrypt_digest::<D, MGD>(&mut em, label, priv_key.size())
 }
 
 #[cfg(test)]
 mod tests {
-    use crate::key::{RsaPrivateKey, RsaPublicKey};
     use crate::oaep::{DecryptingKey, EncryptingKey, Oaep};
     use crate::traits::PublicKeyParts;
     use crate::traits::{Decryptor, RandomizedDecryptor, RandomizedEncryptor};
+    use crate::{PrivateKey, PublicKey};
 
-    use alloc::string::String;
-    use digest::{Digest, DynDigest, FixedOutputReset};
-    use num_bigint::BigUint;
-    use num_traits::FromPrimitive;
-    use rand_chacha::{
-        rand_core::{RngCore, SeedableRng},
-        ChaCha8Rng,
-    };
+    use alloc::boxed::Box;
+    use crypto_bigint::BoxedUint;
+    use digest::{Digest, FixedOutputReset};
+    use rand::rngs::ChaCha8Rng;
+    use rand_core::{Rng, SeedableRng};
     use sha1::Sha1;
     use sha2::{Sha224, Sha256, Sha384, Sha512};
     use sha3::{Sha3_256, Sha3_384, Sha3_512};
 
-    fn get_private_key() -> RsaPrivateKey {
+    fn get_private_key() -> PrivateKey {
         // -----BEGIN RSA PRIVATE KEY-----
         // MIIEpAIBAAKCAQEA05e4TZikwmE47RtpWoEG6tkdVTvwYEG2LT/cUKBB4iK49FKW
         // icG4LF5xVU9d1p+i9LYVjPDb61eBGg/DJ+HyjnT+dNO8Fmweq9wbi1e5NMqL5bAL
@@ -331,13 +444,13 @@ mod tests {
         // BoB0er/UmDm4Ly/97EO9A0PKMOE5YbMq9s3t3RlWcsdrU7dvw+p2+A==
         // -----END RSA PRIVATE KEY-----
 
-        RsaPrivateKey::from_components(
-            BigUint::parse_bytes(b"00d397b84d98a4c26138ed1b695a8106ead91d553bf06041b62d3fdc50a041e222b8f4529689c1b82c5e71554f5dd69fa2f4b6158cf0dbeb57811a0fc327e1f28e74fe74d3bc166c1eabdc1b8b57b934ca8be5b00b4f29975bcc99acaf415b59bb28a6782bb41a2c3c2976b3c18dbadef62f00c6bb226640095096c0cc60d22fe7ef987d75c6a81b10d96bf292028af110dc7cc1bbc43d22adab379a0cd5d8078cc780ff5cd6209dea34c922cf784f7717e428d75b5aec8ff30e5f0141510766e2e0ab8d473c84e8710b2b98227c3db095337ad3452f19e2b9bfbccdd8148abf6776fa552775e6e75956e45229ae5a9c46949bab1e622f0e48f56524a84ed3483b", 16).unwrap(),
-            BigUint::from_u64(65537).unwrap(),
-            BigUint::parse_bytes(b"00c4e70c689162c94c660828191b52b4d8392115df486a9adbe831e458d73958320dc1b755456e93701e9702d76fb0b92f90e01d1fe248153281fe79aa9763a92fae69d8d7ecd144de29fa135bd14f9573e349e45031e3b76982f583003826c552e89a397c1a06bd2163488630d92e8c2bb643d7abef700da95d685c941489a46f54b5316f62b5d2c3a7f1bbd134cb37353a44683fdc9d95d36458de22f6c44057fe74a0a436c4308f73f4da42f35c47ac16a7138d483afc91e41dc3a1127382e0c0f5119b0221b4fc639d6b9c38177a6de9b526ebd88c38d7982c07f98a0efd877d508aae275b946915c02e2e1106d175d74ec6777f5e80d12c053d9c7be1e341", 16).unwrap(),
+        PrivateKey::from_components(
+            BoxedUint::from_be_hex("d397b84d98a4c26138ed1b695a8106ead91d553bf06041b62d3fdc50a041e222b8f4529689c1b82c5e71554f5dd69fa2f4b6158cf0dbeb57811a0fc327e1f28e74fe74d3bc166c1eabdc1b8b57b934ca8be5b00b4f29975bcc99acaf415b59bb28a6782bb41a2c3c2976b3c18dbadef62f00c6bb226640095096c0cc60d22fe7ef987d75c6a81b10d96bf292028af110dc7cc1bbc43d22adab379a0cd5d8078cc780ff5cd6209dea34c922cf784f7717e428d75b5aec8ff30e5f0141510766e2e0ab8d473c84e8710b2b98227c3db095337ad3452f19e2b9bfbccdd8148abf6776fa552775e6e75956e45229ae5a9c46949bab1e622f0e48f56524a84ed3483b", 2048).unwrap(),
+            BoxedUint::from(65_537u64),
+            BoxedUint::from_be_hex("c4e70c689162c94c660828191b52b4d8392115df486a9adbe831e458d73958320dc1b755456e93701e9702d76fb0b92f90e01d1fe248153281fe79aa9763a92fae69d8d7ecd144de29fa135bd14f9573e349e45031e3b76982f583003826c552e89a397c1a06bd2163488630d92e8c2bb643d7abef700da95d685c941489a46f54b5316f62b5d2c3a7f1bbd134cb37353a44683fdc9d95d36458de22f6c44057fe74a0a436c4308f73f4da42f35c47ac16a7138d483afc91e41dc3a1127382e0c0f5119b0221b4fc639d6b9c38177a6de9b526ebd88c38d7982c07f98a0efd877d508aae275b946915c02e2e1106d175d74ec6777f5e80d12c053d9c7be1e341", 2048).unwrap(),
             vec![
-                BigUint::parse_bytes(b"00f827bbf3a41877c7cc59aebf42ed4b29c32defcb8ed96863d5b090a05a8930dd624a21c9dcf9838568fdfa0df65b8462a5f2ac913d6c56f975532bd8e78fb07bd405ca99a484bcf59f019bbddcb3933f2bce706300b4f7b110120c5df9018159067c35da3061a56c8635a52b54273b31271b4311f0795df6021e6355e1a42e61",16).unwrap(),
-                BigUint::parse_bytes(b"00da4817ce0089dd36f2ade6a3ff410c73ec34bf1b4f6bda38431bfede11cef1f7f6efa70e5f8063a3b1f6e17296ffb15feefa0912a0325b8d1fd65a559e717b5b961ec345072e0ec5203d03441d29af4d64054a04507410cf1da78e7b6119d909ec66e6ad625bf995b279a4b3c5be7d895cd7c5b9c4c497fde730916fcdb4e41b", 16).unwrap()
+                BoxedUint::from_be_hex("f827bbf3a41877c7cc59aebf42ed4b29c32defcb8ed96863d5b090a05a8930dd624a21c9dcf9838568fdfa0df65b8462a5f2ac913d6c56f975532bd8e78fb07bd405ca99a484bcf59f019bbddcb3933f2bce706300b4f7b110120c5df9018159067c35da3061a56c8635a52b54273b31271b4311f0795df6021e6355e1a42e61", 1024).unwrap(),
+                BoxedUint::from_be_hex("da4817ce0089dd36f2ade6a3ff410c73ec34bf1b4f6bda38431bfede11cef1f7f6efa70e5f8063a3b1f6e17296ffb15feefa0912a0325b8d1fd65a559e717b5b961ec345072e0ec5203d03441d29af4d64054a04507410cf1da78e7b6119d909ec66e6ad625bf995b279a4b3c5be7d895cd7c5b9c4c497fde730916fcdb4e41b", 1024).unwrap()
             ],
         ).unwrap()
     }
@@ -364,26 +477,18 @@ mod tests {
         do_test_oaep_with_different_hashes::<Sha3_512, Sha1>(&priv_key);
     }
 
-    fn get_label(rng: &mut ChaCha8Rng) -> Option<String> {
-        const GEN_ASCII_STR_CHARSET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ\
-                abcdefghijklmnopqrstuvwxyz\
-                0123456789=+";
-
+    fn get_label(rng: &mut ChaCha8Rng) -> Option<Box<[u8]>> {
         let mut buf = [0u8; 32];
         rng.fill_bytes(&mut buf);
-        if buf[0] < (1 << 7) {
-            for v in buf.iter_mut() {
-                *v = GEN_ASCII_STR_CHARSET[(*v >> 2) as usize];
-            }
-            Some(core::str::from_utf8(&buf).unwrap().to_string())
+
+        if rng.next_u32() % 2 == 0 {
+            Some(buf.into())
         } else {
             None
         }
     }
 
-    fn do_test_encrypt_decrypt_oaep<D: 'static + Digest + DynDigest + Send + Sync>(
-        prk: &RsaPrivateKey,
-    ) {
+    fn do_test_encrypt_decrypt_oaep<D: Digest + FixedOutputReset>(prk: &PrivateKey) {
         let mut rng = ChaCha8Rng::from_seed([42; 32]);
 
         let k = prk.size();
@@ -397,23 +502,23 @@ mod tests {
             }
             let label = get_label(&mut rng);
 
-            let pub_key: RsaPublicKey = prk.into();
+            let pub_key: PublicKey = prk.into();
 
             let ciphertext = if let Some(ref label) = label {
-                let padding = Oaep::new_with_label::<D, _>(label);
+                let padding = Oaep::<D>::new_with_label(label.clone());
                 pub_key.encrypt(&mut rng, padding, &input).unwrap()
             } else {
-                let padding = Oaep::new::<D>();
+                let padding = Oaep::<D>::new();
                 pub_key.encrypt(&mut rng, padding, &input).unwrap()
             };
 
             assert_ne!(input, ciphertext);
             let blind: bool = rng.next_u32() < (1 << 31);
 
-            let padding = if let Some(ref label) = label {
-                Oaep::new_with_label::<D, _>(label)
+            let padding = if let Some(label) = label {
+                Oaep::<D>::new_with_label::<Box<[u8]>>(label)
             } else {
-                Oaep::new::<D>()
+                Oaep::<D>::new()
             };
 
             let plaintext = if blind {
@@ -427,10 +532,10 @@ mod tests {
     }
 
     fn do_test_oaep_with_different_hashes<
-        D: 'static + Digest + DynDigest + Send + Sync,
-        U: 'static + Digest + DynDigest + Send + Sync,
+        D: Digest + FixedOutputReset,
+        U: Digest + FixedOutputReset,
     >(
-        prk: &RsaPrivateKey,
+        prk: &PrivateKey,
     ) {
         let mut rng = ChaCha8Rng::from_seed([42; 32]);
 
@@ -445,23 +550,23 @@ mod tests {
             }
             let label = get_label(&mut rng);
 
-            let pub_key: RsaPublicKey = prk.into();
+            let pub_key: PublicKey = prk.into();
 
             let ciphertext = if let Some(ref label) = label {
-                let padding = Oaep::new_with_mgf_hash_and_label::<D, U, _>(label);
+                let padding = Oaep::<D, U>::new_with_mgf_hash_and_label::<_>(label.clone());
                 pub_key.encrypt(&mut rng, padding, &input).unwrap()
             } else {
-                let padding = Oaep::new_with_mgf_hash::<D, U>();
+                let padding = Oaep::<D, U>::new_with_mgf_hash();
                 pub_key.encrypt(&mut rng, padding, &input).unwrap()
             };
 
             assert_ne!(input, ciphertext);
             let blind: bool = rng.next_u32() < (1 << 31);
 
-            let padding = if let Some(ref label) = label {
-                Oaep::new_with_mgf_hash_and_label::<D, U, _>(label)
+            let padding = if let Some(label) = label {
+                Oaep::<D, U>::new_with_mgf_hash_and_label::<_>(label)
             } else {
-                Oaep::new_with_mgf_hash::<D, U>()
+                Oaep::<D, U>::new_with_mgf_hash()
             };
 
             let plaintext = if blind {
@@ -478,15 +583,15 @@ mod tests {
     fn test_decrypt_oaep_invalid_hash() {
         let mut rng = ChaCha8Rng::from_seed([42; 32]);
         let priv_key = get_private_key();
-        let pub_key: RsaPublicKey = (&priv_key).into();
+        let pub_key: PublicKey = (&priv_key).into();
         let ciphertext = pub_key
-            .encrypt(&mut rng, Oaep::new::<Sha1>(), "a_plain_text".as_bytes())
+            .encrypt(&mut rng, Oaep::<Sha1>::new(), "a_plain_text".as_bytes())
             .unwrap();
         assert!(
             priv_key
                 .decrypt_blinded(
                     &mut rng,
-                    Oaep::new_with_label::<Sha1, _>("label"),
+                    Oaep::<Sha1>::new_with_label::<_>("label".as_bytes()),
                     &ciphertext,
                 )
                 .is_err(),
@@ -516,12 +621,12 @@ mod tests {
         do_test_oaep_with_different_hashes_traits::<Sha3_512, Sha1>(&priv_key);
     }
 
-    fn do_test_encrypt_decrypt_oaep_traits<D: Digest + FixedOutputReset>(prk: &RsaPrivateKey) {
+    fn do_test_encrypt_decrypt_oaep_traits<D: Digest + FixedOutputReset>(prk: &PrivateKey) {
         do_test_oaep_with_different_hashes_traits::<D, D>(prk);
     }
 
     fn do_test_oaep_with_different_hashes_traits<D: Digest, MGD: Digest + FixedOutputReset>(
-        prk: &RsaPrivateKey,
+        prk: &PrivateKey,
     ) {
         let mut rng = ChaCha8Rng::from_seed([42; 32]);
 
@@ -536,7 +641,7 @@ mod tests {
             }
             let label = get_label(&mut rng);
 
-            let pub_key: RsaPublicKey = prk.into();
+            let pub_key: PublicKey = prk.into();
 
             let ciphertext = if let Some(ref label) = label {
                 let encrypting_key =
@@ -572,9 +677,9 @@ mod tests {
     fn test_decrypt_oaep_invalid_hash_traits() {
         let mut rng = ChaCha8Rng::from_seed([42; 32]);
         let priv_key = get_private_key();
-        let pub_key: RsaPublicKey = (&priv_key).into();
+        let pub_key: PublicKey = (&priv_key).into();
         let encrypting_key = EncryptingKey::<Sha1>::new(pub_key);
-        let decrypting_key = DecryptingKey::<Sha1>::new_with_label(priv_key, "label");
+        let decrypting_key = DecryptingKey::<Sha1>::new_with_label(priv_key, "label".as_bytes());
         let ciphertext = encrypting_key
             .encrypt_with_rng(&mut rng, "a_plain_text".as_bytes())
             .unwrap();

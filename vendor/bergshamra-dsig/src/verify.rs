@@ -467,9 +467,12 @@ fn verify_signature_node(
         // never claimed (or silently accept an algorithm-confusion attempt).
         // Treat a mismatch as an invalid signature rather than a hard error so
         // callers get a normal verification verdict.
-        let verifier_uri =
-            bergshamra_crypto::sign::kryptering_algorithm_uri(hsm_verifier.algorithm());
-        if verifier_uri != Some(sig_method_uri) {
+        // The comparison is alias-aware so a W3C ML-DSA identifier matches a
+        // verifier configured with the same parameter set.
+        if !bergshamra_crypto::sign::uri_matches_algorithm(sig_method_uri, hsm_verifier.algorithm())
+        {
+            let verifier_uri =
+                bergshamra_crypto::sign::kryptering_algorithm_uri(hsm_verifier.algorithm());
             return Ok(VerifyResult::Invalid {
                 reason: format!(
                     "SignatureMethod {sig_method_uri} does not match HSM verifier algorithm {:?} (URI {})",
@@ -506,48 +509,36 @@ fn verify_signature_node(
     }
 
     // Software key path — resolve key from KeyInfo / KeysManager.
+    let sig_alg = bergshamra_crypto::sign::from_uri_with_context(sig_method_uri, pq_context)?;
+    let check = SignatureCheck {
+        algorithm: &*sig_alg,
+        method_uri: sig_method_uri,
+        signed_info: &c14n_signed_info,
+        signature: &sig_value,
+        hmac_output_length_bits,
+    };
+    let key_info_node = find_child_element(doc, sig_node, ns::DSIG, ns::node::KEY_INFO);
 
     // 4. Resolve signing key
     // When trusted_keys_only is set, skip inline key extraction and only use
     // keys from the KeysManager. This is the secure mode for SAML: we only
     // trust pre-configured IdP keys, not whatever cert an attacker embeds.
-    let key_info_node = find_child_element(doc, sig_node, ns::DSIG, ns::node::KEY_INFO);
-    let mut key_from_x509 = false;
-    let mut key_from_raw_inline_keyinfo = false;
-    let mut key_from_manager = false;
+    // Every compatible manager key is a candidate (ADR-0013), so a signer can
+    // roll its certificate while both the old and the new one are loaded.
+    if ctx.trusted_keys_only {
+        let effective_ki =
+            key_info_node.map(|ki| resolve_key_info_reference(doc, ki, id_map).unwrap_or(ki));
+        return verify_with_trusted_keys(ctx, doc, effective_ki, &check, sig_node, verified_refs);
+    }
+
+    let mut source = KeySource::default();
     // extracted_key holds ownership when key is extracted from inline KeyInfo.
     // The initial `None` is overwritten in every branch before being read, but
-    // the variable must be declared here so the borrow in the `else if` branch
+    // the variable must be declared here so the borrow in the `if let` branch
     // lives long enough.
     #[allow(unused_assignments)]
     let mut extracted_key: Option<bergshamra_keys::Key> = None;
-    let key = if ctx.trusted_keys_only {
-        // Secure mode: only use keys from the manager, never inline keys
-        if let Some(ki) = key_info_node {
-            let effective_ki = resolve_key_info_reference(doc, ki, id_map).unwrap_or(ki);
-            let k =
-                bergshamra_keys::keyinfo::resolve_key_info(effective_ki, doc, &ctx.keys_manager)
-                    .or_else(|_| ctx.keys_manager.first_key())?;
-            if ctx.debug {
-                eprintln!(
-                    "== Key: resolved from manager (trusted_keys_only) ({})",
-                    k.data.algorithm_name()
-                );
-            }
-            key_from_manager = true;
-            k
-        } else {
-            let k = ctx.keys_manager.first_key()?;
-            if ctx.debug {
-                eprintln!(
-                    "== Key: first key from manager (trusted_keys_only) ({})",
-                    k.data.algorithm_name()
-                );
-            }
-            key_from_manager = true;
-            k
-        }
-    } else if let Some(ki) = key_info_node {
+    let key = if let Some(ki) = key_info_node {
         // Standard mode: try inline KeyValue (RSA/EC public key embedded in XML),
         // then try EncryptedKey unwrap, then fall back to KeysManager lookup.
         let effective_ki = resolve_key_info_reference(doc, ki, id_map).unwrap_or(ki);
@@ -566,7 +557,7 @@ fn verify_signature_node(
             // Under an anchored policy we prefer `<X509Data>` first, so a raw
             // key does not block a later certificate chain that can satisfy the
             // configured anchors.
-            key_from_raw_inline_keyinfo = key.x509_chain.is_empty();
+            source.from_raw_inline_keyinfo = key.x509_chain.is_empty();
             Some(key)
         } else {
             try_unwrap_encrypted_key(doc, effective_ki, &ctx.keys_manager).ok()
@@ -584,7 +575,7 @@ fn verify_signature_node(
             }
             // Check if this key came from an X509Certificate
             if !ek.x509_chain.is_empty() {
-                key_from_x509 = true;
+                source.from_x509 = true;
             }
             ek
         } else {
@@ -596,7 +587,7 @@ fn verify_signature_node(
                     k.data.algorithm_name()
                 );
             }
-            key_from_manager = true;
+            source.from_manager = true;
             k
         }
     } else {
@@ -607,10 +598,139 @@ fn verify_signature_node(
                 k.data.algorithm_name()
             );
         }
-        key_from_manager = true;
+        source.from_manager = true;
         k
     };
 
+    if check_signature_value(ctx, key, source, &check)? {
+        Ok(valid_result(ctx, sig_node, verified_refs, key))
+    } else {
+        Ok(VerifyResult::Invalid {
+            reason: "signature value verification failed".into(),
+        })
+    }
+}
+
+/// The parts of a signature that stay fixed while candidate keys are tried.
+struct SignatureCheck<'a> {
+    algorithm: &'a dyn bergshamra_crypto::sign::SignatureAlgorithm,
+    method_uri: &'a str,
+    signed_info: &'a [u8],
+    signature: &'a [u8],
+    hmac_output_length_bits: Option<usize>,
+}
+
+/// Where a verification key came from; drives the X.509 policy in
+/// [`check_signature_value`].
+#[derive(Clone, Copy, Default)]
+struct KeySource {
+    /// Inline `<X509Data>` certificate from the document.
+    from_x509: bool,
+    /// Inline `<KeyValue>` / `<DEREncodedKeyValue>` without a certificate.
+    from_raw_inline_keyinfo: bool,
+    /// Preloaded key from the `KeysManager`.
+    from_manager: bool,
+}
+
+impl KeySource {
+    const MANAGER: Self = Self {
+        from_x509: false,
+        from_raw_inline_keyinfo: false,
+        from_manager: true,
+    };
+}
+
+/// Verify `SignatureValue` against each trusted key in the manager.
+///
+/// Candidates are all manager keys whose type fits the `SignatureMethod`,
+/// ordered by the `<KeyInfo>` hints (see
+/// [`bergshamra_keys::keyinfo::rank_trusted_keys`]). The signature is valid
+/// when any candidate passes the X.509 policy and verifies it. Inline keys from
+/// the document are never candidates.
+fn verify_with_trusted_keys(
+    ctx: &DsigContext,
+    doc: &Document<'_>,
+    key_info_node: Option<NodeId>,
+    check: &SignatureCheck<'_>,
+    sig_node: NodeId,
+    verified_refs: Vec<VerifiedReference>,
+) -> Result<VerifyResult, Error> {
+    let ranked = bergshamra_keys::keyinfo::rank_trusted_keys(key_info_node, doc, &ctx.keys_manager);
+    if ranked.is_empty() {
+        return Err(Error::KeyNotFound("no keys in manager".into()));
+    }
+    let candidates: Vec<&bergshamra_keys::Key> = ranked
+        .into_iter()
+        .filter(|key| {
+            bergshamra_crypto::sign::key_algorithm_matches_signature_uri(
+                check.method_uri,
+                key.data.algorithm(),
+            )
+        })
+        .collect();
+    if candidates.is_empty() {
+        return Err(Error::Key(format!(
+            "no trusted key in the manager is compatible with SignatureMethod {}",
+            check.method_uri
+        )));
+    }
+
+    let total = candidates.len();
+    let mut mismatches = 0usize;
+    let mut first_error: Option<Error> = None;
+    for (index, key) in candidates.iter().enumerate() {
+        if ctx.debug {
+            eprintln!(
+                "== Key: trusted key {}/{total} from manager (trusted_keys_only) ({})",
+                index + 1,
+                key.data.algorithm_name()
+            );
+        }
+        match check_signature_value(ctx, key, KeySource::MANAGER, check) {
+            Ok(true) => return Ok(valid_result(ctx, sig_node, verified_refs, key)),
+            Ok(false) => mismatches += 1,
+            Err(e) => {
+                if ctx.debug {
+                    eprintln!("== Key: trusted key {}/{total} rejected: {e}", index + 1);
+                }
+                first_error.get_or_insert(e);
+            }
+        }
+    }
+
+    // No key verified. When every candidate was rejected before the signature
+    // check (chain, expiry or key-type errors), report the first rejection, as
+    // the single-key path does. Otherwise at least one key was tried and did
+    // not match.
+    if mismatches == 0 {
+        if let Some(e) = first_error {
+            return Err(e);
+        }
+    }
+    let reason = if total == 1 {
+        "signature value verification failed".to_owned()
+    } else if mismatches == total {
+        format!("signature value verification failed with each of the {total} trusted keys")
+    } else {
+        format!(
+            "signature value verification failed with each of the {total} trusted keys \
+             ({} rejected before the signature check)",
+            total - mismatches
+        )
+    };
+    Ok(VerifyResult::Invalid { reason })
+}
+
+/// Apply the X.509 policy to `key`, then check `SignatureValue` with it.
+///
+/// Returns `Ok(false)` when the key is acceptable but the signature does not
+/// verify, and `Err` when the key itself is rejected.
+fn check_signature_value(
+    ctx: &DsigContext,
+    key: &bergshamra_keys::Key,
+    source: KeySource,
+    check: &SignatureCheck<'_>,
+) -> Result<bool, Error> {
     // 4b. X.509 certificate chain validation
     if !ctx.insecure {
         // When the caller has configured trust anchors, any key that carries an
@@ -621,7 +741,7 @@ fn verify_signature_node(
         // configured anchors are silently ignored (CVE-class trust bypass).
         let has_trusted_anchors = ctx.keys_manager.has_trusted_certs();
         if has_trusted_anchors
-            && key_from_raw_inline_keyinfo
+            && source.from_raw_inline_keyinfo
             && !ctx.allow_raw_inline_keyinfo_with_trust_anchors
         {
             return Err(Error::Key(
@@ -629,8 +749,8 @@ fn verify_signature_node(
             ));
         }
 
-        let needs_x509_validation = (ctx.enabled_key_data_x509 && key_from_x509)
-            || (ctx.verify_keys && key_from_manager && !key.x509_chain.is_empty())
+        let needs_x509_validation = (ctx.enabled_key_data_x509 && source.from_x509)
+            || (ctx.verify_keys && source.from_manager && !key.x509_chain.is_empty())
             || (has_trusted_anchors && !key.x509_chain.is_empty());
 
         if needs_x509_validation && !key.x509_chain.is_empty() {
@@ -647,9 +767,6 @@ fn verify_signature_node(
             if ctx.debug {
                 eprintln!("== X.509 certificate chain: valid");
             }
-        } else if ctx.enabled_key_data_x509 && !key_from_x509 && !key_from_manager {
-            // enabled-key-data x509 was requested but no X509 data found
-            // This is not an error by itself — the test framework handles this
         }
     }
 
@@ -657,37 +774,43 @@ fn verify_signature_node(
         .to_signing_key()?
         .ok_or_else(|| Error::Key("no signing key available".into()))?;
 
-    let sig_alg = bergshamra_crypto::sign::from_uri_with_context(sig_method_uri, pq_context)?;
     // When the XML carries an <HMACOutputLength> (parsed earlier and already
     // checked against the CVE-2009-0217 floor in ctx.hmac_min_out_len), route
     // through verify_truncated so the signature can be shorter than the
     // full HMAC. For every other algorithm the default impl reduces to the
     // usual verify() path.
-    let valid = if let Some(bits) = hmac_output_length_bits {
-        sig_alg.verify_truncated(&signing_key, &c14n_signed_info, &sig_value, bits / 8)?
+    if let Some(bits) = check.hmac_output_length_bits {
+        check
+            .algorithm
+            .verify_truncated(&signing_key, check.signed_info, check.signature, bits / 8)
     } else {
-        sig_alg.verify(&signing_key, &c14n_signed_info, &sig_value)?
-    };
+        check
+            .algorithm
+            .verify(&signing_key, check.signed_info, check.signature)
+    }
+}
 
-    if valid {
-        if let Some(reason) = reference_digest_policy_failure(ctx, &verified_refs) {
-            return Ok(VerifyResult::Invalid {
-                reason: reason.to_owned(),
-            });
-        }
-        Ok(VerifyResult::Valid {
-            signature_node: sig_node,
-            references: verified_refs,
-            key_info: VerifiedKeyInfo {
-                algorithm: key.data.algorithm_name().to_owned(),
-                key_name: key.name.clone(),
-                x509_chain: key.x509_chain.clone(),
-            },
-        })
-    } else {
-        Ok(VerifyResult::Invalid {
-            reason: "signature value verification failed".into(),
-        })
+/// Build the result for a `SignatureValue` that verified with `key`, applying
+/// the reference-digest coverage policy.
+fn valid_result(
+    ctx: &DsigContext,
+    sig_node: NodeId,
+    verified_refs: Vec<VerifiedReference>,
+    key: &bergshamra_keys::Key,
+) -> VerifyResult {
+    if let Some(reason) = reference_digest_policy_failure(ctx, &verified_refs) {
+        return VerifyResult::Invalid {
+            reason: reason.to_owned(),
+        };
+    }
+    VerifyResult::Valid {
+        signature_node: sig_node,
+        references: verified_refs,
+        key_info: VerifiedKeyInfo {
+            algorithm: key.data.algorithm_name().to_owned(),
+            key_name: key.name.clone(),
+            x509_chain: key.x509_chain.clone(),
+        },
     }
 }
 
@@ -1924,7 +2047,6 @@ fn try_compound_xpath_filter<'a>(
     _sig_node: NodeId,
 ) -> Result<Option<bergshamra_transforms::TransformData<'a>>, Error> {
     use bergshamra_xml::nodeset::{NodeSet, NodeSetType};
-    use std::collections::HashSet;
 
     // Try to match: "... and count(ancestor-or-self::P:E | here()/ancestor::P:E[1]) > count(ancestor-or-self::P:E) or count(ancestor-or-self::node() | id('X')) = count(ancestor-or-self::node())"
 
@@ -1994,7 +2116,7 @@ fn try_compound_xpath_filter<'a>(
     let id_element_idx = id_map.get(id_value).map(|nid| nid.index());
 
     // Filter nodes
-    let mut result_ids = HashSet::new();
+    let mut result_ids = bergshamra_xml::nodeset::NodeIdSet::default();
     for node in inner_doc.descendants(inner_doc.root()) {
         if let Some(ref ns) = input_ns {
             if !ns.contains_id(node) {
@@ -2672,7 +2794,6 @@ fn apply_parsed_xpath_filter<'a>(
     expr: &XPathBoolExpr,
 ) -> Result<bergshamra_transforms::TransformData<'a>, Error> {
     use bergshamra_xml::nodeset::{NodeSet, NodeSetType};
-    use std::collections::HashSet;
 
     // If input is binary, convert to XML first (per XML-DSig spec: "If the input
     // is an octet stream, the implementation MUST convert the octets to an XPath
@@ -2690,7 +2811,7 @@ fn apply_parsed_xpath_filter<'a>(
     let doc = uppsala::parse(xml_text.as_ref()).map_err(|e| Error::XmlParse(e.to_string()))?;
 
     // Filter: include only nodes for which the expression evaluates to true
-    let mut result_ids = HashSet::new();
+    let mut result_ids = bergshamra_xml::nodeset::NodeIdSet::default();
     for node in doc.descendants(doc.root()) {
         // If we have an input node set, only consider nodes in it
         if let Some(ref ns) = input_ns {
@@ -2914,7 +3035,6 @@ fn evaluate_simple_xpath(
     outer_doc: &Document<'_>,
 ) -> Result<NodeSet, Error> {
     use bergshamra_xml::nodeset::NodeSet;
-    use std::collections::HashSet;
 
     // `/` — selects the entire document
     if expr == "/" {
@@ -2944,7 +3064,7 @@ fn evaluate_simple_xpath(
         };
 
         // Find all matching elements and collect their subtrees
-        let mut nodes = HashSet::new();
+        let mut nodes = bergshamra_xml::nodeset::NodeIdSet::default();
         for node in doc.descendants(doc.root()) {
             if let Some(elem) = doc.element(node) {
                 if elem.name.local_name.as_ref() == local_name {
@@ -2971,7 +3091,7 @@ fn evaluate_simple_xpath(
     // Absolute path: `/step1/step2/step3[pred]`
     if let Some(stripped) = expr.strip_prefix('/') {
         let steps = parse_xpath_path_steps(stripped)?;
-        let mut nodes = HashSet::new();
+        let mut nodes = bergshamra_xml::nodeset::NodeIdSet::default();
         let matches = evaluate_path_steps(doc, &steps, xpath_node, outer_doc)?;
         for node in &matches {
             collect_subtree_ids(*node, doc, &mut nodes);
@@ -3268,7 +3388,7 @@ fn evaluate_attr_eq(node: NodeId, doc: &Document<'_>, pred: &str) -> bool {
 fn collect_subtree_ids(
     node: NodeId,
     doc: &Document<'_>,
-    ids: &mut std::collections::HashSet<usize>,
+    ids: &mut bergshamra_xml::nodeset::NodeIdSet,
 ) {
     ids.insert(node.index());
     for child in doc.children(node) {
@@ -5195,8 +5315,7 @@ mod tests {
     ///
     /// The key is intentionally unrelated to `X509DATA_TEST_XML`; anchored
     /// verification must ignore it in favor of the following `<X509Data>`.
-    #[cfg(feature = "legacy-algorithms")]
-    const UNRELATED_RSA_KEYVALUE_XML: &str = r#"<KeyValue>
+    const UNRELATED_RSA_KEYVALUE_XML: &str = r#"<KeyValue xmlns="http://www.w3.org/2000/09/xmldsig#">
         <RSAKeyValue>
           <Modulus>+dcpo4biTE96poyE0JcUkfF8Mvs5SUotRd95KJIQ5uQ7nsxLIMn4cs3MwF70WI0gCCkIwTK8Nj//zJFeIxJanlziNAgrMIjBuYXWbeJPmjTpTO1IEDaXEpfgtZtgmOFvt1e8ytauqpVZF2kQlBLuBZMGgbPlBxOlI3VHVBIXnDk=</Modulus>
           <Exponent>AQAB</Exponent>
@@ -5208,13 +5327,48 @@ mod tests {
         env!("CARGO_MANIFEST_DIR"),
         "/../../test-data/aleksey-xmldsig-01/x509data-test.xml"
     ));
-    /// The correct anchor (Aleksey test root) the inline chain terminates at.
-    /// Only used by the `legacy-algorithms`-gated positive test below.
+    /// The legacy fixture's root; its intermediate has a rejected 512-bit key.
     #[cfg(feature = "legacy-algorithms")]
     const CACERT_PEM: &str = include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../../test-data/keys/cacert.pem"
     ));
+
+    /// Sign with the RSA-2048/SHA-256 rollover chain so positive trust tests
+    /// exercise certificate validation with keys supported by both providers.
+    fn anchored_inline_document(raw_key_value: &str) -> (DsigContext, String) {
+        use base64::Engine;
+        let cert = pem_cert_to_der(include_str!("../tests/data/rollover/old-cert.pem"));
+        let cert = base64::engine::general_purpose::STANDARD.encode(cert);
+        let template = format!(
+            r#"<Root xmlns:ds="http://www.w3.org/2000/09/xmldsig#"><Payload>trusted payload</Payload>
+<ds:Signature><ds:SignedInfo>
+<ds:CanonicalizationMethod Algorithm="http://www.w3.org/2001/10/xml-exc-c14n#"/>
+<ds:SignatureMethod Algorithm="http://www.w3.org/2001/04/xmldsig-more#rsa-sha256"/>
+<ds:Reference URI=""><ds:Transforms>
+<ds:Transform Algorithm="http://www.w3.org/2000/09/xmldsig#enveloped-signature"/>
+<ds:Transform Algorithm="http://www.w3.org/2001/10/xml-exc-c14n#"/>
+</ds:Transforms><ds:DigestMethod Algorithm="http://www.w3.org/2001/04/xmlenc#sha256"/>
+<ds:DigestValue></ds:DigestValue></ds:Reference></ds:SignedInfo>
+<ds:SignatureValue></ds:SignatureValue><ds:KeyInfo>{raw_key_value}
+<ds:X509Data><ds:X509Certificate>{cert}</ds:X509Certificate></ds:X509Data>
+</ds:KeyInfo></ds:Signature></Root>"#
+        );
+        let mut keys = bergshamra_keys::KeysManager::new();
+        keys.add_key(
+            bergshamra_keys::loader::load_pem_auto(
+                include_bytes!("../tests/data/rollover/old-key.pem"),
+                None,
+            )
+            .expect("rollover signing key"),
+        );
+        let xml = crate::sign::sign(&DsigContext::new_permissive(keys), &template)
+            .expect("sign rollover document");
+        let ctx = permissive_ctx_with_anchor(Some(include_str!("../tests/data/rollover/root.pem")))
+            .with_verification_time("2030-01-01T00:00:00");
+        (ctx, xml)
+    }
+
     /// An unrelated CA (Merlin) the inline chain does NOT terminate at.
     const WRONG_CA_PEM: &str = include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
@@ -5305,32 +5459,14 @@ mod tests {
     /// Several interop documents carry both forms. When trust anchors are
     /// configured and raw inline keys are disabled, the verifier should prefer
     /// `<X509Data>` rather than rejecting the earlier raw key immediately.
-    #[cfg(feature = "legacy-algorithms")]
     #[test]
     fn test_anchor_policy_prefers_x509data_over_earlier_raw_keyvalue() {
-        let mixed_keyinfo_xml = X509DATA_TEST_XML.replace(
-            "<KeyInfo>\n      <X509Data>",
-            &format!("<KeyInfo>\n      {UNRELATED_RSA_KEYVALUE_XML}\n      <X509Data>"),
+        let (ctx, mixed_keyinfo_xml) = anchored_inline_document(UNRELATED_RSA_KEYVALUE_XML);
+        let result = verify(&ctx, &mixed_keyinfo_xml).expect("verify should not error");
+        assert!(
+            result.is_valid(),
+            "anchored verification should use the later X509Data instead of the raw KeyValue"
         );
-        let ctx = permissive_ctx_with_anchor(Some(CACERT_PEM));
-        #[cfg(feature = "aws-lc")]
-        {
-            let error = verify(&ctx, &mixed_keyinfo_xml)
-                .expect_err("AWS-LC must reject the fixture's 512-bit intermediate RSA key");
-            let message = error.to_string();
-            assert!(
-                message.contains("512-bit RSA key") && message.contains("unsupported"),
-                "expected deterministic AWS-LC key-size rejection, got: {message}"
-            );
-        }
-        #[cfg(not(feature = "aws-lc"))]
-        {
-            let result = verify(&ctx, &mixed_keyinfo_xml).expect("verify should not error");
-            assert!(
-                result.is_valid(),
-                "anchored verification should use the later X509Data instead of the raw KeyValue"
-            );
-        }
     }
 
     /// Baseline: with NO trust anchors, the inline-certificate signature
@@ -5365,31 +5501,28 @@ mod tests {
         );
     }
 
-    /// Enforcement, positive side: with the CORRECT anchor configured, the
-    /// inline chain validates and the signature verifies. The certificates are
-    /// SHA-1 era, so chain validation only accepts them under the
-    /// `legacy-algorithms` policy; gate the assertion on that feature.
-    #[cfg(feature = "legacy-algorithms")]
+    /// Positive trust validation uses a chain supported by every provider.
     #[test]
     fn test_inline_x509_accepted_when_chain_reaches_anchor() {
+        let (ctx, xml) = anchored_inline_document("");
+        let result = verify(&ctx, &xml).expect("verify should not error");
+        assert!(
+            result.is_valid(),
+            "inline cert should verify when it chains to the configured anchor"
+        );
+    }
+
+    /// RSA 0.10 and AWS-LC both reject the legacy 512-bit intermediate.
+    #[cfg(feature = "legacy-algorithms")]
+    #[test]
+    fn test_inline_x509_rejects_512_bit_intermediate() {
         let ctx = permissive_ctx_with_anchor(Some(CACERT_PEM));
+        let error =
+            verify(&ctx, X509DATA_TEST_XML).expect_err("512-bit intermediate must be rejected");
+        let message = error.to_string();
         #[cfg(feature = "aws-lc")]
-        {
-            let error = verify(&ctx, X509DATA_TEST_XML)
-                .expect_err("AWS-LC must reject the fixture's 512-bit intermediate RSA key");
-            let message = error.to_string();
-            assert!(
-                message.contains("512-bit RSA key") && message.contains("unsupported"),
-                "expected deterministic AWS-LC key-size rejection, got: {message}"
-            );
-        }
-        #[cfg(not(feature = "aws-lc"))]
-        {
-            let result = verify(&ctx, X509DATA_TEST_XML).expect("verify should not error");
-            assert!(
-                result.is_valid(),
-                "inline cert should verify when it chains to the configured anchor"
-            );
-        }
+        assert!(message.contains("512-bit RSA key") && message.contains("unsupported"));
+        #[cfg(feature = "rustcrypto")]
+        assert!(message.contains("RSA SPKI import failed"), "{message}");
     }
 }

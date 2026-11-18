@@ -1,23 +1,40 @@
-use super::{field_impl::*, FieldElement};
-use core::ops::Mul;
+use super::{FieldElement, field_impl::*};
+use core::{fmt, ops::Mul};
+use elliptic_curve::bigint::cpubits;
 
-/// "Loose" field element.
-pub(crate) struct LooseFieldElement(pub(super) fiat_p521_loose_field_element);
+/// "Loose" field element: unreduced and intended to be followed by an
+/// additional operation which will perform a reduction.
+#[derive(Clone, Copy)]
+pub struct LooseFieldElement(pub(super) fiat_p521_loose_field_element);
 
 impl LooseFieldElement {
+    cpubits! {
+        32 => { const LIMBS: usize = 19; }
+        64 => { const LIMBS: usize = 9; }
+    }
+
     /// Reduce field element.
-    pub(crate) const fn carry(&self) -> FieldElement {
-        FieldElement(fiat_p521_carry(&self.0))
+    #[inline]
+    pub const fn carry(&self) -> FieldElement {
+        let mut out = fiat_p521_tight_field_element([0; Self::LIMBS]);
+        fiat_p521_carry(&mut out, &self.0);
+        FieldElement(out)
     }
 
     /// Multiplies two field elements and reduces the result.
-    pub(crate) const fn mul(&self, rhs: &Self) -> FieldElement {
-        FieldElement(fiat_p521_carry_mul(&self.0, &rhs.0))
+    #[inline]
+    pub const fn multiply(&self, rhs: &Self) -> FieldElement {
+        let mut out = fiat_p521_tight_field_element([0; Self::LIMBS]);
+        fiat_p521_carry_mul(&mut out, &self.0, &rhs.0);
+        FieldElement(out)
     }
 
     /// Squares a field element and reduces the result.
-    pub(crate) const fn square(&self) -> FieldElement {
-        FieldElement(fiat_p521_carry_square(&self.0))
+    #[inline]
+    pub const fn square(&self) -> FieldElement {
+        let mut out = fiat_p521_tight_field_element([0; Self::LIMBS]);
+        fiat_p521_carry_square(&mut out, &self.0);
+        FieldElement(out)
     }
 }
 
@@ -54,7 +71,7 @@ impl Mul for LooseFieldElement {
 
     #[inline]
     fn mul(self, rhs: LooseFieldElement) -> FieldElement {
-        Self::mul(&self, &rhs)
+        Self::multiply(&self, &rhs)
     }
 }
 
@@ -63,7 +80,7 @@ impl Mul<&LooseFieldElement> for LooseFieldElement {
 
     #[inline]
     fn mul(self, rhs: &LooseFieldElement) -> FieldElement {
-        Self::mul(&self, rhs)
+        Self::multiply(&self, rhs)
     }
 }
 
@@ -72,6 +89,12 @@ impl Mul<&LooseFieldElement> for &LooseFieldElement {
 
     #[inline]
     fn mul(self, rhs: &LooseFieldElement) -> FieldElement {
-        LooseFieldElement::mul(self, rhs)
+        LooseFieldElement::multiply(self, rhs)
+    }
+}
+
+impl fmt::Debug for LooseFieldElement {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("LooseFieldElement").field(&self.0.0).finish()
     }
 }

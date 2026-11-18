@@ -31,6 +31,8 @@ use {
 #[cfg(feature = "zeroize")]
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
+mod steps;
+
 /// ML-DSA signing key (i.e. private/secret key).
 ///
 /// This type is initialized through a [`Seed`], and can be used to generate ML-DSA signatures.
@@ -77,10 +79,11 @@ impl<P: MlDsaParams> SigningKey<P> {
 
         let enc = VerifyingKey::<P>::encode_internal(&rho, &t1);
         let tr: B64 = H::default().absorb(&enc).squeeze_new();
-        let expanded_key = ExpandedSigningKey::new(rho, K, tr, s1, s2, t0, A_hat);
 
         #[cfg(feature = "alloc")]
-        let verifying_key = expanded_key.verifying_key();
+        let verifying_key = VerifyingKey::new(rho.clone(), t1, A_hat.clone(), Some(enc));
+
+        let expanded_key = ExpandedSigningKey::new(rho, K, tr, s1, s2, t0, A_hat);
 
         SigningKey {
             expanded_key: MaybeBox::new(expanded_key),
@@ -303,6 +306,10 @@ impl<P: MlDsaParams> ExpandedSigningKey<P> {
     /// This method reflects the ML-DSA.Sign_internal algorithm from FIPS 204. It does not
     /// include the domain separator that distinguishes between the normal and pre-hashed cases,
     /// and it does not separate the context string from the rest of the message.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the rejection sampling loop fails to find a valid signature.
     // Algorithm 7 ML-DSA.Sign_internal
     // TODO(RLB) Only expose based on a feature. Tests need access, but normal code shouldn't.
     pub fn sign_internal(&self, Mp: &[&[u8]], rnd: &B32) -> Signature<P>
@@ -317,6 +324,11 @@ impl<P: MlDsaParams> ExpandedSigningKey<P> {
     where
         P: MlDsaParams,
     {
+        self.try_raw_sign_mu(mu, rnd)
+            .expect("Rejection sampling failed to find a valid signature")
+    }
+
+    fn try_raw_sign_mu(&self, mu: &B64, rnd: &B32) -> Result<Signature<P>, Error> {
         // Compute the private random seed
         let rhopp: B64 = H::default()
             .absorb(&self.K)
@@ -325,7 +337,7 @@ impl<P: MlDsaParams> ExpandedSigningKey<P> {
             .squeeze_new();
 
         // Rejection sampling loop
-        for kappa in (0..u16::MAX).step_by(P::L::USIZE) {
+        for kappa in signing_nonces::<P>() {
             let y = expand_mask::<P::L, P::Gamma1>(&rhopp, kappa);
             let w = (&self.A_hat * &y.ntt()).ntt_inverse();
             let w1 = w.high_bits::<P::TwoGamma2>();
@@ -338,11 +350,8 @@ impl<P: MlDsaParams> ExpandedSigningKey<P> {
             let c = sample_in_ball(&c_tilde, P::TAU);
             let c_hat = c.ntt();
 
-            let cs1 = (&c_hat * &self.s1_hat).ntt_inverse();
-            let cs2 = (&c_hat * &self.s2_hat).ntt_inverse();
-
-            let z = &y + &cs1;
-            let r0 = (&w - &cs2).low_bits::<P::TwoGamma2>();
+            let steps::Response { z, cs2, r0 } =
+                steps::response::<P>(&y, &w, &c_hat, &self.s1_hat, &self.s2_hat);
 
             if z.infinity_norm() >= P::GAMMA1_MINUS_BETA
                 || r0.infinity_norm() >= P::GAMMA2_MINUS_BETA
@@ -350,9 +359,8 @@ impl<P: MlDsaParams> ExpandedSigningKey<P> {
                 continue;
             }
 
-            let ct0 = (&c_hat * &self.t0_hat).ntt_inverse();
+            let (ct0, w_cs2_ct0) = steps::hint_polynomials::<P>(&w, &cs2, &c_hat, &self.t0_hat);
             let minus_ct0 = -&ct0;
-            let w_cs2_ct0 = &(&w - &cs2) + &ct0;
             let h = Hint::<P>::new(&minus_ct0, &w_cs2_ct0);
 
             if ct0.infinity_norm() >= P::Gamma2::U32 || h.hamming_weight() > P::Omega::USIZE {
@@ -360,10 +368,10 @@ impl<P: MlDsaParams> ExpandedSigningKey<P> {
             }
 
             let z = MaybeBox::new(z.mod_plus_minus::<SpecQ>());
-            return Signature { c_tilde, z, h };
+            return Ok(Signature { c_tilde, z, h });
         }
 
-        unreachable!("Rejection sampling failed to find a valid signature");
+        Err(Error::new())
     }
 
     /// This method reflects the randomized ML-DSA.Sign algorithm.
@@ -371,7 +379,8 @@ impl<P: MlDsaParams> ExpandedSigningKey<P> {
     /// # Errors
     ///
     /// This method will return an opaque error if the context string is more than 255 bytes long,
-    /// or if it fails to get enough randomness.
+    /// if it fails to get enough randomness, or if the rejection sampling loop fails to find a
+    /// valid signature.
     // Algorithm 2 ML-DSA.Sign
     #[cfg(feature = "rand_core")]
     pub fn sign_randomized<R: TryCryptoRng + ?Sized>(
@@ -398,14 +407,15 @@ impl<P: MlDsaParams> ExpandedSigningKey<P> {
         rng.try_fill_bytes(&mut rnd).map_err(|_| Error::new())?;
 
         let mu = MuBuilder::new(&self.tr, ctx).message(Mp);
-        Ok(self.raw_sign_mu(&mu, &rnd))
+        self.try_raw_sign_mu(&mu, &rnd)
     }
 
     /// This method reflects the randomized ML-DSA.Sign algorithm with a pre-computed μ.
     ///
     /// # Errors
     ///
-    /// This method can return an opaque error if it fails to get enough randomness.
+    /// This method can return an opaque error if it fails to get enough randomness, or if the
+    /// rejection sampling loop fails to find a valid signature.
     // Algorithm 2 ML-DSA.Sign (optional pre-computed μ variant)
     #[cfg(feature = "rand_core")]
     pub fn sign_mu_randomized<R: TryCryptoRng + ?Sized>(
@@ -416,7 +426,7 @@ impl<P: MlDsaParams> ExpandedSigningKey<P> {
         let mut rnd = B32::default();
         rng.try_fill_bytes(&mut rnd).map_err(|_| Error::new())?;
 
-        Ok(self.raw_sign_mu(mu, &rnd))
+        self.try_raw_sign_mu(mu, &rnd)
     }
 
     /// This method reflects the optional deterministic variant of the ML-DSA.Sign algorithm.
@@ -424,6 +434,8 @@ impl<P: MlDsaParams> ExpandedSigningKey<P> {
     /// # Errors
     ///
     /// This method will return an opaque error if the context string is more than 255 bytes long.
+    /// It will also return an opaque error if the rejection sampling loop fails to find a valid
+    /// signature.
     // Algorithm 2 ML-DSA.Sign (optional deterministic variant)
     pub fn sign_deterministic(&self, M: &[u8], ctx: &[u8]) -> Result<Signature<P>, Error> {
         self.raw_sign_deterministic(&[M], ctx)
@@ -431,6 +443,10 @@ impl<P: MlDsaParams> ExpandedSigningKey<P> {
 
     /// This method reflects the optional deterministic variant of the ML-DSA.Sign algorithm with a
     /// pre-computed μ.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the rejection sampling loop fails to find a valid signature.
     // Algorithm 2 ML-DSA.Sign (optional deterministic and pre-computed μ variant)
     pub fn sign_mu_deterministic(&self, mu: &B64) -> Signature<P> {
         let rnd = B32::default();
@@ -443,7 +459,7 @@ impl<P: MlDsaParams> ExpandedSigningKey<P> {
         }
 
         let mu = MuBuilder::new(&self.tr, ctx).message(Mp);
-        Ok(self.sign_mu_deterministic(&mu))
+        self.try_raw_sign_mu(&mu, &B32::default())
     }
 
     /// This auxiliary function derives a `VerifyingKey` from a bare
@@ -544,7 +560,7 @@ impl<P: MlDsaParams> DigestSigner<Shake256, Signature<P>> for ExpandedSigningKey
         f(mu.as_mut())?;
         let mu = mu.finish();
 
-        Ok(self.sign_mu_deterministic(&mu))
+        self.try_raw_sign_mu(&mu, &B32::default())
     }
 }
 
@@ -660,3 +676,40 @@ impl<P: MlDsaParams> Drop for ExpandedSigningKey<P> {
 
 #[cfg(feature = "zeroize")]
 impl<P: MlDsaParams> ZeroizeOnDrop for ExpandedSigningKey<P> {}
+
+/// Nonce bases for complete `ExpandMask` batches, without overflowing `u16` nonce.
+fn signing_nonces<P: MlDsaParams>() -> impl Iterator<Item = u16> {
+    (0..=u16::MAX - (P::L::U16 - 1)).step_by(P::L::USIZE)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{MlDsa44, MlDsa65, MlDsa87};
+
+    fn check_signing_nonces<P: MlDsaParams>(expected_last: u16, expected_count: usize) {
+        let mut count = 0;
+        let mut last = None;
+        for kappa in signing_nonces::<P>() {
+            assert_eq!(usize::from(kappa), count * P::L::USIZE);
+            assert!(kappa.checked_add(P::L::U16 - 1).is_some());
+            last = Some(kappa);
+            count += 1;
+        }
+        assert_eq!(last, Some(expected_last));
+        assert_eq!(count, expected_count);
+
+        // The next batch would exceed the nonce space.
+        assert!(u32::from(expected_last) + 2 * P::L::U32 - 1 > u32::from(u16::MAX));
+
+        // Exercise ExpandMask at the final permitted nonce base.
+        let _ = expand_mask::<P::L, P::Gamma1>(&B64::default(), expected_last);
+    }
+
+    #[test]
+    fn signing_nonce_bounds() {
+        check_signing_nonces::<MlDsa44>(65532, 16384);
+        check_signing_nonces::<MlDsa65>(65530, 13107);
+        check_signing_nonces::<MlDsa87>(65527, 9362);
+    }
+}

@@ -1,4 +1,4 @@
-use crate::{BitOps, Choice, Word, word};
+use crate::{BitOps, Choice, Word, primitives};
 
 use super::Limb;
 
@@ -46,32 +46,42 @@ impl Limb {
         }
     }
 
-    /// Calculate the number of bits needed to represent this number.
+    /// Returns the minimum number of bits required to represent `self`.
+    ///
+    /// Returns zero if `self` is zero.
     #[inline(always)]
     #[must_use]
-    pub const fn bits(self) -> u32 {
+    pub const fn bit_width(self) -> u32 {
         Limb::BITS - self.leading_zeros()
+    }
+
+    /// Deprecated alias for [`Self::bit_width`].
+    #[deprecated(since = "0.7.11", note = "please use `bit_width` instead")]
+    #[inline]
+    #[must_use]
+    pub const fn bits(self) -> u32 {
+        self.bit_width()
     }
 
     /// Calculate the number of leading zeros in the binary representation of this number.
     #[inline(always)]
     #[must_use]
     pub const fn leading_zeros(self) -> u32 {
-        word::leading_zeros(self.0)
+        primitives::leading_zeros(self.0)
     }
 
     /// Calculate the number of trailing zeros in the binary representation of this number.
     #[inline(always)]
     #[must_use]
     pub const fn trailing_zeros(self) -> u32 {
-        word::trailing_zeros(self.0)
+        primitives::trailing_zeros(self.0)
     }
 
     /// Calculate the number of trailing ones the binary representation of this number.
     #[inline(always)]
     #[must_use]
     pub const fn trailing_ones(self) -> u32 {
-        word::trailing_zeros(!self.0)
+        primitives::trailing_zeros(!self.0)
     }
 
     /// Clear bits at or above the given bit position.
@@ -100,7 +110,7 @@ impl BitOps for Limb {
 
     #[inline(always)]
     fn bits(&self) -> u32 {
-        Limb::bits(*self)
+        Limb::bit_width(*self)
     }
 
     #[inline(always)]

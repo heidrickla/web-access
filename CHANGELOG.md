@@ -69,7 +69,8 @@ Notable changes, newest first. Versions follow semantic versioning; the MSI and 
 
 ### Fixed
 
-- chrono is out of the build (RUSTSEC-2026-0543: unmaintained, no patched release). It came only through tsp-ltv 0.5.0, which the SAML signature crates pin; `patches/tsp-ltv` is that release on jiff instead, with the same parsing, checks and messages.
+- The SAML signature crates are bergshamra 0.12.0 over uppsala 0.12.1, on rsa 0.10 and ecdsa 0.17, so RUSTSEC-2023-0071 (RSA timing) and RUSTSEC-2026-0387 (crypto-bigint 0.5 timing) are out of the build, where they had been accepted as verification-only exposures. An identity provider signing certificate with an RSA key under 1024 bits is refused at start; keys up to 8192 bits are read.
+- chrono is out of the build (RUSTSEC-2026-0543: unmaintained, no patched release). It came only through tsp-ltv 0.6.1, which the SAML signature crates take; `patches/tsp-ltv` is that release on jiff instead, with the same parsing, checks and messages.
 - SQLite is 3.54.1 (rusqlite 0.41, libsqlite3-sys 0.39), out of RUSTSEC-2026-0459: earlier bundled SQLite could return uninitialized page-cache memory for a database opened beside a `-wal` file of another page size, the shape a restore or an imported database can take.
 - An upgrade or an uninstall does not delete `config.toml`, including the upgrade from 0.2: the old version is removed after the new one is installed, and the config is kept on uninstall.
 - The firewall exception is scoped to `web-access-proxy.exe`; it had no program, so it admitted every inbound TCP port from its remote addresses. It is named `web-access RDP proxy`, and the upgrade from 0.2 removes 0.2's rule, `web-access proxy`.

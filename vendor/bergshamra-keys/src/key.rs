@@ -25,9 +25,9 @@ pub(crate) enum KeyMaterial {
     /// RSA key pair or public key.
     Rsa {
         /// Private RSA key, present when signing or decryption is supported.
-        private: Option<rsa::RsaPrivateKey>,
+        private: Option<rsa::PrivateKey>,
         /// Public RSA key.
-        public: rsa::RsaPublicKey,
+        public: rsa::PublicKey,
     },
     /// ECDSA P-256 key pair or public key.
     EcP256 {
@@ -228,7 +228,8 @@ impl KeyMaterial {
 
     /// Encode the public key as SPKI DER bytes. Returns `None` for symmetric keys.
     pub fn to_spki_der(&self) -> Option<Vec<u8>> {
-        use spki::EncodePublicKey;
+        // RSA and EC keys implement spki 0.8, re-exported by p256.
+        use p256::pkcs8::EncodePublicKey as _;
         match self {
             Self::Rsa { public, .. } => public.to_public_key_der().ok().map(|d| d.to_vec()),
             Self::EcP256 { public, .. } => {
@@ -240,7 +241,7 @@ impl KeyMaterial {
                 pk.to_public_key_der().ok().map(|d| d.to_vec())
             }
             Self::EcP521 { public, .. } => {
-                let point = public.to_encoded_point(false);
+                let point = public.to_sec1_point(false);
                 let pk = p521::PublicKey::from_sec1_bytes(point.as_bytes()).ok()?;
                 pk.to_public_key_der().ok().map(|d| d.to_vec())
             }
@@ -275,8 +276,11 @@ impl KeyMaterial {
         match self {
             Self::Rsa { public, .. } => {
                 use rsa::traits::PublicKeyParts;
-                let modulus_b64 = engine.encode(public.n().to_bytes_be());
-                let exponent_b64 = engine.encode(public.e().to_bytes_be());
+                // XML CryptoBinary requires unsigned integers without leading
+                // zero octets. These are public components, so variable time
+                // trimming is safe.
+                let modulus_b64 = engine.encode(public.n().to_be_bytes_trimmed_vartime());
+                let exponent_b64 = engine.encode(public.e().to_be_bytes_trimmed_vartime());
                 let mut w = XmlWriter::new();
                 let tag = pname(ns::node::RSA_KEY_VALUE);
                 let mod_tag = pname(ns::node::RSA_MODULUS);
@@ -292,7 +296,7 @@ impl KeyMaterial {
                 Some(w.into_string())
             }
             Self::EcP256 { public, .. } => {
-                let point = public.to_encoded_point(false);
+                let point = public.to_sec1_point(false);
                 let pub_b64 = engine.encode(point.as_bytes());
                 Some(build_ec_key_value_xml(
                     &pub_b64,
@@ -300,12 +304,12 @@ impl KeyMaterial {
                 ))
             }
             Self::EcP384 { public, .. } => {
-                let point = public.to_encoded_point(false);
+                let point = public.to_sec1_point(false);
                 let pub_b64 = engine.encode(point.as_bytes());
                 Some(build_ec_key_value_xml(&pub_b64, "urn:oid:1.3.132.0.34"))
             }
             Self::EcP521 { public, .. } => {
-                let point = public.to_encoded_point(false);
+                let point = public.to_sec1_point(false);
                 let pub_b64 = engine.encode(point.as_bytes());
                 Some(build_ec_key_value_xml(&pub_b64, "urn:oid:1.3.132.0.35"))
             }
@@ -685,6 +689,9 @@ impl Key {
         if let Some(key) = self.data.cached_software_key() {
             return Ok(Some(key));
         }
+        // DSA keys implement the pkcs8 0.10 traits; RSA 0.10 and the EC
+        // curves implement the pkcs8 0.11 traits re-exported by p256.
+        use p256::pkcs8::{EncodePrivateKey as _, EncodePublicKey as _};
         use pkcs8::{EncodePrivateKey, EncodePublicKey};
 
         let imported = match self.data.material() {
@@ -765,7 +772,7 @@ impl Key {
             }
             KeyMaterial::EcP521 { public, .. } => {
                 let public =
-                    p521::PublicKey::from_sec1_bytes(public.to_encoded_point(false).as_bytes())
+                    p521::PublicKey::from_sec1_bytes(public.to_sec1_point(false).as_bytes())
                         .map_err(|e| {
                             bergshamra_core::Error::Key(format!("P-521 public conversion: {e}"))
                         })?;
@@ -924,13 +931,13 @@ impl Key {
     pub fn ec_public_key_bytes(&self) -> Option<Vec<u8>> {
         match self.data.material() {
             KeyMaterial::EcP256 { public, .. } => {
-                Some(public.to_encoded_point(false).as_bytes().to_vec())
+                Some(public.to_sec1_point(false).as_bytes().to_vec())
             }
             KeyMaterial::EcP384 { public, .. } => {
-                Some(public.to_encoded_point(false).as_bytes().to_vec())
+                Some(public.to_sec1_point(false).as_bytes().to_vec())
             }
             KeyMaterial::EcP521 { public, .. } => {
-                Some(public.to_encoded_point(false).as_bytes().to_vec())
+                Some(public.to_sec1_point(false).as_bytes().to_vec())
             }
             _ => None,
         }

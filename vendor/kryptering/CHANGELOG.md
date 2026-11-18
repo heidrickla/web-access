@@ -1,5 +1,118 @@
 # Changelog
 
+## 0.7.1 - [2026-11-09]
+
+- Update compatible dependencies, including AWS-LC and post-quantum crates,
+  while preserving the Rust 1.88 minimum.
+- Upgrade RSA from 0.10.0-rc.19 to stable 0.10.0, enable its explicit
+  PKCS#1 v1.5 feature, and adopt the renamed RSA/bigint APIs. RustSec marks
+  this release as fixing RUSTSEC-2023-0071 (Marvin); remove the audit exception.
+- RustCrypto RSA PKCS#1 v1.5 decryption (`legacy`) now uses implicit
+  rejection: correctly sized, in-range ciphertexts with invalid padding return
+  `Ok` containing deterministic synthetic plaintext. Callers must authenticate
+  the returned material in the enclosing protocol; `Ok` / `is_ok()` does not
+  establish validity. Preserve implicit rejection to avoid a padding oracle.
+- RSA stable enforces a 1024-bit public-key import minimum even with
+  `legacy`; the normal 2048-bit operation minimum is unchanged.
+- Keep AES 0.9.2 for MSRV and direct SHA-3 0.11 for API compatibility;
+  see `docs/ecosystem.md` for evidence and the update inventory.
+
+## 0.7.0 - [2026-10-16]
+
+Breaking: `EcCurve`, `SignatureAlgorithm`, `KeyAlgorithm` and `Operation`
+gained variants (exhaustive matches downstream need new arms), the RustCrypto
+provider moved to the `digest 0.11` / `signature 3` / `elliptic-curve 0.14`
+trait line, and `Backend::random_bytes` no longer depends on `rand`.
+
+### Added
+
+- Ed448 (RFC 8032, pure, empty context): `SignatureAlgorithm::Ed448`,
+  `KeyAlgorithm::Ed448`, RFC 8410 PKCS#8 / SPKI import and export on the
+  RustCrypto provider, and `CKM_EDDSA` with Ed448 parameters on PKCS#11.
+- X448 (RFC 7748): `KeyAlgorithm::X448`, `Operation::X448Agreement`,
+  `SoftwareKey::from_x448`, `keyagreement::{agree_x448, ecdh_x448}` with
+  low-order and all-zero rejection.
+- secp256k1: `EcCurve::Secp256k1`; `Ecdsa(Secp256k1, Sha256)` is JOSE
+  `ES256K` on both software providers, ECDH on RustCrypto
+  (`keyagreement::ecdh_secp256k1`).
+- Brainpool (RFC 5639): `EcCurve::{BrainpoolP256r1, BrainpoolP384r1,
+  BrainpoolP512r1}`; ECDSA and ECDH for P256r1/P384r1 on RustCrypto
+  (`keyagreement::ecdh_brainpool_p256r1/_p384r1`), all three on PKCS#11.
+- PKCS#11 `CKM_ECDH1_DERIVE` now recognizes secp256k1, Brainpool, X25519 and
+  X448 private keys from `CKA_EC_PARAMS` (DER OID or PrintableString) and
+  enforces 32/32/48/64 and 32/56-byte secrets; Montgomery peers are raw
+  u-coordinates.
+- `backend::capabilities()` lists every new curve and operation; CI's
+  AWS-LC feature-tree check covers `k256`, `bp256`, `bp384`, `x448` and
+  `ed448-goldilocks`.
+- Added `Pkcs11Provider::preload()` for explicit startup loading and initialization
+  without token selection or authentication. It returns the elapsed `Duration`
+  so applications can warn about slow vendor initialization.
+- Added a repeatable PKCS#11 lifetime benchmark and ADR 0004 documenting module
+  ownership, initialization, fork constraints, and measurement evidence.
+
+### Security
+
+- RSA private operations (PKCS#1 v1.5 and PSS signing, OAEP and PKCS#1 v1.5
+  decryption) now run with RSA blinding fed by the OS RNG. The Marvin
+  advisory (RUSTSEC-2023-0071) remains open upstream for every `rsa`
+  release; see `.cargo/audit.toml`.
+- `rand 0.8` and `num-bigint-dig` left the dependency tree, closing the
+  RUSTSEC-2026-0097 exposure. `rustls 0.23.46` clears RUSTSEC-2026-0346,
+  -0347, -0348 and -0349.
+- PKCS#11 `CKM_ECDH1_DERIVE` over `CKK_EC_MONTGOMERY` keys refuses an
+  all-zero derived secret, so a low-order peer point is rejected even on
+  tokens that do not perform the RFC 7748 contributory check themselves.
+- `Pkcs11Signer::new` and `Pkcs11Verifier::new` read the key's
+  `CKA_EC_PARAMS` and refuse a key whose curve differs from the one the
+  `SignatureAlgorithm` names (for example a secp256k1 or Brainpool key
+  driven as P-256, or an Ed448 key as Ed25519); `C_Sign` output for ECDSA
+  must be exactly twice the curve's field width. The curve-specific FIPS
+  rule is therefore enforced from the key, not from the caller's label.
+
+### Changed
+
+- Took the RustCrypto trait wave: `digest 0.11`, `signature 3`,
+  `rand_core 0.10`, `elliptic-curve 0.14`, `ecdsa 0.17`, `pkcs8 0.11`,
+  `rsa` pinned at `=0.10.0-rc.19`, `dsa 0.7`, `ed25519-dalek 3`,
+  `x25519-dalek 3`, `hmac`/`hkdf`/`pbkdf2 0.13`, `sha1`/`sha2`/`sha3`/`md-5`
+  `0.11`, `ripemd 0.2`. Every trait crate is now present once in the
+  lockfile. `docs/ecosystem.md` records the pins and rationale.
+- `getrandom::SysRng` is the single RNG of the RustCrypto provider; RNG
+  failures on RSA paths surface as `Error::Crypto` instead of panicking.
+  ADR 0001's two-RNG split is superseded.
+- RSA-OAEP labels are passed through as arbitrary octet strings (RFC 8017);
+  the previous UTF-8-only restriction inherited from `rsa 0.9` is gone.
+- ECDSA peer public keys are parsed with `PublicKey::from_sec1_bytes`,
+  which rejects the identity point explicitly.
+- FIPS approval is now curve-specific: only P-256/P-384/P-521 are approved
+  for import, export, ECDSA and ECDH; Ed448, X448, secp256k1 and Brainpool
+  are refused under `fips` and omitted from `capabilities()`.
+- `keyagreement::agree` refuses unsupported curves before inspecting the key.
+- Cargo now uses the MSRV-aware resolver (`resolver = "3"`), so
+  `cargo update` keeps dependencies within `rust-version = 1.88`.
+- Ed448 verification follows the Ed25519 `verify_strict` posture: canonical
+  scalar, non-identity `R` and `A`, non-cofactored equation; signatures made
+  with a non-empty context do not verify. secp256k1 verification normalizes
+  `s` before checking so high-S signatures from other implementations are
+  accepted on both providers; the RustCrypto signer emits low-S.
+- Share initialized PKCS#11 module contexts by canonical file path. Concurrent
+  provider construction loads and initializes a module once per linked kryptering
+  instance, retaining loaded modules until process exit. A module whose
+  `C_Initialize` fails is kept loaded rather than unloaded, because vendor
+  libraries such as the Luna client start background threads before reporting
+  the error; a retry calls `C_Initialize` again on the retained handle. Sessions,
+  PINs, and key handles are not cached. Fixes the SIGSEGV seen with Luna when
+  a provider was dropped and then re-created for the same module.
+- Token-label selection reads token information once per present slot, preserving
+  initialized-token filtering and ambiguity checks.
+- Module paths must resolve to existing files; loader search-path-only names are
+  no longer supported. Symlink aliases share a context.
+- Reject inherited module-cache access and provider session opening after fork;
+  exec before PKCS#11 use in the child. Existing session and operation handles
+  remain unsupported across fork. External callers must not finalize a module
+  while kryptering is still using it.
+
 ## 0.6.0 - [2026-09-26]
 
 ### Security

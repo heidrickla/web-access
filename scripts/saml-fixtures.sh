@@ -41,6 +41,7 @@ sign() {
   xmlsec1 --sign --privkey-pem "$work/key-$1.pem,$work/cert-$1.pem" \
     --id-attr:ID urn:oasis:names:tc:SAML:2.0:assertion:Assertion \
     --id-attr:ID urn:oasis:names:tc:SAML:2.0:protocol:Response \
+    --id-attr:ID urn:oasis:names:tc:SAML:2.0:protocol:Extensions \
     --output "$3" "$2"
 }
 
@@ -57,6 +58,11 @@ response "$(sig _r1)" "$(inner "$work/assertion-a.xml")" > "$work/both.xml"
 sign a "$work/both.xml" "$out/response-both-signed.xml"
 response "$(sig _r1)" "$(assertion "")" > "$work/response-only.xml"
 sign a "$work/response-only.xml" "$out/response-response-signed.xml"
+# The signed assertion, and a second signature by the same key on an element that is neither the
+# Response nor the Assertion: a valid signature in a place the proxy does not accept one.
+both=$(response "" "$(inner "$work/assertion-a.xml")")
+printf '%s' "${both/<samlp:Status>/<samlp:Extensions ID=\"_e1\">$(sig _e1)</samlp:Extensions><samlp:Status>}" > "$work/elsewhere.xml"
+sign a "$work/elsewhere.xml" "$out/response-signed-elsewhere.xml"
 
 # $1: the KeyDescriptors.
 metadata() {

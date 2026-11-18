@@ -2,33 +2,13 @@
 //! Generate a per-message secret number
 //!
 
-use crate::{Components, SigningKey};
-use alloc::{vec, vec::Vec};
+use crate::{Components, signing_key::SigningKey};
+use alloc::vec;
 use core::cmp::min;
-use digest::{core_api::BlockSizeUser, Digest, FixedOutputReset};
-use num_bigint::{BigUint, ModInverse, RandBigInt};
-use num_traits::{One, Zero};
-use rfc6979::HmacDrbg;
-use signature::rand_core::CryptoRngCore;
-use zeroize::Zeroize;
-
-/// Reduce the hash into an RFC-6979 appropriate form
-fn reduce_hash(q: &BigUint, hash: &[u8]) -> Vec<u8> {
-    // Reduce the hash modulo Q
-    let q_byte_len = q.bits() / 8;
-
-    let hash_len = min(hash.len(), q_byte_len);
-    let hash = &hash[..hash_len];
-
-    let hash = BigUint::from_bytes_be(hash);
-    let mut reduced = (hash % q).to_bytes_be();
-
-    while reduced.len() < q_byte_len {
-        reduced.insert(0, 0);
-    }
-
-    reduced
-}
+use crypto_bigint::{BoxedUint, NonZero, NonZeroBoxedUint, RandomBits, Resize};
+use digest::{Digest, common::BlockSizeUser};
+use signature::rand_core::TryCryptoRng;
+use zeroize::Zeroizing;
 
 /// Generate a per-message secret number k deterministically using the method described in RFC 6979
 ///
@@ -36,31 +16,58 @@ fn reduce_hash(q: &BigUint, hash: &[u8]) -> Vec<u8> {
 ///
 /// Secret number k and its modular multiplicative inverse with q
 #[inline]
-pub fn secret_number_rfc6979<D>(signing_key: &SigningKey, hash: &[u8]) -> (BigUint, BigUint)
+pub(crate) fn secret_number_rfc6979<D>(
+    signing_key: &SigningKey,
+    hash: &[u8],
+) -> (BoxedUint, BoxedUint)
 where
-    D: Digest + BlockSizeUser + FixedOutputReset,
+    D: BlockSizeUser + Digest,
 {
     let q = signing_key.verifying_key().components().q();
-    let k_size = q.bits() / 8;
-    let hash = reduce_hash(q, hash);
+    let mut kgen = init_kgen::<D>(signing_key.x(), hash, q);
+    let mut buffer = vec![0; qlen(q)];
 
-    let mut x_bytes = signing_key.x().to_bytes_be();
-    let mut hmac = HmacDrbg::<D>::new(&x_bytes, &hash, &[]);
-    x_bytes.zeroize();
-
-    let mut buffer = vec![0; k_size];
     loop {
-        hmac.fill_bytes(&mut buffer);
-
-        let k = BigUint::from_bytes_be(&buffer);
-        if let Some(inv_k) = (&k).mod_inverse(q) {
-            let inv_k = inv_k.to_biguint().unwrap();
-
-            if k > BigUint::zero() && &k < q {
+        kgen.fill_next_k(&mut buffer);
+        let k = bytes2uint(&buffer, q);
+        if let Some(inv_k) = k.invert_mod(q).into() {
+            if bool::from(k.is_nonzero()) && k < **q {
                 return (k, inv_k);
             }
         }
     }
+}
+
+/// Initialize `KGenerator` from a `hash`, `q`, and the
+fn init_kgen<'a, D: BlockSizeUser + Digest>(
+    x: &NonZeroBoxedUint,
+    z: &[u8],
+    q: &'a NonZeroBoxedUint,
+) -> rfc6979::KGenerator<'a, D, BoxedUint> {
+    // Truncate to the right `size` most bytes
+    fn truncate(b: &[u8], size: usize) -> &[u8] {
+        &b[(b.len() - size)..]
+    }
+
+    // Truncate hash and reduce mod q
+    let size = qlen(q);
+    let z = bytes2uint(&z[..min(size, z.len())], q);
+    let z = (z % q).to_be_bytes();
+    let z = truncate(&z, size);
+
+    let x = Zeroizing::new(x.to_be_bytes());
+    let x = truncate(&x, size);
+
+    rfc6979::KGenerator::<D, BoxedUint>::new(x, z, &[], q)
+}
+
+fn bytes2uint(b: &[u8], q: &NonZeroBoxedUint) -> BoxedUint {
+    BoxedUint::from_be_slice_truncated(b, q.bits_precision())
+}
+
+#[allow(clippy::as_conversions)]
+fn qlen(q: &NonZeroBoxedUint) -> usize {
+    q.bits().div_ceil(8) as usize
 }
 
 /// Generate a per-message secret number k according to Appendix B.2.1
@@ -69,28 +76,30 @@ where
 ///
 /// Secret number k and its modular multiplicative inverse with q
 #[inline]
-pub fn secret_number(
-    rng: &mut impl CryptoRngCore,
+pub(crate) fn secret_number<R: TryCryptoRng + ?Sized>(
+    rng: &mut R,
     components: &Components,
-) -> Option<(BigUint, BigUint)> {
+) -> Result<Option<(BoxedUint, BoxedUint)>, signature::Error> {
     let q = components.q();
     let n = q.bits();
+    let q = q.resize(n + 64);
+    let q = &q;
 
     // Attempt to try a fitting secret number
     // Give up after 4096 tries
     for _ in 0..4096 {
-        let c = rng.gen_biguint(n + 64);
-        let k = (c % (q - BigUint::one())) + BigUint::one();
+        let c = BoxedUint::try_random_bits(rng, n + 64).map_err(|_| signature::Error::new())?;
+        let rem = NonZero::new((&**q - &BoxedUint::one()).resize(c.bits_precision()))
+            .expect("[bug] minimum size for q is to 2^(160 - 1)");
+        let k = (c % rem) + BoxedUint::one();
 
-        if let Some(inv_k) = (&k).mod_inverse(q) {
-            let inv_k = inv_k.to_biguint().unwrap();
-
+        if let Some(inv_k) = k.invert_mod(q).into() {
             // `k` and `k^-1` both have to be in the range `[1, q-1]`
-            if (inv_k > BigUint::zero() && &inv_k < q) && (k > BigUint::zero() && &k < q) {
-                return Some((k, inv_k));
+            if (inv_k > BoxedUint::zero() && inv_k < **q) && (k > BoxedUint::zero() && k < **q) {
+                return Ok(Some((k, inv_k)));
             }
         }
     }
 
-    None
+    Ok(None)
 }

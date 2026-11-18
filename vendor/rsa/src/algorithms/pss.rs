@@ -10,22 +10,25 @@
 //! [RFC8017 § 8.1]: https://datatracker.ietf.org/doc/html/rfc8017#section-8.1
 
 use alloc::vec::Vec;
-use digest::{Digest, DynDigest, FixedOutputReset};
-use subtle::{Choice, ConstantTimeEq};
+use crypto_bigint::{Choice, CtEq, CtSelect};
+use digest::{Digest, FixedOutputReset};
 
 use super::mgf::{mgf1_xor, mgf1_xor_digest};
 use crate::errors::{Error, Result};
 
-pub(crate) fn emsa_pss_encode(
+pub(crate) fn emsa_pss_encode<D>(
     m_hash: &[u8],
     em_bits: usize,
     salt: &[u8],
-    hash: &mut dyn DynDigest,
-) -> Result<Vec<u8>> {
+    hash: &mut D,
+) -> Result<Vec<u8>>
+where
+    D: Digest + FixedOutputReset,
+{
     // See [1], section 9.1.1
-    let h_len = hash.output_size();
+    let h_len = <D as Digest>::output_size();
     let s_len = salt.len();
-    let em_len = (em_bits + 7) / 8;
+    let em_len = em_bits.div_ceil(8);
 
     // 1. If the length of M is greater than the input limitation for the
     //     hash function (2^61 - 1 octets for SHA-1), output "message too
@@ -59,9 +62,9 @@ pub(crate) fn emsa_pss_encode(
     // 6.  Let H = Hash(M'), an octet string of length h_len.
     let prefix = [0u8; 8];
 
-    hash.update(&prefix);
-    hash.update(m_hash);
-    hash.update(salt);
+    Digest::update(hash, prefix);
+    Digest::update(hash, m_hash);
+    Digest::update(hash, salt);
 
     let hashed = hash.finalize_reset();
     h.copy_from_slice(&hashed);
@@ -100,7 +103,7 @@ where
     // See [1], section 9.1.1
     let h_len = <D as Digest>::output_size();
     let s_len = salt.len();
-    let em_len = (em_bits + 7) / 8;
+    let em_len = em_bits.div_ceil(8);
 
     // 1. If the length of M is greater than the input limitation for the
     //     hash function (2^61 - 1 octets for SHA-1), output "message too
@@ -170,7 +173,7 @@ fn emsa_pss_verify_pre<'a>(
     m_hash: &[u8],
     em: &'a mut [u8],
     em_bits: usize,
-    s_len: usize,
+    s_len: Option<usize>,
     h_len: usize,
 ) -> Result<(&'a mut [u8], &'a mut [u8])> {
     // 1. If the length of M is greater than the input limitation for the
@@ -182,9 +185,16 @@ fn emsa_pss_verify_pre<'a>(
         return Err(Error::Verification);
     }
 
-    // 3. If emLen < hLen + sLen + 2, output "inconsistent" and stop.
     let em_len = em.len(); //(em_bits + 7) / 8;
-    if em_len < h_len + s_len + 2 {
+
+    // 3. If `emLen < hLen + sLen + 2`, output "inconsistent" and stop.
+    // Auto-detection still requires room for the digest, separator, and trailer.
+    let min_em_len = h_len
+        .checked_add(s_len.unwrap_or(0))
+        .and_then(|len| len.checked_add(2))
+        .ok_or(Error::Verification)?;
+
+    if em_len < min_em_len {
         return Err(Error::Verification);
     }
 
@@ -202,6 +212,7 @@ fn emsa_pss_verify_pre<'a>(
     // 6. If the leftmost 8 * em_len - em_bits bits of the leftmost octet in
     //    maskedDB are not all equal to zero, output "inconsistent" and
     //    stop.
+    #[allow(clippy::cast_possible_truncation, reason = "TODO")]
     if db[0]
         & (0xFF_u8
             .checked_shl(8 - (8 * em_len - em_bits) as u32)
@@ -220,26 +231,61 @@ fn emsa_pss_verify_salt(db: &[u8], em_len: usize, s_len: usize, h_len: usize) ->
     //     position is "position 1") does not have hexadecimal value 0x01,
     //     output "inconsistent" and stop.
     let (zeroes, rest) = db.split_at(em_len - h_len - s_len - 2);
-    let valid: Choice = zeroes
-        .iter()
-        .fold(Choice::from(1u8), |a, e| a & e.ct_eq(&0x00));
+    let valid: Choice = zeroes.iter().fold(Choice::TRUE, |a, e| a & e.ct_eq(&0x00));
 
     valid & rest[0].ct_eq(&0x01)
 }
 
-pub(crate) fn emsa_pss_verify(
+/// Detect salt length by scanning DB for the 0x01 separator byte.
+/// Returns (s_len, valid) where s_len is 0 on failure.
+#[allow(clippy::cast_possible_truncation, reason = "TODO")]
+fn emsa_pss_get_salt_len(db: &[u8], em_len: usize, h_len: usize) -> (usize, Choice) {
+    let em_len = em_len as u32;
+    let h_len = h_len as u32;
+    let max_scan_len = em_len - h_len - 2;
+
+    let mut separator_pos = 0u32;
+    let mut found_separator = Choice::FALSE;
+    let mut padding_valid = Choice::TRUE;
+
+    // Single forward scan to find separator and validate padding
+    for i in 0..=max_scan_len {
+        let byte_val = db[i as usize];
+        let is_zero = byte_val.ct_eq(&0x00);
+        let is_separator = byte_val.ct_eq(&0x01);
+        let is_invalid = !(is_zero | is_separator);
+
+        // Update separator position if we found one and haven't found one before
+        let should_update_pos = is_separator & !found_separator;
+        separator_pos = u32::ct_select(&separator_pos, &i, should_update_pos);
+        found_separator = Choice::ct_select(&found_separator, &Choice::TRUE, should_update_pos);
+
+        // Padding is invalid if we see a non-zero, non-separator byte before finding separator
+        let corrupts_padding = is_invalid & !found_separator;
+        padding_valid &= !corrupts_padding;
+    }
+
+    let salt_len = max_scan_len.wrapping_sub(separator_pos);
+    let final_valid = found_separator & padding_valid;
+
+    // Return 0 length on failure
+    let result_len = u32::ct_select(&0u32, &salt_len, final_valid);
+
+    (result_len as usize, final_valid)
+}
+
+pub(crate) fn emsa_pss_verify<D>(
     m_hash: &[u8],
     em: &mut [u8],
-    s_len: usize,
-    hash: &mut dyn DynDigest,
-    key_bits: usize,
-) -> Result<()> {
-    let em_bits = key_bits - 1;
-    let em_len = (em_bits + 7) / 8;
-    let key_len = (key_bits + 7) / 8;
-    let h_len = hash.output_size();
-
-    let em = &mut em[key_len - em_len..];
+    s_len: Option<usize>,
+    hash: &mut D,
+    em_bits: usize,
+) -> Result<()>
+where
+    D: Digest + FixedOutputReset,
+{
+    let em_len = em_bits.div_ceil(8);
+    let h_len = <D as Digest>::output_size();
 
     let (db, h) = emsa_pss_verify_pre(m_hash, em, em_bits, s_len, h_len)?;
 
@@ -252,7 +298,10 @@ pub(crate) fn emsa_pss_verify(
     //     to zero.
     db[0] &= 0xFF >> /*uint*/(8 * em_len - em_bits);
 
-    let salt_valid = emsa_pss_verify_salt(db, em_len, s_len, h_len);
+    let (s_len, salt_valid) = match s_len {
+        Some(s_len) => (s_len, emsa_pss_verify_salt(db, em_len, s_len, h_len)),
+        None => emsa_pss_get_salt_len(db, em_len, h_len),
+    };
 
     // 11. Let salt be the last s_len octets of DB.
     let salt = &db[db.len() - s_len..];
@@ -265,13 +314,13 @@ pub(crate) fn emsa_pss_verify(
     // 13. Let H' = Hash(M'), an octet string of length hLen.
     let prefix = [0u8; 8];
 
-    hash.update(&prefix[..]);
-    hash.update(m_hash);
-    hash.update(salt);
+    Digest::update(hash, &prefix[..]);
+    Digest::update(hash, m_hash);
+    Digest::update(hash, salt);
     let h0 = hash.finalize_reset();
 
     // 14. If H = H', output "consistent." Otherwise, output "inconsistent."
-    if (salt_valid & h0.ct_eq(h)).into() {
+    if (salt_valid & h0.as_slice().ct_eq(h)).into() {
         Ok(())
     } else {
         Err(Error::Verification)
@@ -281,18 +330,14 @@ pub(crate) fn emsa_pss_verify(
 pub(crate) fn emsa_pss_verify_digest<D>(
     m_hash: &[u8],
     em: &mut [u8],
-    s_len: usize,
-    key_bits: usize,
+    s_len: Option<usize>,
+    em_bits: usize,
 ) -> Result<()>
 where
     D: Digest + FixedOutputReset,
 {
-    let em_bits = key_bits - 1;
-    let em_len = (em_bits + 7) / 8;
-    let key_len = (key_bits + 7) / 8;
+    let em_len = em_bits.div_ceil(8);
     let h_len = <D as Digest>::output_size();
-
-    let em = &mut em[key_len - em_len..];
 
     let (db, h) = emsa_pss_verify_pre(m_hash, em, em_bits, s_len, h_len)?;
 
@@ -307,7 +352,10 @@ where
     //     to zero.
     db[0] &= 0xFF >> /*uint*/(8 * em_len - em_bits);
 
-    let salt_valid = emsa_pss_verify_salt(db, em_len, s_len, h_len);
+    let (s_len, salt_valid) = match s_len {
+        Some(s_len) => (s_len, emsa_pss_verify_salt(db, em_len, s_len, h_len)),
+        None => emsa_pss_get_salt_len(db, em_len, h_len),
+    };
 
     // 11. Let salt be the last s_len octets of DB.
     let salt = &db[db.len() - s_len..];
@@ -326,9 +374,60 @@ where
     let h0 = hash.finalize_reset();
 
     // 14. If H = H', output "consistent." Otherwise, output "inconsistent."
-    if (salt_valid & h0.ct_eq(h)).into() {
+    if (salt_valid & h0.as_slice().ct_eq(h)).into() {
         Ok(())
     } else {
         Err(Error::Verification)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sha2::Sha512;
+
+    #[test]
+    fn verify_rejects_short_em() {
+        let digest = Sha512::digest(b"test");
+        for em_len in 0usize..66 {
+            let em_bits = (em_len * 8).saturating_sub(1);
+            for salt_len in [None, Some(0)] {
+                let mut em = vec![0; em_len];
+                if let Some(trailer) = em.last_mut() {
+                    *trailer = 0xbc;
+                }
+                assert_eq!(
+                    emsa_pss_verify(&digest, &mut em, salt_len, &mut Sha512::new(), em_bits),
+                    Err(Error::Verification)
+                );
+                assert_eq!(
+                    emsa_pss_verify_digest::<Sha512>(&digest, &mut em, salt_len, em_bits),
+                    Err(Error::Verification)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn verify_minimum_em_with_empty_salt() {
+        let digest = Sha512::digest(b"test");
+        let em_bits = 66 * 8 - 1;
+        let em = emsa_pss_encode_digest::<Sha512>(&digest, em_bits, &[]).unwrap();
+        for salt_len in [None, Some(0)] {
+            assert_eq!(
+                emsa_pss_verify(
+                    &digest,
+                    &mut em.clone(),
+                    salt_len,
+                    &mut Sha512::new(),
+                    em_bits
+                ),
+                Ok(())
+            );
+            assert_eq!(
+                emsa_pss_verify_digest::<Sha512>(&digest, &mut em.clone(), salt_len, em_bits),
+                Ok(())
+            );
+        }
     }
 }

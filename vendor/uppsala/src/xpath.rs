@@ -186,6 +186,43 @@ fn split_qname(name: &str) -> (Option<&str>, &str) {
     }
 }
 
+const CACHE_LIMIT: usize = 128;
+const CACHE_SOURCE_LIMIT: usize = 4 * 1024;
+const CACHE_ENTRY_BYTES: usize = 64 * 1024;
+const CACHE_TOTAL_BYTES: usize = 1024 * 1024;
+
+#[derive(Default)]
+struct ProgramCache {
+    programs: HashMap<String, std::sync::Arc<Expr>>,
+    retained_bytes: usize,
+}
+
+impl ProgramCache {
+    fn insert(&mut self, source: &str, program: std::sync::Arc<Expr>) {
+        if source.len() > CACHE_SOURCE_LIMIT
+            || self.programs.len() >= CACHE_LIMIT
+            || self.programs.contains_key(source)
+        {
+            return;
+        }
+        let key = source.to_owned();
+        // Count allocated capacities, including the root Arc payload/counters.
+        // Hash-table metadata is separately bounded by CACHE_LIMIT.
+        let bytes = key
+            .capacity()
+            .saturating_add(std::mem::size_of::<Expr>())
+            .saturating_add(2 * std::mem::size_of::<usize>())
+            .saturating_add(program.heap_bytes());
+        if bytes > CACHE_ENTRY_BYTES
+            || bytes > CACHE_TOTAL_BYTES.saturating_sub(self.retained_bytes)
+        {
+            return;
+        }
+        self.programs.insert(key, program);
+        self.retained_bytes += bytes;
+    }
+}
+
 /// The XPath evaluator.
 pub struct XPathEvaluator {
     /// Namespace prefix mappings for XPath expressions.
@@ -195,29 +232,58 @@ pub struct XPathEvaluator {
     max_depth: u32,
     /// Maximum number of axis/predicate node visits per evaluation.
     max_node_visits: usize,
+    /// Compiled-expression cache, keyed by expression text.
+    ///
+    /// Tokenizing + parsing an XPath expression is a significant fraction of
+    /// evaluation cost, so repeated evaluation of the same string through one
+    /// evaluator skips it. Bounded: at the cap new expressions are evaluated
+    /// without being cached (the cache is an advisory optimization).
+    ///
+    /// `Mutex` + `Arc` rather than `RefCell` + `Rc`: the evaluator is wrapped
+    /// in a pyclass by pyuppsala, and pyclasses must be `Send + Sync`.
+    program_cache: std::sync::Mutex<ProgramCache>,
 }
 
 impl XPathEvaluator {
-    /// Create a new evaluator with no namespace bindings and the default
+    /// Create a new evaluator with the implicit `xml` namespace binding and the default
     /// expression-nesting cap ([`DEFAULT_MAX_XPATH_DEPTH`]).
     pub fn new() -> Self {
         XPathEvaluator {
-            namespaces: HashMap::new(),
+            namespaces: HashMap::from([(
+                "xml".to_string(),
+                crate::namespace::XML_NAMESPACE.to_string(),
+            )]),
             max_depth: DEFAULT_MAX_XPATH_DEPTH,
             max_node_visits: DEFAULT_MAX_XPATH_NODE_VISITS,
+            program_cache: std::sync::Mutex::new(ProgramCache::default()),
         }
     }
 
     /// Register a namespace prefix for use in XPath expressions.
+    /// Attempts to rebind the reserved `xml` prefix to another URI are ignored.
     pub fn add_namespace(&mut self, prefix: impl Into<String>, uri: impl Into<String>) {
-        self.namespaces.insert(prefix.into(), uri.into());
+        let prefix = prefix.into();
+        let uri = uri.into();
+        if prefix == "xml" && uri != crate::namespace::XML_NAMESPACE {
+            return;
+        }
+        self.namespaces.insert(prefix, uri);
     }
 
     /// Override the maximum expression-nesting depth. Returns `self` so it
-    /// can chain with other builder methods.
+    /// can chain with other builder methods. Changing the limit clears cached
+    /// programs so subsequent calls enforce the new parsing limit.
     pub fn with_max_depth(mut self, max_depth: u32) -> Self {
-        self.max_depth = max_depth;
+        if self.max_depth != max_depth {
+            self.clear_cache();
+            self.max_depth = max_depth;
+        }
         self
+    }
+
+    /// Release all cached XPath programs and reset their memory accounting.
+    pub fn clear_cache(&mut self) {
+        self.program_cache = std::sync::Mutex::new(ProgramCache::default());
     }
 
     /// Override the maximum number of axis/predicate node visits permitted
@@ -227,22 +293,44 @@ impl XPathEvaluator {
         self
     }
 
-    /// Evaluate an XPath expression from the given context node.
+    /// Evaluate an expression from the given context node.
+    ///
+    /// Repeated evaluation of the same expression through one evaluator
+    /// reuses the parsed AST instead of re-tokenizing and re-parsing per
+    /// call. Only successful evaluations are cached, with at most 128 entries,
+    /// 4 KiB of source per entry, 64 KiB of owned key/AST allocations per entry,
+    /// and 1 MiB of those allocations in total (plus bounded table/allocator
+    /// overhead). Larger expressions still evaluate without being cached.
     pub fn evaluate(
         &self,
         doc: &Document<'_>,
         context: NodeId,
         expr: &str,
     ) -> XmlResult<XPathValue> {
-        let tokens = tokenize(expr)?;
-        let mut parser = XPathParser::new(&tokens, self.max_depth);
-        let ast = parser.parse_expr()?;
-        if parser.peek().is_some() {
-            return Err(XmlError::xpath(format!(
-                "Unexpected trailing tokens in XPath expression: {:?}",
-                expr
-            )));
-        }
+        // End the lock before parsing/evaluation; a poisoned advisory cache
+        // is bypassed rather than turning a query into a panic.
+        let cached = self
+            .program_cache
+            .lock()
+            .ok()
+            .and_then(|cache| cache.programs.get(expr).cloned());
+        let cache_hit = cached.is_some();
+        let program = match cached {
+            Some(hit) => hit,
+            None => {
+                let tokens = tokenize(expr)?;
+                let mut parser = XPathParser::new(&tokens, self.max_depth);
+                let ast = parser.parse_expr()?;
+                if parser.peek().is_some() {
+                    return Err(XmlError::xpath(format!(
+                        "Unexpected trailing tokens in XPath expression: {:?}",
+                        expr
+                    )));
+                }
+                std::sync::Arc::new(ast)
+            }
+        };
+
         let budget = EvalBudget::new(self.max_node_visits);
         let ctx = EvalContext {
             node: context,
@@ -255,7 +343,13 @@ impl XPathEvaluator {
             funcs: &NoFunctions,
             budget: &budget,
         };
-        evaluate_expr(&ast, &ctx)
+        let result = evaluate_expr(&program, &ctx);
+        if result.is_ok() && !cache_hit {
+            if let Ok(mut cache) = self.program_cache.lock() {
+                cache.insert(expr, program);
+            }
+        }
+        result
     }
 
     /// Convenience: evaluate and return the resulting node set.
@@ -1114,6 +1208,76 @@ enum Expr {
     FunctionCall(String, Vec<Expr>),
 }
 
+impl Expr {
+    /// Owned heap capacity below this expression; excludes its inline storage.
+    /// Walk iteratively so accounting adds no recursive call-stack pressure.
+    fn heap_bytes(&self) -> usize {
+        let mut bytes = 0usize;
+        let mut pending = vec![self];
+        while let Some(expr) = pending.pop() {
+            match expr {
+                Expr::Path(steps) | Expr::AbsolutePath(steps) => {
+                    bytes = bytes.saturating_add(
+                        steps.capacity().saturating_mul(std::mem::size_of::<Step>()),
+                    );
+                    for step in steps {
+                        let name_bytes = match &step.node_test {
+                            NodeTest::Name(s)
+                            | NodeTest::PrefixWildcard(s)
+                            | NodeTest::NodeType(s) => s.capacity(),
+                            NodeTest::PrefixedName(p, s) => {
+                                p.capacity().saturating_add(s.capacity())
+                            }
+                            NodeTest::Wildcard => 0,
+                        };
+                        bytes = bytes.saturating_add(name_bytes).saturating_add(
+                            step.predicates
+                                .capacity()
+                                .saturating_mul(std::mem::size_of::<Expr>()),
+                        );
+                        pending.extend(&step.predicates);
+                    }
+                }
+                Expr::Union(l, r)
+                | Expr::Or(l, r)
+                | Expr::And(l, r)
+                | Expr::Eq(l, r)
+                | Expr::NotEq(l, r)
+                | Expr::Lt(l, r)
+                | Expr::Gt(l, r)
+                | Expr::LtEq(l, r)
+                | Expr::GtEq(l, r)
+                | Expr::Add(l, r)
+                | Expr::Sub(l, r)
+                | Expr::Mul(l, r)
+                | Expr::Div(l, r)
+                | Expr::Mod(l, r) => {
+                    bytes = bytes.saturating_add(2 * std::mem::size_of::<Expr>());
+                    pending.extend([l.as_ref(), r.as_ref()]);
+                }
+                Expr::Negate(inner) => {
+                    bytes = bytes.saturating_add(std::mem::size_of::<Expr>());
+                    pending.push(inner);
+                }
+                Expr::StringLiteral(s) => bytes = bytes.saturating_add(s.capacity()),
+                Expr::NumberLiteral(_) => {}
+                Expr::Variable(prefix, local) => {
+                    bytes = bytes
+                        .saturating_add(prefix.as_ref().map_or(0, String::capacity))
+                        .saturating_add(local.capacity());
+                }
+                Expr::FunctionCall(name, args) => {
+                    bytes = bytes.saturating_add(name.capacity()).saturating_add(
+                        args.capacity().saturating_mul(std::mem::size_of::<Expr>()),
+                    );
+                    pending.extend(args);
+                }
+            }
+        }
+        bytes
+    }
+}
+
 #[derive(Debug, Clone)]
 struct Step {
     axis: Axis,
@@ -1699,14 +1863,10 @@ impl EvalBudget {
 fn evaluate_expr(expr: &Expr, ctx: &EvalContext) -> XmlResult<XPathValue> {
     match expr {
         Expr::Path(steps) => {
-            let mut nodes = vec![ctx.node];
-            for step in steps {
-                nodes = apply_step(step, &nodes, ctx)?;
-            }
-            // `apply_step` already returns a deduplicated, document-ordered
+            // `apply_steps` already returns a deduplicated, document-ordered
             // vector, so an extra dedup pass here would be redundant (and
             // uncharged) work.
-            Ok(XPathValue::NodeSet(nodes))
+            Ok(XPathValue::NodeSet(apply_steps(steps, ctx.node, ctx)?))
         }
         Expr::AbsolutePath(steps) => {
             // Find the document root
@@ -1714,12 +1874,8 @@ fn evaluate_expr(expr: &Expr, ctx: &EvalContext) -> XmlResult<XPathValue> {
             while let Some(p) = ctx.doc.parent(root) {
                 root = p;
             }
-            let mut nodes = vec![root];
-            for step in steps {
-                nodes = apply_step(step, &nodes, ctx)?;
-            }
-            // Already deduplicated and document-ordered by `apply_step`.
-            Ok(XPathValue::NodeSet(nodes))
+            // Already deduplicated and document-ordered by `apply_steps`.
+            Ok(XPathValue::NodeSet(apply_steps(steps, root, ctx)?))
         }
         Expr::Union(left, right) => {
             let left_val = evaluate_expr(left, ctx)?;
@@ -1908,33 +2064,256 @@ fn xpath_equal(left: &XPathValue, right: &XPathValue, doc: &Document<'_>) -> boo
     }
 }
 
+/// Is `step` the `descendant-or-self::node()` step the parser injects for
+/// a `//` connector (no predicates)?
+fn is_double_slash_step(step: &Step) -> bool {
+    matches!(step.axis, Axis::DescendantOrSelf)
+        && matches!(&step.node_test, NodeTest::NodeType(nt) if nt == "node")
+        && step.predicates.is_empty()
+}
+
+/// Evaluate a location path's steps from `start`, fusing each
+/// `//child::T` (and `//attribute::T`) pair without predicates into one
+/// descendant walk when it runs from a single context node.
+/// `descendant-or-self::node()/child::T` selects exactly `descendant::T`, so
+/// the fused walk visits every node once, tests it in place and never
+/// materializes the intermediate all-nodes set that the two-step form builds
+/// and then re-scans child by child.
+///
+/// With several context nodes the pair is evaluated as two ordinary steps.
+/// Contexts can nest (`//a//b` where one `a` contains another), and the
+/// two-step form deduplicates the `descendant-or-self` set before the second
+/// step charges it, so every node is charged once; separate walks from each
+/// context would charge the inner subtree once per enclosing context and
+/// could exhaust a budget the unfused query stays within. Restricting the
+/// fusion to one context keeps "never charges more than the unfused form"
+/// true, and that is where the cost lives anyway: the leading `//` of an
+/// absolute or relative path always starts from exactly one node.
+fn apply_steps(steps: &[Step], start: NodeId, ctx: &EvalContext) -> XmlResult<Vec<NodeId>> {
+    let mut nodes = vec![start];
+    let mut i = 0;
+    while i < steps.len() {
+        let step = &steps[i];
+        // Look one step ahead for the `//T` shape. A predicate on the second
+        // step is positional relative to the *parent* (`//b[1]` is the first
+        // `b` child of every parent), which a flat walk cannot reproduce, so
+        // such pairs fall through to the ordinary two-step evaluation, as do
+        // pairs reached from more than one context node (see above).
+        if i + 1 < steps.len() && nodes.len() == 1 && is_double_slash_step(step) {
+            let next = &steps[i + 1];
+            if next.predicates.is_empty() {
+                match next.axis {
+                    // `descendant-or-self::node()/child::T` is every child of
+                    // the context or of any descendant, i.e. `descendant::T`:
+                    // the context node itself is never a child, so the walk
+                    // excludes it.
+                    Axis::Child => {
+                        nodes =
+                            apply_descendant_test(&next.node_test, false, false, nodes[0], ctx)?;
+                        i += 2;
+                        continue;
+                    }
+                    // `descendant-or-self::node()/attribute::T` is the matching
+                    // attributes of the context node *and* every descendant, so
+                    // here the walk includes the context node.
+                    Axis::Attribute => {
+                        nodes = apply_descendant_test(&next.node_test, true, true, nodes[0], ctx)?;
+                        i += 2;
+                        continue;
+                    }
+                    // `//self::x`, `//parent::x`, `//descendant::x`, ...: rare
+                    // and not equivalent to a single walk; evaluate as written.
+                    _ => {}
+                }
+            }
+        }
+        nodes = apply_step(step, &nodes, ctx)?;
+        i += 1;
+    }
+    Ok(nodes)
+}
+
+/// Select every node under `context` (plus `context` itself when
+/// `include_self`) that passes `test`; with `attributes`, test the attribute
+/// nodes of each visited element instead of the elements.
+///
+/// Budget: one charge per node visited, plus one per attribute examined in
+/// attribute mode. The two-step form this replaces charged every node once
+/// in the `descendant-or-self` step and every child (or attribute) once more
+/// in the second step, so from one context the fused form never charges
+/// more than the unfused one and the configured DoS bound still holds.
+/// `apply_steps` only calls this with a single context for that reason.
+///
+/// Ordering: a pre-order walk from one context yields document order with
+/// no duplicates, so no `dedup_document_order` pass is needed.
+fn apply_descendant_test(
+    test: &NodeTest,
+    include_self: bool,
+    attributes: bool,
+    context: NodeId,
+    ctx: &EvalContext,
+) -> XmlResult<Vec<NodeId>> {
+    let doc = ctx.doc;
+    // Resolve the prefix once here; `matches` below is then hash-free.
+    let test = ResolvedTest::resolve(test, ctx.namespaces);
+    let mut result = Vec::new();
+    if attributes {
+        walk_descendants(doc, context, include_self, |n| {
+            ctx.budget.charge(1)?;
+            // Empty for non-elements (text, comments, the document node),
+            // so no kind check is needed before asking.
+            let attrs = doc.get_attribute_nodes(n);
+            ctx.budget.charge(attrs.len())?;
+            for &a in attrs {
+                if test.matches(a, doc) {
+                    result.push(a);
+                }
+            }
+            Ok(())
+        })?;
+    } else {
+        walk_descendants(doc, context, include_self, |n| {
+            ctx.budget.charge(1)?;
+            if test.matches(n, doc) {
+                result.push(n);
+            }
+            Ok(())
+        })?;
+    }
+    Ok(result)
+}
+
 fn apply_step(step: &Step, context_nodes: &[NodeId], ctx: &EvalContext) -> XmlResult<Vec<NodeId>> {
+    let doc = ctx.doc;
+    // Resolve the test's namespace prefix once per step, not once per
+    // candidate: the per-node check is then a kind match plus at most two
+    // string compares with no hashing.
+    let test = ResolvedTest::resolve(&step.node_test, ctx.namespaces);
     let mut result = Vec::new();
     for &node in context_nodes {
-        let axis_nodes = select_axis(&step.axis, node, ctx)?;
-        let mut step_nodes = Vec::new();
-        for &candidate in &axis_nodes {
-            if matches_node_test(&step.node_test, candidate, ctx.doc, ctx.namespaces) {
-                step_nodes.push(candidate);
+        let start = result.len();
+        match step.axis {
+            Axis::Child => {
+                // Stream into the result instead of counting siblings, copying
+                // the axis, and then allocating a separate filtered vector.
+                // Charge every candidate, including non-matches, before push.
+                for candidate in doc.children_iter(node) {
+                    ctx.budget.charge(1)?;
+                    if test.matches(candidate, doc) {
+                        result.push(candidate);
+                    }
+                }
+            }
+            Axis::Attribute => {
+                let candidates = doc.get_attribute_nodes(node);
+                ctx.budget.charge(candidates.len())?;
+                for &candidate in candidates {
+                    if test.matches(candidate, doc) {
+                        result.push(candidate);
+                    }
+                }
+            }
+            // Test descendants as they are visited rather than collecting the
+            // whole subtree first and filtering a second time.
+            Axis::Descendant | Axis::DescendantOrSelf => {
+                let include_self = matches!(step.axis, Axis::DescendantOrSelf);
+                walk_descendants(doc, node, include_self, |n| {
+                    ctx.budget.charge(1)?;
+                    if test.matches(n, doc) {
+                        result.push(n);
+                    }
+                    Ok(())
+                })?;
+            }
+            _ => {
+                for candidate in select_axis(&step.axis, node, ctx)? {
+                    if test.matches(candidate, doc) {
+                        result.push(candidate);
+                    }
+                }
             }
         }
         for pred in &step.predicates {
-            step_nodes = apply_predicate(pred, &step_nodes, ctx)?;
+            apply_predicate(pred, &mut result, start, ctx)?;
         }
-        result.extend(step_nodes);
     }
-    Ok(dedup_document_order(ctx.doc, result))
+    // These axes are already unique and in document order for one context,
+    // even without prepare_xpath(). Multiple (possibly nested) contexts still
+    // require global ordering, as do the reverse and overlapping axes.
+    if context_nodes.len() == 1
+        && matches!(
+            step.axis,
+            Axis::Child | Axis::Attribute | Axis::Descendant | Axis::DescendantOrSelf
+        )
+    {
+        return Ok(result);
+    }
+    Ok(dedup_document_order(doc, result))
 }
 
-fn apply_predicate(pred: &Expr, nodes: &[NodeId], ctx: &EvalContext) -> XmlResult<Vec<NodeId>> {
-    let size = nodes.len();
+/// Visit `root`'s descendants in document order (pre-order), and `root`
+/// itself first when `include_self`. Follows first-child / next-sibling /
+/// parent links, so the walk allocates nothing; `visit` may abort it with an
+/// error (the node-visit budget).
+///
+/// Attribute nodes are not children in the arena (they live in the virtual
+/// attribute index), so they are never visited here; `root` may itself be an
+/// attribute or a leaf, in which case only `root` (if `include_self`) is
+/// visited. The walk never leaves `root`'s subtree: the climb stops as soon
+/// as it would step onto `root`'s own parent or sibling.
+fn walk_descendants(
+    doc: &Document<'_>,
+    root: NodeId,
+    include_self: bool,
+    mut visit: impl FnMut(NodeId) -> XmlResult<()>,
+) -> XmlResult<()> {
+    if include_self {
+        visit(root)?;
+    }
+    let mut cur = match doc.first_child(root) {
+        Some(c) => c,
+        None => return Ok(()),
+    };
+    loop {
+        visit(cur)?;
+        // Descend first: pre-order means a node's subtree comes right after it.
+        if let Some(c) = doc.first_child(cur) {
+            cur = c;
+            continue;
+        }
+        // Leaf reached: move to the next sibling, or climb until an ancestor
+        // (strictly below `root`) has one. Reaching `root` means every
+        // descendant has been visited.
+        loop {
+            if let Some(s) = doc.next_sibling(cur) {
+                cur = s;
+                break;
+            }
+            match doc.parent(cur) {
+                Some(p) if p != root => cur = p,
+                _ => return Ok(()),
+            }
+        }
+    }
+}
+
+fn apply_predicate(
+    pred: &Expr,
+    nodes: &mut Vec<NodeId>,
+    start: usize,
+    ctx: &EvalContext,
+) -> XmlResult<()> {
+    // Only this parent's suffix participates in position()/last(). Compact it
+    // in place without touching results belonging to earlier context nodes.
+    let size = nodes.len() - start;
     // Charge the candidate scan up front so a query that is already over budget
     // fails before doing the (potentially expensive) per-candidate predicate
     // evaluation, rather than after. This tightens the DoS bound the budget
     // is meant to provide.
     ctx.budget.charge(size)?;
-    let mut result = Vec::new();
-    for (i, &node) in nodes.iter().enumerate() {
+    let mut kept = start;
+    for i in 0..size {
+        let node = nodes[start + i];
         let pred_ctx = EvalContext {
             node,
             current: ctx.current,
@@ -1952,18 +2331,25 @@ fn apply_predicate(pred: &Expr, nodes: &[NodeId], ctx: &EvalContext) -> XmlResul
             _ => val.to_boolean(),
         };
         if keep {
-            result.push(node);
+            nodes[kept] = node;
+            kept += 1;
         }
     }
-    Ok(result)
+    nodes.truncate(kept);
+    Ok(())
 }
 
 fn select_axis(axis: &Axis, node: NodeId, ctx: &EvalContext) -> XmlResult<Vec<NodeId>> {
     let doc = ctx.doc;
     match axis {
         Axis::Child => {
-            let nodes = doc.children(node);
-            ctx.budget.charge(nodes.len())?;
+            // Count children and check the budget before allocating the result.
+            // Exact capacity avoids Vec growth, at the cost of traversing the
+            // sibling list twice instead of once as doc.children(node) does.
+            let count = doc.children_count(node);
+            ctx.budget.charge(count)?;
+            let mut nodes = Vec::with_capacity(count);
+            nodes.extend(doc.children_iter(node));
             Ok(nodes)
         }
         Axis::Descendant => collect_descendants(doc, node, false, ctx.budget),
@@ -2025,22 +2411,20 @@ fn collect_descendants(
     include_self: bool,
     budget: &EvalBudget,
 ) -> XmlResult<Vec<NodeId>> {
+    // Depth-first pre-order is required before positional predicates run.
+    // Reverse children onto the stack to visit the first child first.
     let mut result = Vec::new();
-    let mut stack = if include_self {
-        vec![node]
+    let mut stack = Vec::new();
+    if include_self {
+        stack.push(node);
     } else {
-        let mut children = doc.children(node);
-        children.reverse();
-        children
-    };
+        stack.extend(doc.children_iter(node).rev());
+    }
 
     while let Some(current) = stack.pop() {
         budget.charge(1)?;
         result.push(current);
-
-        let mut children = doc.children(current);
-        children.reverse();
-        stack.extend(children);
+        stack.extend(doc.children_iter(current).rev());
     }
 
     Ok(result)
@@ -2107,69 +2491,101 @@ fn matches_node_test(
     doc: &Document<'_>,
     namespaces: &HashMap<String, String>,
 ) -> bool {
-    match test {
-        NodeTest::Wildcard => matches!(
-            doc.node_kind(node),
-            Some(NodeKind::Element(_)) | Some(NodeKind::Attribute(_, _))
-        ),
-        NodeTest::Name(name) => match doc.node_kind(node) {
-            Some(NodeKind::Element(e)) => {
-                *e.name.local_name == *name && e.name.namespace_uri.is_none()
+    ResolvedTest::resolve(test, namespaces).matches(node, doc)
+}
+
+/// A [`NodeTest`] with its namespace prefix already looked up, so a step can
+/// resolve once and test each candidate with plain comparisons. An unbound
+/// prefix resolves to `Never` (XPath 1.0 §2.3: the test matches nothing).
+///
+/// Before this existed, `matches_node_test` hashed the prefix string into the
+/// evaluator's `HashMap<String, String>` for every candidate node; on a
+/// 45k-node document that lookup plus the URI compare was a tenth of the
+/// whole evaluation. The borrowed `&str`s point into the step and the
+/// namespace map, both of which outlive the candidate loop.
+enum ResolvedTest<'t> {
+    /// `node()`: every node, no kind check needed.
+    AnyNode,
+    /// `*`: any element or attribute (the principal node type of the axis).
+    Wildcard,
+    /// `local`: element/attribute with this local name and *no* namespace.
+    Name(&'t str),
+    /// `prefix:local`: element/attribute with this local name in namespace `ns`.
+    QName { ns: &'t str, local: &'t str },
+    /// `prefix:*`: any element/attribute in namespace `ns`.
+    NsWildcard(&'t str),
+    /// `text()`: text and CDATA nodes.
+    Text,
+    /// `comment()`.
+    Comment,
+    /// `processing-instruction()` (the target argument is not matched here,
+    /// same as before this type existed).
+    Pi,
+    /// Matches nothing: an unbound prefix or an unknown node type name.
+    Never,
+}
+
+impl<'t> ResolvedTest<'t> {
+    /// Resolve `test` against `namespaces` (prefix to URI). Call once per
+    /// step, outside the candidate loop.
+    fn resolve(test: &'t NodeTest, namespaces: &'t HashMap<String, String>) -> Self {
+        match test {
+            NodeTest::Wildcard => ResolvedTest::Wildcard,
+            NodeTest::Name(name) => ResolvedTest::Name(name),
+            NodeTest::PrefixedName(prefix, local) => match namespaces.get(prefix) {
+                Some(ns) => ResolvedTest::QName { ns, local },
+                None => ResolvedTest::Never,
+            },
+            NodeTest::PrefixWildcard(prefix) => match namespaces.get(prefix) {
+                Some(ns) => ResolvedTest::NsWildcard(ns),
+                None => ResolvedTest::Never,
+            },
+            NodeTest::NodeType(nt) => match nt.as_str() {
+                "node" => ResolvedTest::AnyNode,
+                "text" => ResolvedTest::Text,
+                "comment" => ResolvedTest::Comment,
+                "processing-instruction" => ResolvedTest::Pi,
+                _ => ResolvedTest::Never,
+            },
+        }
+    }
+
+    /// Does `node` pass the test? `AnyNode` short-circuits before touching the
+    /// arena, so `//node()` costs only the walk itself. A node id outside the
+    /// arena (never produced by the axes) fails rather than panicking.
+    #[inline]
+    fn matches(&self, node: NodeId, doc: &Document<'_>) -> bool {
+        if matches!(self, ResolvedTest::AnyNode) {
+            return true;
+        }
+        let kind = match doc.node_kind(node) {
+            Some(k) => k,
+            None => return false,
+        };
+        // Elements and attributes share the name tests; every other kind has
+        // no name and fails them.
+        let qname = match kind {
+            NodeKind::Element(e) => Some(&e.name),
+            NodeKind::Attribute(qn, _) => Some(qn),
+            _ => None,
+        };
+        match self {
+            ResolvedTest::AnyNode => true,
+            ResolvedTest::Wildcard => qname.is_some(),
+            ResolvedTest::Name(name) => {
+                qname.is_some_and(|q| q.namespace_uri.is_none() && *q.local_name == **name)
             }
-            Some(NodeKind::Attribute(qn, _)) => {
-                *qn.local_name == *name && qn.namespace_uri.is_none()
+            ResolvedTest::QName { ns, local } => qname.is_some_and(|q| {
+                *q.local_name == **local && q.namespace_uri.as_deref() == Some(*ns)
+            }),
+            ResolvedTest::NsWildcard(ns) => {
+                qname.is_some_and(|q| q.namespace_uri.as_deref() == Some(*ns))
             }
-            _ => false,
-        },
-        NodeTest::PrefixedName(prefix, local) => match doc.node_kind(node) {
-            Some(NodeKind::Element(e)) => {
-                if let Some(expected_ns) = namespaces.get(prefix) {
-                    *e.name.local_name == *local
-                        && e.name.namespace_uri.as_deref() == Some(expected_ns.as_str())
-                } else {
-                    false
-                }
-            }
-            Some(NodeKind::Attribute(qn, _)) => {
-                if let Some(expected_ns) = namespaces.get(prefix) {
-                    *qn.local_name == *local
-                        && qn.namespace_uri.as_deref() == Some(expected_ns.as_str())
-                } else {
-                    false
-                }
-            }
-            _ => false,
-        },
-        NodeTest::PrefixWildcard(prefix) => match doc.node_kind(node) {
-            Some(NodeKind::Element(e)) => {
-                if let Some(expected_ns) = namespaces.get(prefix) {
-                    e.name.namespace_uri.as_deref() == Some(expected_ns.as_str())
-                } else {
-                    false
-                }
-            }
-            Some(NodeKind::Attribute(qn, _)) => {
-                if let Some(expected_ns) = namespaces.get(prefix) {
-                    qn.namespace_uri.as_deref() == Some(expected_ns.as_str())
-                } else {
-                    false
-                }
-            }
-            _ => false,
-        },
-        NodeTest::NodeType(nt) => match nt.as_str() {
-            "node" => true,
-            "text" => matches!(
-                doc.node_kind(node),
-                Some(NodeKind::Text(_)) | Some(NodeKind::CData(_))
-            ),
-            "comment" => matches!(doc.node_kind(node), Some(NodeKind::Comment(_))),
-            "processing-instruction" => matches!(
-                doc.node_kind(node),
-                Some(NodeKind::ProcessingInstruction(_))
-            ),
-            _ => false,
-        },
+            ResolvedTest::Text => matches!(kind, NodeKind::Text(_) | NodeKind::CData(_)),
+            ResolvedTest::Comment => matches!(kind, NodeKind::Comment(_)),
+            ResolvedTest::Pi => matches!(kind, NodeKind::ProcessingInstruction(_)),
+            ResolvedTest::Never => false,
+        }
     }
 }
 
@@ -2552,9 +2968,9 @@ fn collect_elements_with_id(
             }
         }
 
-        let mut children = doc.children(current);
-        children.reverse();
-        stack.extend(children);
+        for child in doc.children_iter(current).rev() {
+            stack.push(child);
+        }
     }
 
     Ok(())
@@ -2573,7 +2989,12 @@ fn dedup_document_order(doc: &Document<'_>, mut nodes: Vec<NodeId>) -> Vec<NodeI
     // template testing `name/text()` on each of thousands of siblings) linear
     // rather than O(width^2).
     if doc.doc_order_ready() {
-        nodes.sort_by_cached_key(|&node| doc.doc_order_at(node));
+        // Most forward steps already produce ordered nodes. Avoid allocating
+        // cached sort keys in that case; retain the stable fallback for equal
+        // keys (including detached nodes) and out-of-order context streams.
+        if !nodes.is_sorted_by_key(|&node| doc.doc_order_at(node)) {
+            nodes.sort_by_cached_key(|&node| doc.doc_order_at(node));
+        }
         nodes.dedup();
         return nodes;
     }
@@ -2634,7 +3055,7 @@ struct SiblingOrderIndex {
 impl SiblingOrderIndex {
     fn child_pos(&mut self, doc: &Document<'_>, parent: NodeId, child: NodeId) -> Option<usize> {
         if self.children_indexed.insert(parent) {
-            for (i, c) in doc.children(parent).into_iter().enumerate() {
+            for (i, c) in doc.children_iter(parent).enumerate() {
                 self.pos.insert(c, i);
             }
         }
@@ -2690,11 +3111,392 @@ mod tests {
     use super::*;
     use crate::Parser;
 
+    #[test]
+    fn cache_reuses_programs_and_clears_on_depth_change() {
+        let doc = crate::parse("<r/>").unwrap();
+        let mut eval = XPathEvaluator::new();
+        let expression = "((1 + 1))";
+        for _ in 0..2 {
+            assert_eq!(
+                eval.evaluate(&doc, doc.root(), expression)
+                    .unwrap()
+                    .to_number(&doc),
+                2.0
+            );
+        }
+        assert_eq!(eval.program_cache.lock().unwrap().programs.len(), 1);
+        eval = eval.with_max_depth(1);
+        assert_eq!(eval.program_cache.lock().unwrap().retained_bytes, 0);
+        assert!(eval.evaluate(&doc, doc.root(), expression).is_err());
+        assert!(eval.evaluate(&doc, doc.root(), "1 + 1").is_ok());
+        eval.clear_cache();
+        assert!(eval.program_cache.lock().unwrap().programs.is_empty());
+        assert_eq!(eval.program_cache.lock().unwrap().retained_bytes, 0);
+    }
+
+    #[test]
+    fn cache_skips_large_sources_and_failed_evaluations() {
+        let doc = crate::parse("<r/>").unwrap();
+        let eval = XPathEvaluator::new();
+        let text = "x".repeat(CACHE_SOURCE_LIMIT);
+        let expression = format!("'{text}'");
+        assert_eq!(
+            eval.evaluate(&doc, doc.root(), &expression)
+                .unwrap()
+                .to_string_value(&doc),
+            text
+        );
+        assert!(eval.evaluate(&doc, doc.root(), "$missing").is_err());
+        assert!(eval.program_cache.lock().unwrap().programs.is_empty());
+    }
+
+    #[test]
+    fn cache_enforces_owned_capacity_and_aggregate_limits() {
+        let mut cache = ProgramCache::default();
+        // Capacity, rather than string length, determines retained allocation.
+        cache.insert(
+            "large",
+            std::sync::Arc::new(Expr::StringLiteral(String::with_capacity(
+                CACHE_ENTRY_BYTES,
+            ))),
+        );
+        assert!(cache.programs.is_empty());
+        for i in 0..CACHE_LIMIT {
+            cache.insert(
+                &i.to_string(),
+                std::sync::Arc::new(Expr::StringLiteral(String::with_capacity(32 * 1024))),
+            );
+        }
+        assert!(!cache.programs.is_empty());
+        assert!(cache.programs.len() < CACHE_LIMIT);
+        assert!(cache.retained_bytes <= CACHE_TOTAL_BYTES);
+        let bytes = cache.retained_bytes;
+        cache.insert("0", std::sync::Arc::new(Expr::NumberLiteral(0.0)));
+        assert_eq!(cache.retained_bytes, bytes);
+    }
+
+    #[test]
+    fn cache_accounts_for_nested_ast_allocations() {
+        let literal = String::with_capacity(200);
+        let args = vec![Expr::StringLiteral(literal)];
+        let argument_bytes = args.capacity() * std::mem::size_of::<Expr>() + 200;
+        let name = String::from("string");
+        let call_bytes = name.capacity() + argument_bytes;
+        let predicates = vec![Expr::Negate(Box::new(Expr::FunctionCall(name, args)))];
+        let predicate_bytes = predicates.capacity() * std::mem::size_of::<Expr>()
+            + std::mem::size_of::<Expr>()
+            + call_bytes;
+        let prefix = String::from("p");
+        let local = String::from("item");
+        let names_bytes = prefix.capacity() + local.capacity();
+        let steps = vec![Step {
+            axis: Axis::Child,
+            node_test: NodeTest::PrefixedName(prefix, local),
+            predicates,
+        }];
+        let expected =
+            steps.capacity() * std::mem::size_of::<Step>() + names_bytes + predicate_bytes;
+        assert_eq!(Expr::Path(steps).heap_bytes(), expected);
+    }
+
+    #[test]
+    fn cache_concurrent_misses_do_not_duplicate_accounting() {
+        let doc = crate::parse("<r/>").unwrap();
+        let eval = XPathEvaluator::new();
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    for _ in 0..20 {
+                        assert!(eval.evaluate(&doc, doc.root(), "1 + 1").is_ok());
+                    }
+                });
+            }
+        });
+        let cache = eval.program_cache.lock().unwrap();
+        assert_eq!(cache.programs.len(), 1);
+        let bytes = cache.retained_bytes;
+        drop(cache);
+        let fresh = XPathEvaluator::new();
+        fresh.evaluate(&doc, doc.root(), "1 + 1").unwrap();
+        assert_eq!(fresh.program_cache.lock().unwrap().retained_bytes, bytes);
+    }
+
     fn parse_and_eval(xml: &str, xpath: &str) -> XPathValue {
         let doc = Parser::new().parse(xml).unwrap();
         let eval = XPathEvaluator::new();
         let root = doc.document_element().unwrap();
         eval.evaluate(&doc, root, xpath).unwrap()
+    }
+
+    /// Node ids selected by `expr`, with `md` bound for namespaced tests.
+    fn ids(doc: &Document<'_>, expr: &str) -> Vec<NodeId> {
+        let mut eval = XPathEvaluator::new();
+        eval.add_namespace("md", "urn:md");
+        let root = doc.document_element().unwrap();
+        eval.select_nodes(doc, root, expr).unwrap()
+    }
+
+    /// Fixture for the `//` fusion tests: nested `a` elements (so `//a//b`
+    /// contexts overlap), `b` elements at several depths, two namespaced
+    /// `m:b`, a leaf `c`, seven `id` attributes, and one comment, text node
+    /// and processing instruction so the node-type tests have targets.
+    const FUSE_DOC: &str = "<r xmlns:m='urn:md'><a id='1'><b id='2'/><a id='3'><b id='4'/>\
+        <m:b id='5'/></a></a><b id='6'><c/></b><!--x-->t<?pi d?><m:b id='7'/></r>";
+
+    /// `FUSE_DOC` parsed with the attribute-node index built, as the attribute
+    /// axis requires.
+    fn fuse_doc() -> Document<'static> {
+        let mut doc = Parser::new().parse(FUSE_DOC).unwrap();
+        doc.prepare_xpath();
+        doc
+    }
+
+    /// Independent oracle: pre-order walk of the whole tree (document node
+    /// first) using only the DOM API, keeping nodes for which `keep` holds.
+    fn preorder_filter(doc: &Document<'_>, keep: &dyn Fn(NodeId) -> bool) -> Vec<NodeId> {
+        fn walk(
+            doc: &Document<'_>,
+            id: NodeId,
+            keep: &dyn Fn(NodeId) -> bool,
+            out: &mut Vec<NodeId>,
+        ) {
+            if keep(id) {
+                out.push(id);
+            }
+            for c in doc.children_iter(id) {
+                walk(doc, c, keep, out);
+            }
+        }
+        let mut out = Vec::new();
+        walk(doc, doc.root(), keep, &mut out);
+        out
+    }
+
+    /// Attribute nodes of every element in document order, filtered by `keep`.
+    fn preorder_attrs(doc: &Document<'_>, keep: &dyn Fn(NodeId) -> bool) -> Vec<NodeId> {
+        let mut out = Vec::new();
+        for el in preorder_filter(doc, &|n| doc.element(n).is_some()) {
+            out.extend(
+                doc.get_attribute_nodes(el)
+                    .iter()
+                    .copied()
+                    .filter(|&a| keep(a)),
+            );
+        }
+        out
+    }
+
+    /// Is `n` an element or attribute named `local` in namespace `ns`
+    /// (`None` for no namespace)? Written against the DOM, not the evaluator.
+    fn local_is(doc: &Document<'_>, n: NodeId, ns: Option<&str>, local: &str) -> bool {
+        match doc.node_kind(n) {
+            Some(NodeKind::Element(e)) => {
+                *e.name.local_name == *local && e.name.namespace_uri.as_deref() == ns
+            }
+            Some(NodeKind::Attribute(q, _)) => {
+                *q.local_name == *local && q.namespace_uri.as_deref() == ns
+            }
+            _ => false,
+        }
+    }
+
+    #[test]
+    fn fused_double_slash_matches_independent_oracle() {
+        // `//T` and `//@T` take the fused walk. The expected sets come from a
+        // hand-written pre-order DOM walk, not from the evaluator, so a wrong
+        // or misordered fusion cannot agree with its own control.
+        let doc = fuse_doc();
+        let d = &doc;
+        assert_eq!(
+            ids(d, "//b"),
+            preorder_filter(d, &|n| local_is(d, n, None, "b"))
+        );
+        assert_eq!(
+            ids(d, "//md:b"),
+            preorder_filter(d, &|n| local_is(d, n, Some("urn:md"), "b"))
+        );
+        assert_eq!(
+            ids(d, "//md:*"),
+            preorder_filter(d, &|n| matches!(
+                d.node_kind(n),
+                Some(NodeKind::Element(e)) if e.name.namespace_uri.as_deref() == Some("urn:md")
+            ))
+        );
+        assert_eq!(
+            ids(d, "//*"),
+            preorder_filter(d, &|n| d.element(n).is_some())
+        );
+        // `//node()` is every node except the document node itself.
+        let mut all = preorder_filter(d, &|_| true);
+        all.remove(0);
+        assert_eq!(ids(d, "//node()"), all);
+        assert_eq!(
+            ids(d, "//text()"),
+            preorder_filter(d, &|n| matches!(d.node_kind(n), Some(NodeKind::Text(_))))
+        );
+        assert_eq!(
+            ids(d, "//comment()"),
+            preorder_filter(d, &|n| matches!(d.node_kind(n), Some(NodeKind::Comment(_))))
+        );
+        assert_eq!(
+            ids(d, "//@id"),
+            preorder_attrs(d, &|a| local_is(d, a, None, "id"))
+        );
+        assert_eq!(ids(d, "//@*"), preorder_attrs(d, &|_| true));
+        // Nested `//`: `b` elements with an `a` ancestor, and `id` attributes on
+        // `a` elements or their descendants, each once, in document order.
+        let has_a_ancestor = |n: NodeId| {
+            let mut cur = d.parent(n);
+            while let Some(p) = cur {
+                if local_is(d, p, None, "a") {
+                    return true;
+                }
+                cur = d.parent(p);
+            }
+            false
+        };
+        assert_eq!(
+            ids(d, "//a//b"),
+            preorder_filter(d, &|n| local_is(d, n, None, "b") && has_a_ancestor(n))
+        );
+        assert_eq!(
+            ids(d, "//a//@id"),
+            preorder_attrs(d, &|a| {
+                let owner = d.parent(a).unwrap();
+                local_is(d, owner, None, "a") || has_a_ancestor(owner)
+            })
+        );
+        assert_eq!(ids(d, "//b").len(), 3);
+        assert_eq!(ids(d, "//md:b").len(), 2);
+        assert_eq!(ids(d, "//@id").len(), 7);
+        assert_eq!(ids(d, "//a//b").len(), 2);
+    }
+
+    #[test]
+    fn fused_double_slash_matches_unfused_spellings() {
+        // Equivalent paths written with axes the fusion does not touch
+        // (`descendant::`, `descendant-or-self::*`), relative and absolute,
+        // from the root element and from nested contexts.
+        let doc = fuse_doc();
+        for (fused, unfused) in [
+            ("//b", "/descendant::b"),
+            ("//md:b", "/descendant::md:b"),
+            ("//md:*", "/descendant::md:*"),
+            ("//*", "/descendant::*"),
+            ("//node()", "/descendant::node()"),
+            ("//text()", "/descendant::text()"),
+            ("//@id", "/descendant::*/attribute::id"),
+            ("//@*", "/descendant::*/attribute::*"),
+            (".//b", "descendant::b"),
+            ("a//b", "a/descendant::b"),
+            ("//a//b", "/descendant::a/descendant::b"),
+            (
+                "//a//@id",
+                "/descendant::a/descendant-or-self::*/attribute::id",
+            ),
+            ("//c//*", "/descendant::c/descendant::*"),
+        ] {
+            assert_eq!(ids(&doc, fused), ids(&doc, unfused), "{fused} vs {unfused}");
+        }
+    }
+
+    #[test]
+    fn fused_double_slash_never_charges_more_than_unfused() {
+        // From one context the fused walk charges each node once, where the
+        // two-step form charges it in the descendant-or-self step and again
+        // as a child candidate. A budget of exactly the node count therefore
+        // admits `//b` but not the explicit `descendant::` spelling that still
+        // runs two steps (`/descendant::node()/self::b` charges twice too).
+        let doc = fuse_doc();
+        let root = doc.document_element().unwrap();
+        let all_nodes = preorder_filter(&doc, &|_| true).len();
+        let tight = XPathEvaluator::new().with_max_node_visits(all_nodes);
+        assert_eq!(tight.select_nodes(&doc, root, "//b").unwrap().len(), 3);
+        assert!(tight
+            .select_nodes(&doc, root, "/descendant::node()/self::b")
+            .is_err());
+        // Nested contexts (two `a` elements, one inside the other) are not
+        // fused: the inner subtree must be charged once, as the two-step
+        // dedup guarantees, not once per enclosing `a`. The budget that the
+        // explicit two-step spelling needs must also admit the `//` form.
+        let mut needed = 0;
+        loop {
+            needed += 1;
+            let eval = XPathEvaluator::new().with_max_node_visits(needed);
+            if eval
+                .select_nodes(
+                    &doc,
+                    root,
+                    "/descendant::a/descendant-or-self::node()/attribute::*",
+                )
+                .is_ok()
+            {
+                break;
+            }
+        }
+        let eval = XPathEvaluator::new().with_max_node_visits(needed);
+        assert_eq!(
+            eval.select_nodes(&doc, root, "//a//@*").unwrap(),
+            eval.select_nodes(
+                &doc,
+                root,
+                "/descendant::a/descendant-or-self::node()/attribute::*"
+            )
+            .unwrap()
+        );
+        assert_eq!(
+            eval.select_nodes(&doc, root, "//a//b").unwrap(),
+            eval.select_nodes(&doc, root, "/descendant::a/descendant::b")
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn double_slash_with_predicates_keeps_per_parent_positions() {
+        // A predicate on the step after `//` is positional relative to the
+        // parent, so the pair is not fused: `//b[1]` is the first `b` child of
+        // every parent, not the first `b` in the document.
+        let doc = fuse_doc();
+        assert_eq!(ids(&doc, "//b[1]").len(), 3);
+        assert_eq!(ids(&doc, "//b[last()]").len(), 3);
+        assert_eq!(ids(&doc, "//b[@id='4']").len(), 1);
+        assert_eq!(
+            ids(&doc, "//b[1]"),
+            ids(&doc, "/descendant-or-self::node()/child::b[1]")
+        );
+    }
+
+    #[test]
+    fn resolved_test_unbound_prefix_matches_nothing() {
+        let doc = fuse_doc();
+        let eval = XPathEvaluator::new();
+        let root = doc.document_element().unwrap();
+        assert!(eval.select_nodes(&doc, root, "//zz:b").unwrap().is_empty());
+        assert!(eval.select_nodes(&doc, root, "//zz:*").unwrap().is_empty());
+        assert!(eval
+            .select_nodes(&doc, root, "descendant::zz:b")
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn descendant_axis_from_attribute_and_leaf_contexts() {
+        let doc = fuse_doc();
+        // A leaf element has no descendants; an attribute context has none and
+        // its `//` walk must not escape to the owner's siblings.
+        assert!(ids(&doc, "//c//*").is_empty());
+        assert!(ids(&doc, "//@id//*").is_empty());
+        assert!(ids(&doc, "//c/descendant::node()").is_empty());
+        assert_eq!(ids(&doc, "//b[@id='6']/descendant-or-self::*").len(), 2);
+        // count() over the fused form equals the explicit form.
+        let eval = XPathEvaluator::new();
+        let root = doc.document_element().unwrap();
+        let n = |e: &str| eval.evaluate(&doc, root, e).unwrap().to_number(&doc);
+        assert_eq!(
+            n("count(//*)"),
+            n("count(/descendant-or-self::node()/child::*)")
+        );
+        assert_eq!(n("count(//*)"), 9.0);
     }
 
     #[test]

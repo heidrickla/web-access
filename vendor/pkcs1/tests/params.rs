@@ -2,22 +2,26 @@
 
 use const_oid::db;
 use der::{
+    Encode,
     asn1::{AnyRef, ObjectIdentifier, OctetStringRef},
     oid::AssociatedOid,
-    Encode,
 };
 use hex_literal::hex;
-use pkcs1::{RsaOaepParams, RsaPssParams, TrailerField};
+use pkcs1::{RsaOaepParamsRef, RsaPssParamsRef, TrailerField};
 
 /// Default PSS parameters using all default values (SHA1, MGF1)
 const RSA_PSS_PARAMETERS_DEFAULTS: &[u8] = &hex!("3000");
 /// Example PSS parameters using SHA256 instead of SHA1
-const RSA_PSS_PARAMETERS_SHA2_256: &[u8] = &hex!("3034a00f300d06096086480165030402010500a11c301a06092a864886f70d010108300d06096086480165030402010500a203020120");
+const RSA_PSS_PARAMETERS_SHA2_256: &[u8] = &hex!(
+    "3034a00f300d06096086480165030402010500a11c301a06092a864886f70d010108300d06096086480165030402010500a203020120"
+);
 
 /// Default OAEP parameters using all default values (SHA1, MGF1, Empty)
 const RSA_OAEP_PARAMETERS_DEFAULTS: &[u8] = &hex!("3000");
 /// Example OAEP parameters using SHA256 instead of SHA1
-const RSA_OAEP_PARAMETERS_SHA2_256: &[u8] = &hex!("302fa00f300d06096086480165030402010500a11c301a06092a864886f70d010108300d06096086480165030402010500");
+const RSA_OAEP_PARAMETERS_SHA2_256: &[u8] = &hex!(
+    "302fa00f300d06096086480165030402010500a11c301a06092a864886f70d010108300d06096086480165030402010500"
+);
 
 struct Sha1Mock {}
 impl AssociatedOid for Sha1Mock {
@@ -31,23 +35,29 @@ impl AssociatedOid for Sha256Mock {
 
 #[test]
 fn decode_pss_param() {
-    let param = RsaPssParams::try_from(RSA_PSS_PARAMETERS_SHA2_256).unwrap();
+    let param = RsaPssParamsRef::try_from(RSA_PSS_PARAMETERS_SHA2_256).unwrap();
 
-    assert!(param
-        .hash
-        .assert_algorithm_oid(db::rfc5912::ID_SHA_256)
-        .is_ok());
+    assert!(
+        param
+            .hash
+            .assert_algorithm_oid(db::rfc5912::ID_SHA_256)
+            .is_ok()
+    );
     assert_eq!(param.hash.parameters, Some(AnyRef::NULL));
-    assert!(param
-        .mask_gen
-        .assert_algorithm_oid(db::rfc5912::ID_MGF_1)
-        .is_ok());
-    assert!(param
-        .mask_gen
-        .parameters
-        .unwrap()
-        .assert_algorithm_oid(db::rfc5912::ID_SHA_256)
-        .is_ok());
+    assert!(
+        param
+            .mask_gen
+            .assert_algorithm_oid(db::rfc5912::ID_MGF_1)
+            .is_ok()
+    );
+    assert!(
+        param
+            .mask_gen
+            .parameters
+            .unwrap()
+            .assert_algorithm_oid(db::rfc5912::ID_SHA_256)
+            .is_ok()
+    );
     assert_eq!(param.salt_len, 32);
     assert_eq!(param.trailer_field, TrailerField::BC);
 }
@@ -55,7 +65,7 @@ fn decode_pss_param() {
 #[test]
 fn encode_pss_param() {
     let mut buf = [0_u8; 256];
-    let param = RsaPssParams::try_from(RSA_PSS_PARAMETERS_SHA2_256).unwrap();
+    let param = RsaPssParamsRef::try_from(RSA_PSS_PARAMETERS_SHA2_256).unwrap();
     assert_eq!(
         param.encode_to_slice(&mut buf).unwrap(),
         RSA_PSS_PARAMETERS_SHA2_256
@@ -64,23 +74,29 @@ fn encode_pss_param() {
 
 #[test]
 fn decode_pss_param_default() {
-    let param = RsaPssParams::try_from(RSA_PSS_PARAMETERS_DEFAULTS).unwrap();
+    let param = RsaPssParamsRef::try_from(RSA_PSS_PARAMETERS_DEFAULTS).unwrap();
 
-    assert!(param
-        .hash
-        .assert_algorithm_oid(db::rfc5912::ID_SHA_1)
-        .is_ok());
+    assert!(
+        param
+            .hash
+            .assert_algorithm_oid(db::rfc5912::ID_SHA_1)
+            .is_ok()
+    );
     assert_eq!(param.hash.parameters, Some(AnyRef::NULL));
-    assert!(param
-        .mask_gen
-        .assert_algorithm_oid(db::rfc5912::ID_MGF_1)
-        .is_ok());
-    assert!(param
-        .mask_gen
-        .parameters
-        .unwrap()
-        .assert_algorithm_oid(db::rfc5912::ID_SHA_1)
-        .is_ok());
+    assert!(
+        param
+            .mask_gen
+            .assert_algorithm_oid(db::rfc5912::ID_MGF_1)
+            .is_ok()
+    );
+    assert!(
+        param
+            .mask_gen
+            .parameters
+            .unwrap()
+            .assert_algorithm_oid(db::rfc5912::ID_SHA_1)
+            .is_ok()
+    );
     assert_eq!(
         param.mask_gen.parameters.unwrap().parameters,
         Some(AnyRef::NULL)
@@ -94,7 +110,9 @@ fn decode_pss_param_default() {
 fn encode_pss_param_default() {
     let mut buf = [0_u8; 256];
     assert_eq!(
-        RsaPssParams::default().encode_to_slice(&mut buf).unwrap(),
+        RsaPssParamsRef::default()
+            .encode_to_slice(&mut buf)
+            .unwrap(),
         RSA_PSS_PARAMETERS_DEFAULTS
     );
 }
@@ -103,13 +121,13 @@ fn encode_pss_param_default() {
 fn new_pss_param() {
     let mut buf = [0_u8; 256];
 
-    let param = RsaPssParams::new::<Sha1Mock>(20);
+    let param = RsaPssParamsRef::new::<Sha1Mock>(20);
     assert_eq!(
         param.encode_to_slice(&mut buf).unwrap(),
         RSA_PSS_PARAMETERS_DEFAULTS
     );
 
-    let param = RsaPssParams::new::<Sha256Mock>(32);
+    let param = RsaPssParamsRef::new::<Sha256Mock>(32);
     assert_eq!(
         param.encode_to_slice(&mut buf).unwrap(),
         RSA_PSS_PARAMETERS_SHA2_256
@@ -118,40 +136,50 @@ fn new_pss_param() {
 
 #[test]
 fn decode_oaep_param() {
-    let param = RsaOaepParams::try_from(RSA_OAEP_PARAMETERS_SHA2_256).unwrap();
+    let param = RsaOaepParamsRef::try_from(RSA_OAEP_PARAMETERS_SHA2_256).unwrap();
 
-    assert!(param
-        .hash
-        .assert_algorithm_oid(db::rfc5912::ID_SHA_256)
-        .is_ok());
+    assert!(
+        param
+            .hash
+            .assert_algorithm_oid(db::rfc5912::ID_SHA_256)
+            .is_ok()
+    );
     assert_eq!(param.hash.parameters, Some(AnyRef::NULL));
-    assert!(param
-        .mask_gen
-        .assert_algorithm_oid(db::rfc5912::ID_MGF_1)
-        .is_ok());
-    assert!(param
-        .mask_gen
-        .parameters
-        .unwrap()
-        .assert_algorithm_oid(db::rfc5912::ID_SHA_256)
-        .is_ok());
-    assert!(param
-        .p_source
-        .assert_algorithm_oid(db::rfc5912::ID_P_SPECIFIED)
-        .is_ok());
-    assert!(param
-        .p_source
-        .parameters_any()
-        .unwrap()
-        .decode_as::<OctetStringRef<'_>>()
-        .unwrap()
-        .is_empty(),);
+    assert!(
+        param
+            .mask_gen
+            .assert_algorithm_oid(db::rfc5912::ID_MGF_1)
+            .is_ok()
+    );
+    assert!(
+        param
+            .mask_gen
+            .parameters
+            .unwrap()
+            .assert_algorithm_oid(db::rfc5912::ID_SHA_256)
+            .is_ok()
+    );
+    assert!(
+        param
+            .p_source
+            .assert_algorithm_oid(db::rfc5912::ID_P_SPECIFIED)
+            .is_ok()
+    );
+    assert!(
+        param
+            .p_source
+            .parameters_any()
+            .unwrap()
+            .decode_as::<&OctetStringRef>()
+            .unwrap()
+            .is_empty(),
+    );
 }
 
 #[test]
 fn encode_oaep_param() {
     let mut buf = [0_u8; 256];
-    let param = RsaOaepParams::try_from(RSA_OAEP_PARAMETERS_SHA2_256).unwrap();
+    let param = RsaOaepParamsRef::try_from(RSA_OAEP_PARAMETERS_SHA2_256).unwrap();
     assert_eq!(
         param.encode_to_slice(&mut buf).unwrap(),
         RSA_OAEP_PARAMETERS_SHA2_256
@@ -160,38 +188,48 @@ fn encode_oaep_param() {
 
 #[test]
 fn decode_oaep_param_default() {
-    let param = RsaOaepParams::try_from(RSA_OAEP_PARAMETERS_DEFAULTS).unwrap();
+    let param = RsaOaepParamsRef::try_from(RSA_OAEP_PARAMETERS_DEFAULTS).unwrap();
 
-    assert!(param
-        .hash
-        .assert_algorithm_oid(db::rfc5912::ID_SHA_1)
-        .is_ok());
+    assert!(
+        param
+            .hash
+            .assert_algorithm_oid(db::rfc5912::ID_SHA_1)
+            .is_ok()
+    );
     assert_eq!(param.hash.parameters, Some(AnyRef::NULL));
-    assert!(param
-        .mask_gen
-        .assert_algorithm_oid(db::rfc5912::ID_MGF_1)
-        .is_ok());
-    assert!(param
-        .mask_gen
-        .parameters
-        .unwrap()
-        .assert_algorithm_oid(db::rfc5912::ID_SHA_1)
-        .is_ok());
+    assert!(
+        param
+            .mask_gen
+            .assert_algorithm_oid(db::rfc5912::ID_MGF_1)
+            .is_ok()
+    );
+    assert!(
+        param
+            .mask_gen
+            .parameters
+            .unwrap()
+            .assert_algorithm_oid(db::rfc5912::ID_SHA_1)
+            .is_ok()
+    );
     assert_eq!(
         param.mask_gen.parameters.unwrap().parameters,
         Some(AnyRef::NULL)
     );
-    assert!(param
-        .p_source
-        .assert_algorithm_oid(db::rfc5912::ID_P_SPECIFIED)
-        .is_ok());
-    assert!(param
-        .p_source
-        .parameters_any()
-        .unwrap()
-        .decode_as::<OctetStringRef<'_>>()
-        .unwrap()
-        .is_empty(),);
+    assert!(
+        param
+            .p_source
+            .assert_algorithm_oid(db::rfc5912::ID_P_SPECIFIED)
+            .is_ok()
+    );
+    assert!(
+        param
+            .p_source
+            .parameters_any()
+            .unwrap()
+            .decode_as::<&OctetStringRef>()
+            .unwrap()
+            .is_empty(),
+    );
     assert_eq!(param, Default::default())
 }
 
@@ -199,7 +237,9 @@ fn decode_oaep_param_default() {
 fn encode_oaep_param_default() {
     let mut buf = [0_u8; 256];
     assert_eq!(
-        RsaOaepParams::default().encode_to_slice(&mut buf).unwrap(),
+        RsaOaepParamsRef::default()
+            .encode_to_slice(&mut buf)
+            .unwrap(),
         RSA_OAEP_PARAMETERS_DEFAULTS
     );
 }
@@ -208,16 +248,40 @@ fn encode_oaep_param_default() {
 fn new_oaep_param() {
     let mut buf = [0_u8; 256];
 
-    let param = RsaOaepParams::new::<Sha1Mock>();
+    let param = RsaOaepParamsRef::new::<Sha1Mock>();
     assert_eq!(
         param.encode_to_slice(&mut buf).unwrap(),
         RSA_OAEP_PARAMETERS_DEFAULTS
     );
 
-    let param = RsaOaepParams::new::<Sha256Mock>();
+    let param = RsaOaepParamsRef::new::<Sha256Mock>();
     println!("{:02x?}", param.encode_to_slice(&mut buf).unwrap());
     assert_eq!(
         param.encode_to_slice(&mut buf).unwrap(),
         RSA_OAEP_PARAMETERS_SHA2_256
     );
+}
+
+#[cfg(feature = "alloc")]
+mod test_alloc_trait_bounds {
+    use der::{Decode, Encode};
+    use pkcs1::{RsaOaepParamsOwned, RsaPssParamsOwned};
+
+    #[test]
+    fn rsapssparamsowned_trait_bounds_from_der() {
+        let _ = RsaPssParamsOwned::from_der(&[]);
+    }
+    #[test]
+    fn rsapssparamsowned_trait_bounds_to_der() {
+        let _ = RsaPssParamsOwned::default().encode_to_slice(&mut []);
+    }
+
+    #[test]
+    fn rsaoaepparamsowned_trait_bounds_from_der() {
+        let _ = RsaOaepParamsOwned::from_der(&[]);
+    }
+    #[test]
+    fn rsaoaepparamsowned_trait_bounds_to_der() {
+        let _ = RsaOaepParamsOwned::default().encode_to_slice(&mut []);
+    }
 }
