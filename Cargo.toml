@@ -91,3 +91,6 @@ opt-level = 3
 # tsp-ltv 0.6.1 on jiff instead: forge heidrickla/tsp-ltv, commit 2e4e48f (docs/architecture.md).
 [patch.crates-io]
 tsp-ltv = { path = "patches/tsp-ltv" }
+# uppsala 0.12.1 is applied from patches/uppsala, so the parser the SAML checks use can carry
+# in-repo changes (docs/architecture.md).
+uppsala = { path = "patches/uppsala" }
