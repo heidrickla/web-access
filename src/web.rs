@@ -2434,11 +2434,11 @@ pub mod tests {
         for (path, recorded) in [
             (
                 "/ironrdp_web_bg.wasm",
-                "e34898c6ba5cbc72bf4b313e5d8085b55ddb60bf65b55177b4f6632f2f090996",
+                "cebf7397982853c2d17bfab0319db21508be697582904522e266c06531bcf2bd",
             ),
             (
                 "/ironrdp_web.js",
-                "00544efdca030a0284d66ba021743deb49c9277260034f80da7f7aeda89bde3f",
+                "f7f586480066dfe64dbbb0183ba06f47718f042c86509126e12fd3ab1b6284ac",
             ),
         ] {
             assert_eq!(sha(path), recorded, "{path} is not the recorded build");
