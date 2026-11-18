@@ -64,6 +64,90 @@ both=$(response "" "$(inner "$work/assertion-a.xml")")
 printf '%s' "${both/<samlp:Status>/<samlp:Extensions ID=\"_e1\">$(sig _e1)</samlp:Extensions><samlp:Status>}" > "$work/elsewhere.xml"
 sign a "$work/elsewhere.xml" "$out/response-signed-elsewhere.xml"
 
+# The signature AD FS 3.0 and later write, as on their own signed federation metadata (Microsoft's
+# IdentityModel test data, adfs-v3-metadata.xml and adfs-v4-metadata.xml): ds-prefixed, with KeyInfo
+# making the signature namespace the default. Indented, with whitespace between every element.
+sig_adfs() {
+  cat <<EOF
+<ds:Signature xmlns:ds="http://www.w3.org/2000/09/xmldsig#">
+      <ds:SignedInfo>
+        <ds:CanonicalizationMethod Algorithm="http://www.w3.org/2001/10/xml-exc-c14n#" />
+        <ds:SignatureMethod Algorithm="http://www.w3.org/2001/04/xmldsig-more#rsa-sha256" />
+        <ds:Reference URI="#$1">
+          <ds:Transforms>
+            <ds:Transform Algorithm="http://www.w3.org/2000/09/xmldsig#enveloped-signature" />
+            <ds:Transform Algorithm="http://www.w3.org/2001/10/xml-exc-c14n#" />
+          </ds:Transforms>
+          <ds:DigestMethod Algorithm="http://www.w3.org/2001/04/xmlenc#sha256" />
+          <ds:DigestValue></ds:DigestValue>
+        </ds:Reference>
+      </ds:SignedInfo>
+      <ds:SignatureValue></ds:SignatureValue>
+      <KeyInfo xmlns="http://www.w3.org/2000/09/xmldsig#">
+        <X509Data>
+          <X509Certificate></X509Certificate>
+        </X509Data>
+      </KeyInfo>
+    </ds:Signature>
+EOF
+}
+# A response laid out as Microsoft's sample response is (learn.microsoft.com, "Single sign-on SAML
+# protocol"): unprefixed assertion elements, indented, the assertion signed in the AD FS form.
+cat > "$work/adfs.xml" <<EOF
+<samlp:Response ID="_r1" Version="2.0" IssueInstant="$AT" Destination="$ACS" InResponseTo="_req1" xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol">
+  <Issuer xmlns="urn:oasis:names:tc:SAML:2.0:assertion">$IDP</Issuer>
+  <samlp:Status>
+    <samlp:StatusCode Value="urn:oasis:names:tc:SAML:2.0:status:Success" />
+  </samlp:Status>
+  <Assertion ID="_a1" IssueInstant="$AT" Version="2.0" xmlns="urn:oasis:names:tc:SAML:2.0:assertion">
+    <Issuer>$IDP</Issuer>
+    $(sig_adfs _a1)
+    <Subject>
+      <NameID>jdoe@corp.example.test</NameID>
+      <SubjectConfirmation Method="urn:oasis:names:tc:SAML:2.0:cm:bearer">
+        <SubjectConfirmationData InResponseTo="_req1" NotOnOrAfter="2026-10-08T12:05:00Z" Recipient="$ACS" />
+      </SubjectConfirmation>
+    </Subject>
+    <Conditions NotBefore="2026-10-08T11:59:00Z" NotOnOrAfter="2026-10-08T13:00:00Z">
+      <AudienceRestriction>
+        <Audience>$SP</Audience>
+      </AudienceRestriction>
+    </Conditions>
+    <AttributeStatement>
+      <Attribute Name="http://schemas.microsoft.com/ws/2008/06/identity/claims/primarysid">
+        <AttributeValue>$SID</AttributeValue>
+      </Attribute>
+    </AttributeStatement>
+    <AuthnStatement AuthnInstant="$AT" SessionIndex="_a1">
+      <AuthnContext>
+        <AuthnContextClassRef>urn:oasis:names:tc:SAML:2.0:ac:classes:PasswordProtectedTransport</AuthnContextClassRef>
+      </AuthnContext>
+    </AuthnStatement>
+  </Assertion>
+</samlp:Response>
+EOF
+sign a "$work/adfs.xml" "$out/response-adfs.xml"
+
+# The Entra ID and AD FS 2.0 form (Microsoft's IdentityModel Saml2Token_Valid, adfs-v2-metadata.xml):
+# the signature namespace is the default, nothing prefixed.
+sig_entra() {
+  sig "$1" | sed -e 's/xmlns:ds=/xmlns=/' -e 's/ds://g'
+}
+response "" "$(assertion "$(sig_entra _a1)")" > "$work/entra.xml"
+sign a "$work/entra.xml" "$out/response-entra.xml"
+
+# Every optional part the accepted shape has: an Id where the signature schema allows one, a
+# KeyName and a KeyValue (Keycloak sends both), and InclusiveNamespaces on both exclusive c14n
+# steps, naming a prefix the assertion declares but does not use, so the digest depends on it.
+sig_full() {
+  local inc='<ec:InclusiveNamespaces xmlns:ec="http://www.w3.org/2001/10/xml-exc-c14n#" PrefixList="xs"/>'
+  printf '%s' "<ds:Signature xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\" Id=\"_s1\"><ds:SignedInfo Id=\"_s2\"><ds:CanonicalizationMethod Algorithm=\"http://www.w3.org/2001/10/xml-exc-c14n#\">$inc</ds:CanonicalizationMethod><ds:SignatureMethod Algorithm=\"http://www.w3.org/2001/04/xmldsig-more#rsa-sha256\"/><ds:Reference Id=\"_s3\" URI=\"#$1\"><ds:Transforms><ds:Transform Algorithm=\"http://www.w3.org/2000/09/xmldsig#enveloped-signature\"/><ds:Transform Algorithm=\"http://www.w3.org/2001/10/xml-exc-c14n#\">$inc</ds:Transform></ds:Transforms><ds:DigestMethod Algorithm=\"http://www.w3.org/2001/04/xmlenc#sha256\"/><ds:DigestValue/></ds:Reference></ds:SignedInfo><ds:SignatureValue Id=\"_s4\"/><ds:KeyInfo Id=\"_s5\"><ds:KeyName>idp signing a</ds:KeyName><ds:X509Data/><ds:KeyValue/></ds:KeyInfo></ds:Signature>"
+}
+full=$(assertion "$(sig_full _a1)")
+full=${full/ID=\"_a1\"/xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" ID=\"_a1\"}
+response "" "$full" > "$work/full.xml"
+sign a "$work/full.xml" "$out/response-full-shape.xml"
+
 # $1: the KeyDescriptors.
 metadata() {
   printf '%s\n' "<md:EntityDescriptor xmlns:md=\"urn:oasis:names:tc:SAML:2.0:metadata\" entityID=\"$IDP\"><md:IDPSSODescriptor protocolSupportEnumeration=\"urn:oasis:names:tc:SAML:2.0:protocol\">$1<md:SingleSignOnService Binding=\"urn:oasis:names:tc:SAML:2.0:bindings:HTTP-POST\" Location=\"https://idp.example.test/adfs/ls/\"/><md:SingleSignOnService Binding=\"urn:oasis:names:tc:SAML:2.0:bindings:HTTP-Redirect\" Location=\"https://idp.example.test/adfs/ls/\"/></md:IDPSSODescriptor></md:EntityDescriptor>"
@@ -75,4 +159,15 @@ key() {
 metadata "$(key signing a)$(key encryption b)" > "$out/idp-metadata.xml"
 # A certificate rollover: the new key listed first.
 metadata "$(key signing b)$(key signing a)" > "$out/idp-metadata-rollover.xml"
+# Signing certificates of other key sizes and types, for the checks made when metadata is read.
+for k in rsa:1024 rsa:2047 rsa:2048 rsa:8192 ec:p256; do
+  name=${k/:/-}
+  case $k in
+    ec:*) newkey=(-newkey ec -pkeyopt ec_paramgen_curve:P-256) ;;
+    *) newkey=(-newkey "$k") ;;
+  esac
+  openssl req -x509 "${newkey[@]}" -nodes -sha256 -days 36500 -subj "/CN=idp.example.test $name" \
+    -keyout "$work/key-$name.pem" -out "$work/cert-$name.pem" 2>/dev/null
+  metadata "$(key signing "$name")" > "$out/idp-metadata-$name.xml"
+done
 ls -l "$out"

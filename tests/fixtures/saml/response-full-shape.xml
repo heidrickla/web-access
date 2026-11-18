@@ -1,0 +1,41 @@
+<?xml version="1.0"?>
+<samlp:Response xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol" xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion" ID="_r1" Version="2.0" IssueInstant="2026-10-08T12:00:00Z" Destination="https://access.example.test/api/saml/acs" InResponseTo="_req1"><saml:Issuer>https://idp.example.test/adfs/services/trust</saml:Issuer><samlp:Status><samlp:StatusCode Value="urn:oasis:names:tc:SAML:2.0:status:Success"/></samlp:Status><saml:Assertion xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion" xmlns:xs="http://www.w3.org/2001/XMLSchema" ID="_a1" Version="2.0" IssueInstant="2026-10-08T12:00:00Z"><saml:Issuer>https://idp.example.test/adfs/services/trust</saml:Issuer><ds:Signature xmlns:ds="http://www.w3.org/2000/09/xmldsig#" Id="_s1"><ds:SignedInfo Id="_s2"><ds:CanonicalizationMethod Algorithm="http://www.w3.org/2001/10/xml-exc-c14n#"><ec:InclusiveNamespaces xmlns:ec="http://www.w3.org/2001/10/xml-exc-c14n#" PrefixList="xs"/></ds:CanonicalizationMethod><ds:SignatureMethod Algorithm="http://www.w3.org/2001/04/xmldsig-more#rsa-sha256"/><ds:Reference Id="_s3" URI="#_a1"><ds:Transforms><ds:Transform Algorithm="http://www.w3.org/2000/09/xmldsig#enveloped-signature"/><ds:Transform Algorithm="http://www.w3.org/2001/10/xml-exc-c14n#"><ec:InclusiveNamespaces xmlns:ec="http://www.w3.org/2001/10/xml-exc-c14n#" PrefixList="xs"/></ds:Transform></ds:Transforms><ds:DigestMethod Algorithm="http://www.w3.org/2001/04/xmlenc#sha256"/><ds:DigestValue>vyOhYIXIuZvb+tX9KPysf+xxekKS0QpUlnjPI2udv18=</ds:DigestValue></ds:Reference></ds:SignedInfo><ds:SignatureValue Id="_s4">dTsyhrr7XdtRH05NqSuIMiBduMvi7mjP8mBYMnPpjtxfT5zu6sDLVHtf9WBis1lG
+XTJ+fFdSLDfM5CVzPpIKuVzni3G9POfCvSv0/AoEFo1m2d1I+HyJcCQ8sCZ6JQ5V
+uiUZWeKFUuI4rwwReHv3MFpKW22UYIZ8FyD0wO5hw9dlo9u31F5Bxqy9WdgwWLUU
+SBzoIpokVM63hot9YmfJntPOjp/JytMgtBMZrjAJLiOE4+Ulwa9rO5A/bqhXhrb8
+0YZ0g6Sb/VAMvbtVirpdWZR2ktM9Kv0QIhDTnbcfbzS5AzTMfwsLhBR9qt5U+eTl
+B+z6Xw56cY7Duxb/s7Ou5g==</ds:SignatureValue><ds:KeyInfo Id="_s5"><ds:KeyName>idp signing a</ds:KeyName><ds:X509Data>
+<ds:X509Certificate>MIIDLTCCAhWgAwIBAgIUHYdiEV2N525Bnwbj4PfT98+RulcwDQYJKoZIhvcNAQEL
+BQAwJTEjMCEGA1UEAwwaaWRwLmV4YW1wbGUudGVzdCBzaWduaW5nIGEwIBcNMjYx
+MTE4MDEzNzUyWhgPMjEyNjEwMjUwMTM3NTJaMCUxIzAhBgNVBAMMGmlkcC5leGFt
+cGxlLnRlc3Qgc2lnbmluZyBhMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKC
+AQEA3iK4Rj7sPmMvJKFaDtvAVmbL+SiB4aNWAKWXp5gvckibF8dmtCv9t7C//L8+
+bOxMjMNiZNPsmdh9N/OyydBK6vY5LFFeQMHXTYPCmlVJU/ZEsEmAwy/Fl9QIxCab
+x45KEYNzESFrPNwD/J/23JTK8uXOL/7u/oON4+Hde5eSv48+5D16mZ3pt7URTbFt
+K8blvBJSheMMG5LzMWL6I+4QfZbHix66ACwRj39u6FctaAH67D3e+qCWGR7mnhw4
+jTmY5UJ/mL3R9ibta3RKbOEzyKN+beGq8nuoOwhzrrkxzuLjBKLcL5PETMSZ1RjU
+Dpb+eq2TTXr+71gyj/OhTdpQ4wIDAQABo1MwUTAdBgNVHQ4EFgQUGVLYvR9NrT41
+jxrOvJ2BGRXUBqIwHwYDVR0jBBgwFoAUGVLYvR9NrT41jxrOvJ2BGRXUBqIwDwYD
+VR0TAQH/BAUwAwEB/zANBgkqhkiG9w0BAQsFAAOCAQEAjw0aJZjZWktyvf0M5DCJ
+XZ3Hm2RVmSRQunakhJa7XsLGaDqFwCOe7cXfRZ8SwjX1Z2RAtXjN+wz1+/3RQ07w
+O/Z7tTjaioWVRs3XZQ527MbDkt83TlyLlgFa8lR5rYtVCgEHXO7uAUjmXnv8bpnJ
+UfbSBxaVcdEjjUq/dIGsBjZr79F/nlkUGF7jOqiAIw/urwIuYNDR+Qm/aZNJmZhv
+aBU8nES3ITWNBlvPUFeo0cHS3FA9p54wDSr2zGOkytOSbREAuTHwgEbq99g9vbkO
+Rpg8I5kFqGxOzG3S/k4sBIwKc1cahzsUa6ucrNquUnXtsDKs0sLPBneJ8ONmgnic
+Nw==
+</ds:X509Certificate>
+</ds:X509Data><ds:KeyValue>
+<ds:RSAKeyValue>
+<ds:Modulus>
+3iK4Rj7sPmMvJKFaDtvAVmbL+SiB4aNWAKWXp5gvckibF8dmtCv9t7C//L8+bOxM
+jMNiZNPsmdh9N/OyydBK6vY5LFFeQMHXTYPCmlVJU/ZEsEmAwy/Fl9QIxCabx45K
+EYNzESFrPNwD/J/23JTK8uXOL/7u/oON4+Hde5eSv48+5D16mZ3pt7URTbFtK8bl
+vBJSheMMG5LzMWL6I+4QfZbHix66ACwRj39u6FctaAH67D3e+qCWGR7mnhw4jTmY
+5UJ/mL3R9ibta3RKbOEzyKN+beGq8nuoOwhzrrkxzuLjBKLcL5PETMSZ1RjUDpb+
+eq2TTXr+71gyj/OhTdpQ4w==
+</ds:Modulus>
+<ds:Exponent>
+AQAB
+</ds:Exponent>
+</ds:RSAKeyValue>
+</ds:KeyValue></ds:KeyInfo></ds:Signature><saml:Subject><saml:NameID Format="urn:oasis:names:tc:SAML:1.1:nameid-format:unspecified">jdoe@corp.example.test</saml:NameID><saml:SubjectConfirmation Method="urn:oasis:names:tc:SAML:2.0:cm:bearer"><saml:SubjectConfirmationData InResponseTo="_req1" NotOnOrAfter="2026-10-08T12:05:00Z" Recipient="https://access.example.test/api/saml/acs"/></saml:SubjectConfirmation></saml:Subject><saml:Conditions NotBefore="2026-10-08T11:59:00Z" NotOnOrAfter="2026-10-08T13:00:00Z"><saml:AudienceRestriction><saml:Audience>https://access.example.test/api/saml/metadata</saml:Audience></saml:AudienceRestriction></saml:Conditions><saml:AttributeStatement><saml:Attribute Name="http://schemas.microsoft.com/ws/2008/06/identity/claims/primarysid"><saml:AttributeValue>S-1-5-21-1004336348-1177238915-682003330-1105</saml:AttributeValue></saml:Attribute></saml:AttributeStatement><saml:AuthnStatement AuthnInstant="2026-10-08T12:00:00Z" SessionIndex="_a1"><saml:AuthnContext><saml:AuthnContextClassRef>urn:oasis:names:tc:SAML:2.0:ac:classes:PasswordProtectedTransport</saml:AuthnContextClassRef></saml:AuthnContext></saml:AuthnStatement></saml:Assertion></samlp:Response>

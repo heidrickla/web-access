@@ -7,6 +7,8 @@
 //! | a Response to a request this proxy issued to the same browser, used once | IdP-initiated responses, replays |
 //! | one Assertion, signed by a certificate in the IdP metadata | EncryptedAssertion, an unsigned Assertion |
 //! | exclusive c14n, RSA-SHA256/384/512, SHA-256/384/512 digests | other algorithms and transforms, comments, DTDs |
+//! | RSA signing keys of 2048 to 8192 bits | smaller RSA keys and other key types, at start |
+//! | one signature each on the Response and the Assertion, of one exact shape | anything else in or beside a signature |
 //!
 //! The account is the directory account whose objectSid the assertion's SID attribute names, read
 //! with the service account. A name is never matched: the site's domains share short names.
@@ -362,8 +364,7 @@ pub fn parse_metadata(xml: &str) -> Result<Idp, SamlError> {
                     let der = STANDARD
                         .decode(b64)
                         .map_err(|e| bad(format!("a signing certificate is not base64: {e}")))?;
-                    bergshamra_keys::loader::load_x509_cert_der(&der)
-                        .map_err(|e| bad(format!("a signing certificate cannot be read: {e}")))?;
+                    signing_key_bits(&der).map_err(bad)?;
                     if !certs.contains(&der) {
                         certs.push(der);
                     }
@@ -379,6 +380,45 @@ pub fn parse_metadata(xml: &str) -> Result<Idp, SamlError> {
         sso_url,
         certs,
     })
+}
+
+/// The smallest RSA key bergshamra verifies with (kryptering's `MIN_RSA_BITS`). A smaller key
+/// would load here and then fail every sign-in, so it is refused when the metadata is read.
+const MIN_RSA_BITS: usize = 2048;
+
+/// The size of an identity provider signing certificate's key, as bergshamra loads it: RSA of
+/// `MIN_RSA_BITS` or more, or a message saying what is wrong.
+fn signing_key_bits(der: &[u8]) -> Result<usize, String> {
+    let key = bergshamra_keys::loader::load_x509_cert_der(der)
+        .map_err(|e| format!("a signing certificate cannot be read: {e}"))?;
+    let algorithm = key.data.algorithm_name();
+    let bits = key.data.to_spki_der().and_then(|spki| rsa_bits(&spki));
+    let Some(bits) = bits.filter(|_| algorithm == "RSA") else {
+        return Err(format!(
+            "the signing certificate's key is {algorithm}, not RSA; this proxy verifies RSA \
+             signatures only"
+        ));
+    };
+    if bits < MIN_RSA_BITS {
+        return Err(format!(
+            "the signing certificate's key is {bits}-bit RSA; at least {MIN_RSA_BITS} bits are \
+             needed, so ask IT for a new token-signing certificate"
+        ));
+    }
+    Ok(bits)
+}
+
+/// The bit length of the modulus in an RSA SubjectPublicKeyInfo, counted to the highest set bit.
+fn rsa_bits(spki: &[u8]) -> Option<usize> {
+    use x509_parser::prelude::FromDer;
+    use x509_parser::public_key::PublicKey;
+    let (_, spki) = x509_parser::x509::SubjectPublicKeyInfo::from_der(spki).ok()?;
+    let PublicKey::RSA(rsa) = spki.parsed().ok()? else {
+        return None;
+    };
+    let significant = rsa.modulus.iter().position(|b| *b != 0)?;
+    let first = rsa.modulus[significant];
+    Some((rsa.modulus.len() - significant) * 8 - first.leading_zeros() as usize)
 }
 
 // ---- the service provider -------------------------------------------------------------------
@@ -637,12 +677,21 @@ impl ServiceProvider {
         if sigs.is_empty() {
             return refuse("the assertion is not signed");
         }
+        // bergshamra canonicalizes and digests the signed element once per signature and pinned
+        // certificate before any signature value is checked, so at most one per element is read.
+        let mut parents = Vec::with_capacity(sigs.len());
         for s in &sigs {
-            check_signature_shape(doc, *s)?;
             let parent = doc.parent(*s);
             if parent != Some(root) && parent != Some(assertion) {
                 return refuse("a signature is somewhere other than the Response or the Assertion");
             }
+            if parents.contains(&parent) {
+                return refuse("more than one signature on one element");
+            }
+            parents.push(parent);
+        }
+        for s in &sigs {
+            check_signature_shape(doc, *s)?;
         }
         let mut valid = vec![false; sigs.len()];
         let mut covers_assertion = false;
@@ -825,46 +874,76 @@ impl ServiceProvider {
     }
 }
 
-/// The one signature shape this proxy accepts: exclusive c14n without comments, an RSA SHA-2
-/// signature, and one same-document Reference whose transforms are exactly enveloped-signature
-/// then exclusive c14n. No Object, no external or XPath reference, nothing that reads a file.
+const SHAPE: &str = "a signature has a form this proxy does not accept";
+
+/// The one signature shape this proxy accepts, element by element, before bergshamra reads any of
+/// it. Each element holds exactly the children listed for it, in order, with whitespace between
+/// them and nothing else, and exactly the attributes listed for it:
+///
+/// | Element | Attributes | Holds |
+/// |---|---|---|
+/// | Signature | Id? | SignedInfo, SignatureValue, KeyInfo? |
+/// | SignedInfo | Id? | CanonicalizationMethod, SignatureMethod, Reference |
+/// | CanonicalizationMethod | Algorithm = exclusive c14n | ec:InclusiveNamespaces? |
+/// | SignatureMethod | Algorithm = RSA SHA-2 | nothing |
+/// | Reference | URI = `#id`, Id? | Transforms, DigestMethod, DigestValue |
+/// | Transforms | none | Transform enveloped-signature, Transform exclusive c14n |
+/// | Transform (exclusive) | Algorithm | ec:InclusiveNamespaces? |
+/// | ec:InclusiveNamespaces | PrefixList? | nothing |
+/// | DigestMethod | Algorithm = SHA-2 | nothing |
+/// | KeyInfo | Id? | KeyName?, X509Data?, KeyValue?, in any order |
+/// | X509Data | none | X509Certificate, one or more |
+/// | KeyValue | none | RSAKeyValue: Modulus, Exponent |
+/// | DigestValue, SignatureValue (Id?), KeyName, X509Certificate, Modulus, Exponent | none | text |
+///
+/// bergshamra reads attributes by local name in any namespace and some children by local name
+/// alone, so a prefixed attribute or an unlisted child could be what it acts on while this check
+/// read another: those are refused, which leaves no attribute or element the two read differently.
+/// So no reference or transform can read a file, run a stylesheet or an XPath, or add work.
 fn check_signature_shape(doc: &Document<'_>, sig: NodeId) -> Result<(), SamlError> {
-    const SHAPE: &str = "a signature has a form this proxy does not accept";
-    let algorithm = |id: NodeId| attr(doc, id, "Algorithm").unwrap_or("");
-    for c in child_elements(doc, sig) {
-        let ok = is(doc, c, NS_DSIG, "SignedInfo")
-            || is(doc, c, NS_DSIG, "SignatureValue")
-            || is(doc, c, NS_DSIG, "KeyInfo");
-        if !ok {
-            return refuse(SHAPE);
-        }
-    }
-    let info = required_child(doc, sig, NS_DSIG, "SignedInfo")?;
-    let mut c14n = 0;
-    let mut method = 0;
-    let mut references = Vec::new();
-    for c in child_elements(doc, info) {
-        if is(doc, c, NS_DSIG, "CanonicalizationMethod") && algorithm(c) == EXC_C14N {
-            c14n += 1;
-        } else if is(doc, c, NS_DSIG, "SignatureMethod")
-            && SIGNATURE_METHODS.contains(&algorithm(c))
-            && child_elements(doc, c).is_empty()
-        {
-            method += 1;
-        } else if is(doc, c, NS_DSIG, "Reference") {
-            references.push(c);
-        } else {
-            return refuse(SHAPE);
-        }
-    }
-    let [reference] = references[..] else {
+    let [Some(info), Some(signature_value), key_info] = element(
+        doc,
+        sig,
+        &["Id"],
+        &[
+            ("SignedInfo", true),
+            ("SignatureValue", true),
+            ("KeyInfo", false),
+        ],
+    )?[..] else {
         return refuse(SHAPE);
     };
-    if c14n != 1 || method != 1 {
+    let [Some(c14n), Some(method), Some(reference)] = element(
+        doc,
+        info,
+        &["Id"],
+        &[
+            ("CanonicalizationMethod", true),
+            ("SignatureMethod", true),
+            ("Reference", true),
+        ],
+    )?[..] else {
         return refuse(SHAPE);
-    }
-    let uri = attr(doc, reference, "URI").unwrap_or("");
-    let target = uri.strip_prefix('#').unwrap_or("");
+    };
+    exclusive_c14n(doc, c14n)?;
+    leaf(doc, method, &["Algorithm"])?;
+    algorithm_in(doc, method, SIGNATURE_METHODS)?;
+
+    let [Some(transforms), Some(digest), Some(value)] = element(
+        doc,
+        reference,
+        &["URI", "Id"],
+        &[
+            ("Transforms", true),
+            ("DigestMethod", true),
+            ("DigestValue", true),
+        ],
+    )?[..] else {
+        return refuse(SHAPE);
+    };
+    let target = attr(doc, reference, "URI")
+        .and_then(|u| u.strip_prefix('#'))
+        .unwrap_or("");
     if target.is_empty()
         || !target
             .chars()
@@ -872,41 +951,163 @@ fn check_signature_shape(doc: &Document<'_>, sig: NodeId) -> Result<(), SamlErro
     {
         return refuse(SHAPE);
     }
-    let mut transforms = None;
-    let mut digest = 0;
-    let mut value = 0;
-    for c in child_elements(doc, reference) {
-        if is(doc, c, NS_DSIG, "Transforms") && transforms.is_none() {
-            transforms = Some(c);
-        } else if is(doc, c, NS_DSIG, "DigestMethod")
-            && DIGEST_METHODS.contains(&algorithm(c))
-            && child_elements(doc, c).is_empty()
+    let [Some(enveloped), Some(exclusive)] = element(
+        doc,
+        transforms,
+        &[],
+        &[("Transform", true), ("Transform", true)],
+    )?[..] else {
+        return refuse(SHAPE);
+    };
+    leaf(doc, enveloped, &["Algorithm"])?;
+    algorithm_in(doc, enveloped, &[ENVELOPED])?;
+    exclusive_c14n(doc, exclusive)?;
+    leaf(doc, digest, &["Algorithm"])?;
+    algorithm_in(doc, digest, DIGEST_METHODS)?;
+    text_only(doc, value, &[])?;
+    text_only(doc, signature_value, &["Id"])?;
+
+    if let Some(key_info) = key_info {
+        check_key_info(doc, key_info)?;
+    }
+    Ok(())
+}
+
+/// KeyInfo only ranks the pinned keys (KeyName, X509Data); KeyValue is accepted as Keycloak sends
+/// it and ignored. Each at most once, in the order the identity provider writes them.
+fn check_key_info(doc: &Document<'_>, key_info: NodeId) -> Result<(), SamlError> {
+    attributes_only(doc, key_info, &["Id"])?;
+    let mut seen: Vec<&str> = Vec::new();
+    for c in element_children(doc, key_info)? {
+        let Some(name) = ["KeyName", "X509Data", "KeyValue"]
+            .into_iter()
+            .find(|n| is(doc, c, NS_DSIG, n) && !seen.contains(n))
+        else {
+            return refuse(SHAPE);
+        };
+        seen.push(name);
+        match name {
+            "KeyName" => text_only(doc, c, &[])?,
+            "X509Data" => {
+                attributes_only(doc, c, &[])?;
+                let certs = element_children(doc, c)?;
+                if certs.is_empty() {
+                    return refuse(SHAPE);
+                }
+                for cert in certs {
+                    if !is(doc, cert, NS_DSIG, "X509Certificate") {
+                        return refuse(SHAPE);
+                    }
+                    text_only(doc, cert, &[])?;
+                }
+            }
+            _ => {
+                let [Some(rsa)] = element(doc, c, &[], &[("RSAKeyValue", true)])?[..] else {
+                    return refuse(SHAPE);
+                };
+                let [Some(modulus), Some(exponent)] =
+                    element(doc, rsa, &[], &[("Modulus", true), ("Exponent", true)])?[..]
+                else {
+                    return refuse(SHAPE);
+                };
+                text_only(doc, modulus, &[])?;
+                text_only(doc, exponent, &[])?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A CanonicalizationMethod or Transform of exclusive c14n, with at most one InclusiveNamespaces.
+fn exclusive_c14n(doc: &Document<'_>, id: NodeId) -> Result<(), SamlError> {
+    algorithm_in(doc, id, &[EXC_C14N])?;
+    attributes_only(doc, id, &["Algorithm"])?;
+    match element_children(doc, id)?[..] {
+        [] => Ok(()),
+        [inclusive] if is(doc, inclusive, EXC_C14N, "InclusiveNamespaces") => {
+            leaf(doc, inclusive, &["PrefixList"])
+        }
+        _ => refuse(SHAPE),
+    }
+}
+
+fn algorithm_in(doc: &Document<'_>, id: NodeId, allowed: &[&str]) -> Result<(), SamlError> {
+    match attr(doc, id, "Algorithm") {
+        Some(a) if allowed.contains(&a) => Ok(()),
+        _ => refuse(SHAPE),
+    }
+}
+
+/// The element's attributes are among `allowed`, and none has a namespace: bergshamra takes the
+/// first attribute of a local name in any namespace, `attr` the one without, and refusing every
+/// prefixed attribute makes the two the same attribute.
+fn attributes_only(doc: &Document<'_>, id: NodeId, allowed: &[&str]) -> Result<(), SamlError> {
+    let Some(e) = doc.element(id) else {
+        return refuse(SHAPE);
+    };
+    for a in &e.attributes {
+        if a.name.namespace_uri.is_some()
+            || a.name.prefix.is_some()
+            || !allowed.contains(&&*a.name.local_name)
         {
-            digest += 1;
-        } else if is(doc, c, NS_DSIG, "DigestValue") {
-            value += 1;
-        } else {
             return refuse(SHAPE);
         }
     }
-    let Some(transforms) = transforms else {
-        return refuse(SHAPE);
-    };
-    let steps = child_elements(doc, transforms);
-    let [enveloped, exclusive] = steps[..] else {
-        return refuse(SHAPE);
-    };
-    let transform_ok =
-        |t: NodeId, alg: &str| is(doc, t, NS_DSIG, "Transform") && algorithm(t) == alg;
-    if !transform_ok(enveloped, ENVELOPED)
-        || !child_elements(doc, enveloped).is_empty()
-        || !transform_ok(exclusive, EXC_C14N)
-        || digest != 1
-        || value != 1
-    {
+    Ok(())
+}
+
+/// The element's child elements; between them whitespace alone. Text, CDATA, comments and
+/// processing instructions are refused here as well as document-wide.
+fn element_children(doc: &Document<'_>, id: NodeId) -> Result<Vec<NodeId>, SamlError> {
+    let mut out = Vec::new();
+    for c in doc.children(id) {
+        match doc.node_kind(c) {
+            Some(NodeKind::Element(_)) => out.push(c),
+            Some(NodeKind::Text(t)) if t.chars().all(|c| matches!(c, ' ' | '\t' | '\n' | '\r')) => {
+            }
+            _ => return refuse(SHAPE),
+        }
+    }
+    Ok(out)
+}
+
+/// A signature element: its attributes among `attrs`, and its children exactly `pattern` in order,
+/// each a signature-namespace name and whether it must be present. Returns what each entry matched.
+fn element(
+    doc: &Document<'_>,
+    id: NodeId,
+    attrs: &[&str],
+    pattern: &[(&str, bool)],
+) -> Result<Vec<Option<NodeId>>, SamlError> {
+    attributes_only(doc, id, attrs)?;
+    let children = element_children(doc, id)?;
+    let mut rest = children.into_iter().peekable();
+    let mut found = Vec::with_capacity(pattern.len());
+    for &(local, required) in pattern {
+        match rest.peek() {
+            Some(&c) if is(doc, c, NS_DSIG, local) => {
+                found.push(Some(c));
+                rest.next();
+            }
+            _ if !required => found.push(None),
+            _ => return refuse(SHAPE),
+        }
+    }
+    if rest.next().is_some() {
         return refuse(SHAPE);
     }
-    Ok(())
+    Ok(found)
+}
+
+/// An element with no children at all.
+fn leaf(doc: &Document<'_>, id: NodeId, attrs: &[&str]) -> Result<(), SamlError> {
+    element(doc, id, attrs, &[]).map(|_| ())
+}
+
+/// An element holding text alone.
+fn text_only(doc: &Document<'_>, id: NodeId, attrs: &[&str]) -> Result<(), SamlError> {
+    attributes_only(doc, id, attrs)?;
+    text(doc, id).map(|_| ()).or_else(|_| refuse(SHAPE))
 }
 
 #[cfg(test)]
@@ -923,6 +1124,16 @@ mod tests {
     const RESPONSE_ONLY: &str = include_str!("../tests/fixtures/saml/response-response-signed.xml");
     const KEY_B: &str = include_str!("../tests/fixtures/saml/response-key-b.xml");
     const ELSEWHERE: &str = include_str!("../tests/fixtures/saml/response-signed-elsewhere.xml");
+    // The signature forms identity providers send, signed by key a: AD FS 3.0 and later, indented;
+    // Entra ID and AD FS 2.0; and every optional part the accepted shape has.
+    const ADFS: &str = include_str!("../tests/fixtures/saml/response-adfs.xml");
+    const ENTRA: &str = include_str!("../tests/fixtures/saml/response-entra.xml");
+    const FULL_SHAPE: &str = include_str!("../tests/fixtures/saml/response-full-shape.xml");
+    const META_RSA_1024: &str = include_str!("../tests/fixtures/saml/idp-metadata-rsa-1024.xml");
+    const META_RSA_2047: &str = include_str!("../tests/fixtures/saml/idp-metadata-rsa-2047.xml");
+    const META_RSA_2048: &str = include_str!("../tests/fixtures/saml/idp-metadata-rsa-2048.xml");
+    const META_RSA_8192: &str = include_str!("../tests/fixtures/saml/idp-metadata-rsa-8192.xml");
+    const META_EC_P256: &str = include_str!("../tests/fixtures/saml/idp-metadata-ec-p256.xml");
     const SID: &str = "S-1-5-21-1004336348-1177238915-682003330-1105";
     const ACS: &str = "https://access.example.test/api/saml/acs";
 
@@ -969,6 +1180,25 @@ mod tests {
             Err(SamlError::Refused(m)) => assert!(m.contains(says), "refused, but: {m}"),
             other => panic!("not refused: {other:?}"),
         }
+    }
+
+    /// Every response refused with `says`; the failure names each one that was not.
+    #[track_caller]
+    fn all_refused(cases: Vec<(String, String)>, says: &str) {
+        let wrong: Vec<String> = cases
+            .iter()
+            .filter_map(|(what, xml)| match sp().take(xml) {
+                Err(SamlError::Refused(m)) if m.contains(says) => None,
+                other => Some(format!("{what}\n    -> {other:?}")),
+            })
+            .collect();
+        assert!(
+            wrong.is_empty(),
+            "{} of {} not refused with {says:?}:\n{}",
+            wrong.len(),
+            cases.len(),
+            wrong.join("\n")
+        );
     }
 
     /// The signed Assertion element of `SIGNED`.
@@ -1054,10 +1284,251 @@ mod tests {
     fn a_valid_signature_on_another_element_is_refused() {
         // Signed by the identity provider's key over the element that holds it, beside a valid
         // assertion signature: only the Response and the Assertion may carry a signature.
+        let doc = parse(ELSEWHERE).unwrap();
+        let extensions = doc
+            .descendants(doc.root())
+            .into_iter()
+            .find(|n| is(&doc, *n, NS_PROTOCOL, "Extensions"))
+            .unwrap();
+        let key = bergshamra_keys::loader::load_x509_cert_der(&sp().idp.certs[0]).unwrap();
+        let mut keys = KeysManager::new();
+        keys.add_key(key);
+        let results = verify_all_document(&DsigContext::new(keys), &doc).unwrap();
+        let on_extensions = results.iter().any(|r| match r {
+            VerifyResult::Valid {
+                signature_node,
+                references,
+                ..
+            } => {
+                doc.parent(*signature_node) == Some(extensions)
+                    && r.all_reference_digests_verified()
+                    && references.len() == 1
+                    && references[0].resolved_node == Some(extensions)
+            }
+            _ => false,
+        });
+        assert!(
+            on_extensions,
+            "the Extensions signature is valid under key a"
+        );
         refused(
             sp().take(ELSEWHERE),
             "somewhere other than the Response or the Assertion",
         );
+    }
+
+    #[test]
+    fn two_signatures_on_one_element_are_refused() {
+        // Both copies verify; each one more costs a canonicalization and a digest of the whole
+        // response per pinned certificate, so one per element is all that is accepted.
+        let a = signed_assertion();
+        let start = a.find("<ds:Signature").unwrap();
+        let end = a.find("</ds:Signature>").unwrap() + "</ds:Signature>".len();
+        let twice = format!("{}{}", &a[..end], &a[start..]);
+        // The Response's own signature, which comes before the assertion, twice.
+        let start = BOTH.find("<ds:Signature").unwrap();
+        let end = BOTH.find("</ds:Signature>").unwrap() + "</ds:Signature>".len();
+        assert!(end < BOTH.find("<saml:Assertion").unwrap());
+        let doubled = BOTH.replacen(&BOTH[start..end], &BOTH[start..end].repeat(2), 1);
+        all_refused(
+            vec![
+                ("on the Assertion".into(), SIGNED.replace(a, &twice)),
+                ("on the Response".into(), doubled),
+            ],
+            "more than one signature",
+        );
+    }
+
+    #[test]
+    fn the_signature_forms_identity_providers_send_sign_in() {
+        for (name, xml) in [("AD FS", ADFS), ("Entra ID", ENTRA), ("full", FULL_SHAPE)] {
+            let v = sp().take(xml).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_eq!(v.sid, SID, "{name}");
+            assert_eq!(
+                v.name_id.as_deref(),
+                Some("jdoe@corp.example.test"),
+                "{name}"
+            );
+        }
+        // The prefix list is read: without it the digest differs.
+        let unlisted = FULL_SHAPE.replace(" PrefixList=\"xs\"", " PrefixList=\"\"");
+        refused(sp().take(&unlisted), "did not verify");
+    }
+
+    /// The assertion signature of `SIGNED`, with `from` replaced by `to` once.
+    fn signature_changed(from: &str, to: &str) -> String {
+        let a = signed_assertion();
+        let start = a.find("<ds:Signature").unwrap();
+        let end = a.find("</ds:Signature>").unwrap() + "</ds:Signature>".len();
+        let sig = &a[start..end];
+        assert!(sig.contains(from), "{from}");
+        SIGNED.replacen(sig, &sig.replacen(from, to, 1), 1)
+    }
+
+    #[test]
+    fn a_prefixed_attribute_beside_a_read_one_is_refused() {
+        // bergshamra reads an attribute by its local name in any namespace, the first it finds:
+        // a prefixed URI or Algorithm before the plain one is what it would act on. Cargo.toml is
+        // in the working directory the tests run in, so the URI form would read a real file.
+        const X: &str = "xmlns:x=\"urn:x\"";
+        const XSLT: &str = "http://www.w3.org/TR/1999/REC-xslt-19991116";
+        let mut cases = Vec::new();
+        for (from, to) in [
+            (
+                "<ds:Reference URI=",
+                format!("<ds:Reference {X} x:URI=\"Cargo.toml\" URI="),
+            ),
+            (
+                "<ds:Transform Algorithm=\"http://www.w3.org/2001/10/xml-exc-c14n#\"",
+                format!(
+                    "<ds:Transform {X} x:Algorithm=\"{XSLT}\" \
+                     Algorithm=\"http://www.w3.org/2001/10/xml-exc-c14n#\""
+                ),
+            ),
+            (
+                "<ds:Transform Algorithm=\"http://www.w3.org/2000/09/xmldsig#enveloped-signature\"",
+                format!(
+                    "<ds:Transform {X} x:Algorithm=\"http://www.w3.org/TR/1999/REC-xpath-19991116\" \
+                     Algorithm=\"http://www.w3.org/2000/09/xmldsig#enveloped-signature\""
+                ),
+            ),
+            (
+                "<ds:DigestMethod Algorithm=",
+                format!(
+                    "<ds:DigestMethod {X} x:Algorithm=\"http://www.w3.org/2000/09/xmldsig#sha1\" \
+                     Algorithm="
+                ),
+            ),
+            (
+                "<ds:SignatureMethod Algorithm=",
+                format!(
+                    "<ds:SignatureMethod {X} \
+                     x:Algorithm=\"http://www.w3.org/2000/09/xmldsig#rsa-sha1\" Algorithm="
+                ),
+            ),
+            (
+                "<ds:CanonicalizationMethod Algorithm=",
+                format!(
+                    "<ds:CanonicalizationMethod {X} \
+                     x:Algorithm=\"http://www.w3.org/2001/10/xml-exc-c14n#WithComments\" Algorithm="
+                ),
+            ),
+            // After the plain one, and in the signature's own namespace.
+            (
+                "URI=\"#_a1\"",
+                "URI=\"#_a1\" ds:URI=\"Cargo.toml\"".to_owned(),
+            ),
+        ] {
+            cases.push((to.clone(), signature_changed(from, &to)));
+        }
+        all_refused(cases, "form this proxy does not accept");
+    }
+
+    #[test]
+    fn anything_the_signature_shape_does_not_name_is_refused() {
+        const EXC: &str = "<ds:Transform Algorithm=\"http://www.w3.org/2001/10/xml-exc-c14n#\"/>";
+        const EXC_OPEN: &str =
+            "<ds:Transform Algorithm=\"http://www.w3.org/2001/10/xml-exc-c14n#\">";
+        const INC: &str = "<ec:InclusiveNamespaces xmlns:ec=\"http://www.w3.org/2001/10/xml-exc-c14n#\" PrefixList=\"xs\"/>";
+        let stylesheet = "<xsl:stylesheet xmlns:xsl=\"http://www.w3.org/1999/XSL/Transform\" \
+                          version=\"1.0\"><xsl:template match=\"/\"/></xsl:stylesheet>";
+        let mut cases = Vec::new();
+        for (from, to) in [
+            // A stylesheet, or anything else, inside the exclusive transform.
+            (EXC, format!("{EXC_OPEN}{stylesheet}</ds:Transform>")),
+            (EXC, format!("{EXC_OPEN}{INC}{INC}</ds:Transform>")),
+            (
+                EXC,
+                format!("{EXC_OPEN}<ec:InclusiveNamespaces xmlns:ec=\"http://www.w3.org/2001/10/xml-exc-c14n#\" PrefixList=\"xs\" Other=\"1\"/></ds:Transform>"),
+            ),
+            (
+                EXC,
+                format!("{EXC_OPEN}<ds:InclusiveNamespaces PrefixList=\"xs\"/></ds:Transform>"),
+            ),
+            (EXC, format!("{EXC_OPEN}text</ds:Transform>")),
+            // Children nothing reads today.
+            (
+                "<ds:CanonicalizationMethod Algorithm=\"http://www.w3.org/2001/10/xml-exc-c14n#\"/>",
+                format!("<ds:CanonicalizationMethod Algorithm=\"http://www.w3.org/2001/10/xml-exc-c14n#\">{stylesheet}</ds:CanonicalizationMethod>"),
+            ),
+            (
+                "<ds:X509Data>",
+                "<ds:RetrievalMethod URI=\"Cargo.toml\"/><ds:X509Data>".to_owned(),
+            ),
+            (
+                "<ds:X509Certificate>",
+                "<ds:X509IssuerSerial/><ds:X509Certificate>".to_owned(),
+            ),
+            (
+                "</ds:KeyInfo>",
+                "</ds:KeyInfo><ds:KeyInfo/>".to_owned(),
+            ),
+            (
+                "</ds:Transforms>",
+                "<x:Transform xmlns:x=\"urn:x\" Algorithm=\"http://www.w3.org/TR/1999/REC-xslt-19991116\"/></ds:Transforms>".to_owned(),
+            ),
+            ("</ds:DigestValue>", "<x:y xmlns:x=\"urn:x\"/></ds:DigestValue>".to_owned()),
+            // Attributes nothing reads today, and text where only elements belong.
+            ("<ds:Transforms>", "<ds:Transforms Other=\"1\">".to_owned()),
+            (
+                "<ds:Reference URI=",
+                "<ds:Reference Type=\"http://www.w3.org/2000/09/xmldsig#Object\" URI=".to_owned(),
+            ),
+            ("<ds:Transforms>", "<ds:Transforms>text".to_owned()),
+            ("<ds:SignedInfo>", "<ds:SignedInfo>text".to_owned()),
+            ("</ds:Signature>", "text</ds:Signature>".to_owned()),
+        ] {
+            cases.push((to.clone(), signature_changed(from, &to)));
+        }
+        all_refused(cases, "form this proxy does not accept");
+    }
+
+    #[test]
+    fn the_shape_check_refuses_comments_and_instructions_itself() {
+        // The document-wide refusal runs first in `accept`; the shape check does not rely on it.
+        let mut wrong = Vec::new();
+        for (from, to) in [
+            ("</ds:SignedInfo>", "<!--x--></ds:SignedInfo>"),
+            ("</ds:Transforms>", "<?x y?></ds:Transforms>"),
+        ] {
+            let xml = signature_changed(from, to);
+            let doc = parse(&xml).unwrap();
+            let sig = doc
+                .descendants(doc.root())
+                .into_iter()
+                .find(|n| is(&doc, *n, NS_DSIG, "Signature"))
+                .unwrap();
+            if check_signature_shape(&doc, sig).is_ok() {
+                wrong.push(to);
+            }
+        }
+        assert!(wrong.is_empty(), "accepted: {wrong:?}");
+    }
+
+    #[test]
+    fn signing_keys_are_rsa_of_2048_bits_or_more() {
+        let mut wrong = Vec::new();
+        for (what, meta, says) in [
+            ("RSA 1024", META_RSA_1024, "1024-bit RSA; at least 2048"),
+            ("RSA 2047", META_RSA_2047, "2047-bit RSA; at least 2048"),
+            ("EC P-256", META_EC_P256, "not RSA"),
+        ] {
+            match parse_metadata(meta) {
+                Err(SamlError::Metadata(m)) if m.contains(says) => {}
+                other => wrong.push(format!("{what} -> {other:?}")),
+            }
+        }
+        for (what, meta) in [
+            ("RSA 2048", META_RSA_2048),
+            ("RSA 8192", META_RSA_8192),
+            ("key a", META),
+        ] {
+            match parse_metadata(meta) {
+                Ok(idp) if idp.certs.len() == 1 => {}
+                other => wrong.push(format!("{what} -> {other:?}")),
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
     #[test]
