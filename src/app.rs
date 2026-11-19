@@ -49,6 +49,8 @@ pub struct App {
     generation: AtomicU64,
     /// Bounds concurrent password hashing, whatever the connection count.
     pub hash_permits: Arc<tokio::sync::Semaphore>,
+    /// Bounds the SAML responses checked at once, each on a blocking thread.
+    pub saml_permits: Arc<tokio::sync::Semaphore>,
     /// One export at a time, so a failed export can only undo a freeze it set itself.
     pub export_lock: Arc<tokio::sync::Mutex<()>>,
     /// Notified when an export has packaged its archive, so a test can cancel it at that step.
@@ -181,6 +183,7 @@ impl App {
             gate: tokio::sync::RwLock::new(()),
             generation: AtomicU64::new(0),
             hash_permits: Arc::new(tokio::sync::Semaphore::new(HASH_PERMITS)),
+            saml_permits: Arc::new(tokio::sync::Semaphore::new(crate::saml::CHECKS_AT_ONCE)),
             export_lock: Arc::new(tokio::sync::Mutex::new(())),
             #[cfg(test)]
             packaged: tokio::sync::Notify::new(),

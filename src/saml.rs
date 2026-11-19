@@ -9,6 +9,7 @@
 //! | exclusive c14n, RSA-SHA256/384/512, SHA-256/384/512 digests | other algorithms and transforms, comments, DTDs |
 //! | RSA signing keys of 2048 to 8192 bits | smaller RSA keys and other key types, at start |
 //! | one signature each on the Response and the Assertion, of one exact shape | anything else in or beside a signature |
+//! | responses up to 256 KiB, 64 attributes an element, 64 namespaces in scope | larger, before a signature is read |
 //!
 //! The account is the directory account whose objectSid the assertion's SID attribute names, read
 //! with the service account. A name is never matched: the site's domains share short names.
@@ -53,10 +54,24 @@ pub const FLOW_COOKIE: &str = "wa_saml";
 pub const FLOW_SECS: i64 = 300;
 /// Spent request and assertion IDs held at once; past it sign-ins are refused until some expire.
 const MAX_SPENT: usize = 100_000;
-/// The largest decoded response read.
-const MAX_RESPONSE_BYTES: usize = 1 << 20;
+/// The largest decoded response read. Identity providers send a few KB to tens of KB: one
+/// assertion, a certificate or two, the claims of one relying party. Entra ID sends at most 150
+/// groups in a SAML token, and a thousand group SIDs from AD FS are about 100 KB.
+const MAX_RESPONSE_BYTES: usize = 256 * 1024;
 /// Element nesting a response or metadata document may have.
 const MAX_DEPTH: u32 = 64;
+/// Attributes, namespace declarations included, on one element. uppsala checks each attribute
+/// against the element's earlier ones by a scan; SAML elements carry fewer than twenty.
+const MAX_ATTRIBUTES: usize = 64;
+/// Namespace declarations in scope at once. uppsala resolves each prefixed name by a scan of
+/// them; responses and metadata have about ten.
+const MAX_NAMESPACES_IN_SCOPE: usize = 64;
+/// Prefixes in an InclusiveNamespaces PrefixList, and the longest one. Exclusive c14n takes each
+/// listed prefix at every element it renders; identity providers list xs or xsd, or nothing.
+const MAX_INCLUSIVE_PREFIXES: usize = 8;
+const MAX_PREFIX_BYTES: usize = 64;
+/// Responses checked at once, each on a blocking thread, so senders cannot hold the runtime.
+pub const CHECKS_AT_ONCE: usize = 2;
 
 #[derive(Debug, thiserror::Error)]
 pub enum SamlError {
@@ -104,11 +119,14 @@ pub struct ServiceProvider {
     pub test_now: Option<i64>,
 }
 
-/// The XML parser for anything from outside: no DTD, bounded depth.
+/// The XML parser for anything from outside: no DTD, bounded depth, and bounded attributes per
+/// element and namespaces in scope, so its scans cost at most a constant per byte.
 fn parse(xml: &str) -> Result<Document<'_>, String> {
     uppsala::Parser::new()
         .with_forbid_dtd(true)
         .with_max_depth(MAX_DEPTH)
+        .with_max_attributes(MAX_ATTRIBUTES)
+        .with_max_namespace_bindings(MAX_NAMESPACES_IN_SCOPE)
         .parse(xml)
         .map_err(|e| e.to_string())
 }
@@ -355,19 +373,22 @@ pub fn parse_metadata(xml: &str) -> Result<Idp, SamlError> {
         }
         for ki in children_named(&doc, kd, NS_DSIG, "KeyInfo") {
             for xd in children_named(&doc, ki, NS_DSIG, "X509Data") {
-                for c in children_named(&doc, xd, NS_DSIG, "X509Certificate") {
-                    let b64: String = text(&doc, c)
-                        .map_err(|e| bad(e.to_string()))?
-                        .chars()
-                        .filter(|c| !c.is_ascii_whitespace())
-                        .collect();
-                    let der = STANDARD
-                        .decode(b64)
-                        .map_err(|e| bad(format!("a signing certificate is not base64: {e}")))?;
-                    signing_key_bits(&der).map_err(bad)?;
-                    if !certs.contains(&der) {
-                        certs.push(der);
-                    }
+                // The first certificate is the signing one; any after it are its chain, which
+                // signs no response and is neither checked nor pinned.
+                let Some(&c) = children_named(&doc, xd, NS_DSIG, "X509Certificate").first() else {
+                    continue;
+                };
+                let b64: String = text(&doc, c)
+                    .map_err(|e| bad(e.to_string()))?
+                    .chars()
+                    .filter(|c| !c.is_ascii_whitespace())
+                    .collect();
+                let der = STANDARD
+                    .decode(b64)
+                    .map_err(|e| bad(format!("a signing certificate is not base64: {e}")))?;
+                signing_key_bits(&der).map_err(bad)?;
+                if !certs.contains(&der) {
+                    certs.push(der);
                 }
             }
         }
@@ -385,40 +406,56 @@ pub fn parse_metadata(xml: &str) -> Result<Idp, SamlError> {
 /// The smallest RSA key bergshamra verifies with (kryptering's `MIN_RSA_BITS`). A smaller key
 /// would load here and then fail every sign-in, so it is refused when the metadata is read.
 const MIN_RSA_BITS: usize = 2048;
+/// The largest RSA key bergshamra reads (rsa 0.10's `RsaPublicKey::MAX_SIZE`).
+const MAX_RSA_BITS: usize = 8192;
 
-/// The size of an identity provider signing certificate's key, as bergshamra loads it: RSA of
-/// `MIN_RSA_BITS` or more, or a message saying what is wrong.
+/// The size of an identity provider signing certificate's key: RSA of `MIN_RSA_BITS` to
+/// `MAX_RSA_BITS` that bergshamra loads, or a message saying what is wrong. The key is read from
+/// the certificate first, so the message names the key whatever bergshamra would say of it.
 fn signing_key_bits(der: &[u8]) -> Result<usize, String> {
-    let key = bergshamra_keys::loader::load_x509_cert_der(der)
-        .map_err(|e| format!("a signing certificate cannot be read: {e}"))?;
-    let algorithm = key.data.algorithm_name();
-    let bits = key.data.to_spki_der().and_then(|spki| rsa_bits(&spki));
-    let Some(bits) = bits.filter(|_| algorithm == "RSA") else {
-        return Err(format!(
-            "the signing certificate's key is {algorithm}, not RSA; this proxy verifies RSA \
-             signatures only"
-        ));
+    use x509_parser::prelude::FromDer;
+    use x509_parser::public_key::PublicKey;
+    let unreadable = |e: String| format!("a signing certificate cannot be read: {e}");
+    let (_, cert) = x509_parser::certificate::X509Certificate::from_der(der)
+        .map_err(|e| unreadable(e.to_string()))?;
+    let spki = cert.public_key();
+    let kind = match spki.parsed() {
+        Ok(PublicKey::RSA(rsa)) => Ok(modulus_bits(rsa.modulus)),
+        Ok(PublicKey::EC(_)) => Err("EC".to_owned()),
+        Ok(PublicKey::DSA(_)) => Err("DSA".to_owned()),
+        Ok(PublicKey::GostR3410(_) | PublicKey::GostR3410_2012(_)) => Err("GOST".to_owned()),
+        Ok(PublicKey::Unknown(_)) => Err(spki.algorithm.algorithm.to_id_string()),
+        Err(e) => return Err(unreadable(e.to_string())),
     };
+    let bits = kind.map_err(|kind| {
+        format!(
+            "the signing certificate's key is {kind}, not RSA; this proxy verifies RSA \
+             signatures only"
+        )
+    })?;
     if bits < MIN_RSA_BITS {
         return Err(format!(
             "the signing certificate's key is {bits}-bit RSA; at least {MIN_RSA_BITS} bits are \
              needed, so ask IT for a new token-signing certificate"
         ));
     }
+    if bits > MAX_RSA_BITS {
+        return Err(format!(
+            "the signing certificate's key is {bits}-bit RSA, too large: this proxy reads RSA \
+             keys of at most {MAX_RSA_BITS} bits, so ask IT for a token-signing certificate of \
+             {MIN_RSA_BITS} to {MAX_RSA_BITS} bits"
+        ));
+    }
+    bergshamra_keys::loader::load_x509_cert_der(der).map_err(|e| unreadable(e.to_string()))?;
     Ok(bits)
 }
 
-/// The bit length of the modulus in an RSA SubjectPublicKeyInfo, counted to the highest set bit.
-fn rsa_bits(spki: &[u8]) -> Option<usize> {
-    use x509_parser::prelude::FromDer;
-    use x509_parser::public_key::PublicKey;
-    let (_, spki) = x509_parser::x509::SubjectPublicKeyInfo::from_der(spki).ok()?;
-    let PublicKey::RSA(rsa) = spki.parsed().ok()? else {
-        return None;
-    };
-    let significant = rsa.modulus.iter().position(|b| *b != 0)?;
-    let first = rsa.modulus[significant];
-    Some((rsa.modulus.len() - significant) * 8 - first.leading_zeros() as usize)
+/// The bit length of an RSA modulus, counted to the highest set bit.
+fn modulus_bits(modulus: &[u8]) -> usize {
+    match modulus.iter().position(|b| *b != 0) {
+        Some(i) => (modulus.len() - i) * 8 - modulus[i].leading_zeros() as usize,
+        None => 0,
+    }
 }
 
 // ---- the service provider -------------------------------------------------------------------
@@ -559,12 +596,16 @@ impl ServiceProvider {
             .chars()
             .filter(|c| !c.is_ascii_whitespace())
             .collect();
-        if compact.len() > MAX_RESPONSE_BYTES / 3 * 4 + 4 {
-            return refuse("the identity provider's response is too large");
+        const TOO_LARGE: &str = "the identity provider's response is too large";
+        if compact.len() > MAX_RESPONSE_BYTES.div_ceil(3) * 4 {
+            return refuse(TOO_LARGE);
         }
         let Ok(bytes) = STANDARD.decode(compact) else {
             return refuse("the identity provider's response is not base64");
         };
+        if bytes.len() > MAX_RESPONSE_BYTES {
+            return refuse(TOO_LARGE);
+        }
         let Ok(xml) = String::from_utf8(bytes) else {
             return refuse("the identity provider's response is not UTF-8");
         };
@@ -889,17 +930,20 @@ const SHAPE: &str = "a signature has a form this proxy does not accept";
 /// | Reference | URI = `#id`, Id? | Transforms, DigestMethod, DigestValue |
 /// | Transforms | none | Transform enveloped-signature, Transform exclusive c14n |
 /// | Transform (exclusive) | Algorithm | ec:InclusiveNamespaces? |
-/// | ec:InclusiveNamespaces | PrefixList? | nothing |
+/// | ec:InclusiveNamespaces | PrefixList? of at most 8 distinct short prefixes | nothing |
 /// | DigestMethod | Algorithm = SHA-2 | nothing |
 /// | KeyInfo | Id? | KeyName?, X509Data?, KeyValue?, in any order |
-/// | X509Data | none | X509Certificate, one or more |
+/// | X509Data | none | X509Certificate, X509SubjectName, X509SKI, X509IssuerSerial, one or more, in any order |
+/// | X509IssuerSerial | none | X509IssuerName, X509SerialNumber |
 /// | KeyValue | none | RSAKeyValue: Modulus, Exponent |
-/// | DigestValue, SignatureValue (Id?), KeyName, X509Certificate, Modulus, Exponent | none | text |
+/// | DigestValue, SignatureValue (Id?), KeyName, X509 names and values, Modulus, Exponent | none | text |
 ///
 /// bergshamra reads attributes by local name in any namespace and some children by local name
 /// alone, so a prefixed attribute or an unlisted child could be what it acts on while this check
 /// read another: those are refused, which leaves no attribute or element the two read differently.
-/// So no reference or transform can read a file, run a stylesheet or an XPath, or add work.
+/// So no reference or transform can read a file or run a stylesheet or an XPath, and a signature
+/// costs one canonicalization and digest of the element holding it: linear in the response's size,
+/// since the PrefixList is bounded and `parse` bounds attributes and namespaces in scope.
 fn check_signature_shape(doc: &Document<'_>, sig: NodeId) -> Result<(), SamlError> {
     let [Some(info), Some(signature_value), key_info] = element(
         doc,
@@ -973,8 +1017,10 @@ fn check_signature_shape(doc: &Document<'_>, sig: NodeId) -> Result<(), SamlErro
     Ok(())
 }
 
-/// KeyInfo only ranks the pinned keys (KeyName, X509Data); KeyValue is accepted as Keycloak sends
-/// it and ignored. Each at most once, in the order the identity provider writes them.
+/// KeyInfo never supplies a key: bergshamra verifies with the pinned keys alone and uses KeyName,
+/// X509Certificate and X509IssuerSerial only to try them in order. KeyValue is accepted because
+/// the signature schema allows it beside X509Data and signers such as PingFederate can be set to
+/// send it. Each at most once, in the order the identity provider writes them.
 fn check_key_info(doc: &Document<'_>, key_info: NodeId) -> Result<(), SamlError> {
     attributes_only(doc, key_info, &["Id"])?;
     let mut seen: Vec<&str> = Vec::new();
@@ -990,15 +1036,31 @@ fn check_key_info(doc: &Document<'_>, key_info: NodeId) -> Result<(), SamlError>
             "KeyName" => text_only(doc, c, &[])?,
             "X509Data" => {
                 attributes_only(doc, c, &[])?;
-                let certs = element_children(doc, c)?;
-                if certs.is_empty() {
+                let items = element_children(doc, c)?;
+                if items.is_empty() {
                     return refuse(SHAPE);
                 }
-                for cert in certs {
-                    if !is(doc, cert, NS_DSIG, "X509Certificate") {
+                // Google Workspace sends X509SubjectName before the certificate.
+                for item in items {
+                    if ["X509Certificate", "X509SubjectName", "X509SKI"]
+                        .into_iter()
+                        .any(|n| is(doc, item, NS_DSIG, n))
+                    {
+                        text_only(doc, item, &[])?;
+                    } else if is(doc, item, NS_DSIG, "X509IssuerSerial") {
+                        let [Some(issuer), Some(serial)] = element(
+                            doc,
+                            item,
+                            &[],
+                            &[("X509IssuerName", true), ("X509SerialNumber", true)],
+                        )?[..] else {
+                            return refuse(SHAPE);
+                        };
+                        text_only(doc, issuer, &[])?;
+                        text_only(doc, serial, &[])?;
+                    } else {
                         return refuse(SHAPE);
                     }
-                    text_only(doc, cert, &[])?;
                 }
             }
             _ => {
@@ -1025,10 +1087,32 @@ fn exclusive_c14n(doc: &Document<'_>, id: NodeId) -> Result<(), SamlError> {
     match element_children(doc, id)?[..] {
         [] => Ok(()),
         [inclusive] if is(doc, inclusive, EXC_C14N, "InclusiveNamespaces") => {
-            leaf(doc, inclusive, &["PrefixList"])
+            leaf(doc, inclusive, &["PrefixList"])?;
+            prefix_list(attr(doc, inclusive, "PrefixList").unwrap_or(""))
         }
         _ => refuse(SHAPE),
     }
+}
+
+/// A PrefixList of at most `MAX_INCLUSIVE_PREFIXES` distinct prefixes, each `#default` or an ASCII
+/// NCName of at most `MAX_PREFIX_BYTES`. Exclusive c14n takes every listed prefix at every element
+/// it renders, before any signature value is checked, so the list's length multiplies its work.
+fn prefix_list(list: &str) -> Result<(), SamlError> {
+    let mut seen: Vec<&str> = Vec::new();
+    for p in list
+        .split([' ', '\t', '\n', '\r'])
+        .filter(|p| !p.is_empty())
+    {
+        let name = p.len() <= MAX_PREFIX_BYTES
+            && p.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+            && p.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'));
+        if seen.len() == MAX_INCLUSIVE_PREFIXES || seen.contains(&p) || !(p == "#default" || name) {
+            return refuse(SHAPE);
+        }
+        seen.push(p);
+    }
+    Ok(())
 }
 
 fn algorithm_in(doc: &Document<'_>, id: NodeId, allowed: &[&str]) -> Result<(), SamlError> {
@@ -1136,6 +1220,7 @@ mod tests {
     const META_RSA_2047: &str = include_str!("../tests/fixtures/saml/idp-metadata-rsa-2047.xml");
     const META_RSA_2048: &str = include_str!("../tests/fixtures/saml/idp-metadata-rsa-2048.xml");
     const META_RSA_8192: &str = include_str!("../tests/fixtures/saml/idp-metadata-rsa-8192.xml");
+    const META_RSA_8200: &str = include_str!("../tests/fixtures/saml/idp-metadata-rsa-8200.xml");
     const META_EC_P256: &str = include_str!("../tests/fixtures/saml/idp-metadata-ec-p256.xml");
     const SID: &str = "S-1-5-21-1004336348-1177238915-682003330-1105";
     const ACS: &str = "https://access.example.test/api/saml/acs";
@@ -1353,8 +1438,38 @@ mod tests {
                 "{name}"
             );
         }
-        // The prefix list is read: without it the digest differs.
-        let unlisted = FULL_SHAPE.replace(" PrefixList=\"xs\"", " PrefixList=\"\"");
+    }
+
+    #[test]
+    fn the_prefix_list_is_read_into_the_digest() {
+        // The Transform's list, the second one, without xs: the assertion declares xs and does not
+        // use it, so the digest differs, and bergshamra says so before it checks the value.
+        let i = FULL_SHAPE.rfind(" PrefixList=\"xs\"").unwrap();
+        assert!(FULL_SHAPE[..i].contains(" PrefixList=\"xs\""));
+        let unlisted = format!(
+            "{} PrefixList=\"saml\"{}",
+            &FULL_SHAPE[..i],
+            &FULL_SHAPE[i + " PrefixList=\"xs\"".len()..]
+        );
+        let reasons = |xml: &str| {
+            let doc = parse(xml).unwrap();
+            let key = bergshamra_keys::loader::load_x509_cert_der(&sp().idp.certs[0]).unwrap();
+            let mut keys = KeysManager::new();
+            keys.add_key(key);
+            verify_all_document(&DsigContext::new(keys), &doc)
+                .unwrap()
+                .into_iter()
+                .map(|r| match r {
+                    VerifyResult::Valid { .. } => "valid".to_owned(),
+                    VerifyResult::Invalid { reason } => reason,
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(reasons(FULL_SHAPE), ["valid"]);
+        let [reason] = &reasons(&unlisted)[..] else {
+            panic!("one signature")
+        };
+        assert!(reason.starts_with("Reference digest failed"), "{reason}");
         refused(sp().take(&unlisted), "did not verify");
     }
 
@@ -1532,7 +1647,8 @@ mod tests {
         for (what, meta, says) in [
             ("RSA 1024", META_RSA_1024, "1024-bit RSA; at least 2048"),
             ("RSA 2047", META_RSA_2047, "2047-bit RSA; at least 2048"),
-            ("EC P-256", META_EC_P256, "not RSA"),
+            ("RSA 8200", META_RSA_8200, "8200-bit RSA, too large"),
+            ("EC P-256", META_EC_P256, "key is EC, not RSA"),
         ] {
             match parse_metadata(meta) {
                 Err(SamlError::Metadata(m)) if m.contains(says) => {}
@@ -1550,6 +1666,246 @@ mod tests {
             }
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// The first signing certificate of a metadata fixture, as base64.
+    fn cert_of(meta: &str) -> &str {
+        let start = meta.find("<ds:X509Certificate>").unwrap() + "<ds:X509Certificate>".len();
+        &meta[start..start + meta[start..].find("</ds:X509Certificate>").unwrap()]
+    }
+
+    /// The first KeyDescriptor of a metadata fixture.
+    fn key_descriptor(meta: &str) -> &str {
+        let end = meta.find("</md:KeyDescriptor>").unwrap() + "</md:KeyDescriptor>".len();
+        &meta[meta.find("<md:KeyDescriptor").unwrap()..end]
+    }
+
+    #[test]
+    fn a_rollover_with_one_small_key_is_refused() {
+        let kd = key_descriptor(META);
+        let both = META.replacen(kd, &format!("{kd}{}", key_descriptor(META_RSA_1024)), 1);
+        match parse_metadata(&both) {
+            Err(SamlError::Metadata(m)) if m.contains("1024-bit RSA; at least 2048") => {}
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_chain_after_the_signing_certificate_is_neither_checked_nor_pinned() {
+        // META with `ca` after key a's certificate, in the same X509Data.
+        let chain = |ca: &str| {
+            let a = cert_of(META);
+            META.replacen(
+                &format!("{a}</ds:X509Certificate>"),
+                &format!("{a}</ds:X509Certificate><ds:X509Certificate>{ca}</ds:X509Certificate>"),
+                1,
+            )
+        };
+        // A CA key this proxy would refuse as a signing key does not stop the start.
+        for (what, ca) in [
+            ("EC", cert_of(META_EC_P256)),
+            ("RSA 1024", cert_of(META_RSA_1024)),
+        ] {
+            let idp = parse_metadata(&chain(ca)).unwrap_or_else(|e| panic!("{what}: {e}"));
+            assert_eq!(idp.certs, parse_metadata(META).unwrap().certs, "{what}");
+        }
+        // Key b listed second in key a's X509Data signs nothing: ROLLOVER lists b first.
+        let sp = sp_with(&cfg(), &chain(cert_of(ROLLOVER)));
+        refused(sp.take(KEY_B), "did not verify");
+        assert_eq!(sp.take(SIGNED).unwrap().sid, SID);
+    }
+
+    /// The assertion signature's X509Data content in `SIGNED`.
+    fn x509_data() -> &'static str {
+        let a = signed_assertion();
+        let start = a.find("<ds:X509Data>").unwrap() + "<ds:X509Data>".len();
+        &a[start..a.find("</ds:X509Data>").unwrap()]
+    }
+
+    const SUBJECT: &str = "<ds:X509SubjectName>ST=California,C=US,OU=Google For Work,CN=Google,\
+                           L=Mountain View,O=Google Inc.</ds:X509SubjectName>";
+    const SKI: &str = "<ds:X509SKI>AAECAwQFBgcICQoLDA0ODxAREhM=</ds:X509SKI>";
+    const ISSUER_SERIAL: &str = "<ds:X509IssuerSerial><ds:X509IssuerName>CN=idp.example.test \
+                                 signing a</ds:X509IssuerName><ds:X509SerialNumber>12345\
+                                 </ds:X509SerialNumber></ds:X509IssuerSerial>";
+
+    #[test]
+    fn x509_data_may_name_the_certificate_as_identity_providers_do() {
+        // Google Workspace sends X509SubjectName before the certificate. None of these is signed
+        // or supplies a key, so each form still verifies under key a alone.
+        let cert = x509_data();
+        let mut wrong = Vec::new();
+        for (what, data) in [
+            ("Google Workspace", format!("{SUBJECT}{cert}")),
+            ("every name", format!("{SKI}{ISSUER_SERIAL}{cert}{SUBJECT}")),
+            ("no certificate", format!("{ISSUER_SERIAL}{SKI}")),
+        ] {
+            let xml = signature_changed(cert, &data);
+            match sp().take(&xml) {
+                Ok(v) if v.sid == SID => {}
+                other => wrong.push(format!("{what} -> {other:?}")),
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    #[test]
+    fn names_in_x509_data_supply_no_key() {
+        // Key b's response, its KeyInfo naming key b every way, against metadata of key a.
+        let b = &KEY_B[KEY_B.find("<ds:X509Data>").unwrap() + "<ds:X509Data>".len()
+            ..KEY_B.find("</ds:X509Data>").unwrap()];
+        let named = KEY_B.replacen(b, &format!("{SUBJECT}{SKI}{ISSUER_SERIAL}{b}"), 1);
+        refused(sp().take(&named), "did not verify");
+    }
+
+    #[test]
+    fn x509_data_holds_only_the_listed_names() {
+        let cert = x509_data();
+        let serial =
+            |inner: &str| format!("<ds:X509IssuerSerial>{inner}</ds:X509IssuerSerial>{cert}");
+        const NAME: &str = "<ds:X509IssuerName>CN=a</ds:X509IssuerName>";
+        const NUMBER: &str = "<ds:X509SerialNumber>1</ds:X509SerialNumber>";
+        let mut cases = Vec::new();
+        for data in [
+            serial(&format!("{NUMBER}{NAME}")),
+            serial(NAME),
+            serial(&format!("{NAME}{NUMBER}{NUMBER}")),
+            serial(&format!(
+                "{NAME}<ds:X509SerialNumber><x/></ds:X509SerialNumber>"
+            )),
+            format!("<ds:X509SubjectName>CN=<x/></ds:X509SubjectName>{cert}"),
+            format!("<ds:X509CRL>AAAA</ds:X509CRL>{cert}"),
+            format!("<x:X509SKI xmlns:x=\"urn:x\">AAAA</x:X509SKI>{cert}"),
+        ] {
+            cases.push((data.clone(), signature_changed(cert, &data)));
+        }
+        all_refused(cases, "form this proxy does not accept");
+    }
+
+    #[test]
+    fn a_prefix_list_is_a_few_short_distinct_prefixes() {
+        // FULL_SHAPE lists xs on both exclusive c14n steps. Eight prefixes pass the shape; the
+        // ninth is refused before bergshamra canonicalizes anything, as is a repeat, a long or a
+        // malformed prefix.
+        let with = |list: &str| {
+            FULL_SHAPE.replace(" PrefixList=\"xs\"", &format!(" PrefixList=\"{list}\""))
+        };
+        // The lists are signed, so a changed one no longer verifies, but it passes the shape.
+        for list in ["xs a b c d e f g", "#default xs"] {
+            refused(sp().take(&with(list)), "did not verify");
+        }
+        let mut cases = Vec::new();
+        for list in [
+            "xs a b c d e f g h".to_owned(),
+            "xs xs".to_owned(),
+            format!("xs {}", "p".repeat(MAX_PREFIX_BYTES + 1)),
+            "xs 1p".to_owned(),
+            "xs p:q".to_owned(),
+            "xs p\u{a0}q".to_owned(),
+            // The review's form: one token per element the canonicalization renders.
+            (0..15_000).map(|i| format!("p{i} ")).collect(),
+        ] {
+            cases.push((list.chars().take(40).collect(), with(&list)));
+        }
+        all_refused(cases, "form this proxy does not accept");
+    }
+
+    #[test]
+    fn a_response_of_256_kib_is_read_and_a_larger_one_is_not() {
+        // Whitespace after the signed assertion leaves its signature whole.
+        let padded = |len: usize| {
+            let fill = " ".repeat(len - SIGNED.len());
+            SIGNED.replacen("</samlp:Response>", &format!("{fill}</samlp:Response>"), 1)
+        };
+        let at_limit = padded(256 * 1024);
+        assert_eq!(at_limit.len(), 256 * 1024);
+        assert_eq!(sp().take(&at_limit).unwrap().sid, SID);
+        refused(sp().take(&padded(256 * 1024 + 1)), "too large");
+        // Measured before it is decoded: this is not base64, and is refused for its size.
+        let sp = sp();
+        let flow = sp.flow_for("_req1", at() + FLOW_SECS);
+        let long = "!".repeat((256 * 1024usize).div_ceil(3) * 4 + 1);
+        refused(sp.accept(&long, Some(&flow), at()), "too large");
+    }
+
+    #[test]
+    fn attributes_and_namespaces_in_scope_are_counted_before_the_parser_scans_them() {
+        // uppsala scans an element's earlier attributes for each attribute, and the namespaces in
+        // scope for each prefixed name. Each limit holds those scans to 64 entries whatever the
+        // input, so parsing costs at most a constant per byte.
+        let attrs = |n: usize| (0..n).map(|i| format!(" a{i}=\"\"")).collect::<String>();
+        let decls = |p: &str, n: usize| {
+            (0..n)
+                .map(|i| format!(" xmlns:{p}{i}=\"urn:{p}{i}\""))
+                .collect::<String>()
+        };
+        let mut wrong = Vec::new();
+        for (what, xml, refusal) in [
+            ("64 attributes", format!("<r{}/>", attrs(64)), None),
+            (
+                "65 attributes",
+                format!("<r{}/>", attrs(65)),
+                Some("more than 64 attributes"),
+            ),
+            (
+                "declarations are attributes",
+                format!("<r{}{}/>", attrs(60), decls("p", 5)),
+                Some("more than 64 attributes"),
+            ),
+            (
+                // Each sibling's declarations leave scope with it, closed by a tag or by `/>`.
+                "32 and 32 in scope, three times over",
+                format!(
+                    "<p0:r{}><q0:c{}/><q0:c{}></q0:c><q0:c{}/></p0:r>",
+                    decls("p", 32),
+                    decls("q", 32),
+                    decls("q", 32),
+                    decls("q", 32)
+                ),
+                None,
+            ),
+            (
+                "32 and 33 in scope",
+                format!("<p0:r{}><q0:c{}/></p0:r>", decls("p", 32), decls("q", 33)),
+                Some("More than 64 namespace declarations"),
+            ),
+            // The review's forms, within the size limit: a start tag of 20,000 attributes or of
+            // 10,000 declarations, and declarations spread over nesting before prefixed names.
+            (
+                "a start tag of 20,000 attributes",
+                format!("<r{}/>", attrs(20_000)),
+                Some("more than 64 attributes"),
+            ),
+            (
+                "a start tag of 10,000 declarations",
+                format!("<p0:r{}/>", decls("p", 10_000)),
+                Some("more than 64 attributes"),
+            ),
+            (
+                "8 declarations at each of 16 levels",
+                format!(
+                    "<r>{}{}{}</r>",
+                    (0..16)
+                        .map(|l| format!("<c{}>", decls(&format!("p{l}_"), 8)))
+                        .collect::<String>(),
+                    "<p0_0:x/>".repeat(1000),
+                    "</c>".repeat(16)
+                ),
+                Some("More than 64 namespace declarations"),
+            ),
+        ] {
+            match (parse(&xml), refusal) {
+                (Ok(_), None) => {}
+                (Err(e), Some(says)) if e.contains(says) => {}
+                (r, _) => wrong.push(format!("{what} -> {:?}", r.map(|_| ()))),
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+        // Through the sign-in: refused at the parse, before any signature is read.
+        refused(
+            sp().take(&format!("<samlp:Response{}/>", attrs(20_000))),
+            "more than 64 attributes",
+        );
     }
 
     #[test]

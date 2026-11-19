@@ -19,6 +19,7 @@ use axum::response::{AppendHeaders, Html, IntoResponse, Response};
 use axum::Json;
 use serde::Deserialize;
 use serde_json::json;
+use std::sync::Arc;
 
 /// The activity log's name for a sign-in whose account is not known yet.
 const WHO: &str = "(single sign-on)";
@@ -121,7 +122,9 @@ async fn refuse(app: &App, who: &str, status: StatusCode, why: String) -> ApiErr
 
 /// The session cookie for the account the identity provider vouched for.
 async fn sign_in(app: &Shared, headers: &HeaderMap, response: &str) -> ApiResult<String> {
-    let sp = app.saml.as_ref().ok_or_else(ApiError::not_found)?;
+    if app.saml.is_none() {
+        return Err(ApiError::not_found());
+    }
     let flow = headers
         .get_all(header::COOKIE)
         .iter()
@@ -133,7 +136,26 @@ async fn sign_in(app: &Shared, headers: &HeaderMap, response: &str) -> ApiResult
         let _shared = app.gate.read().await;
         (app.generation(), app.directory_password())
     };
-    let verified = match sp.accept(response, flow, sp.now()) {
+    // Anyone can get a flow cookie, so the check is work any sender can ask for: it runs on a
+    // blocking thread, a few at once, and the permit belongs to that thread so an abandoned
+    // request still holds it until its check ends.
+    let permit = Arc::clone(&app.saml_permits)
+        .acquire_owned()
+        .await
+        .map_err(ApiError::internal)?;
+    let (checker, response, flow) = (
+        Arc::clone(app),
+        response.to_owned(),
+        flow.map(str::to_owned),
+    );
+    let checked = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let sp = checker.saml.as_ref().ok_or_else(ApiError::not_found)?;
+        Ok::<_, ApiError>(sp.accept(&response, flow.as_deref(), sp.now()))
+    })
+    .await
+    .map_err(ApiError::internal)??;
+    let verified = match checked {
         Ok(v) => v,
         Err(e) => return Err(refuse(app, WHO, StatusCode::UNAUTHORIZED, e.to_string()).await),
     };
@@ -362,6 +384,25 @@ mod tests {
         let a = send(&app, idp_post(SIGNED, Some(&flow))).await;
         assert_eq!(a.status, StatusCode::SERVICE_UNAVAILABLE, "{}", a.body);
         assert!(a.body.contains("password is not set"), "{}", a.body);
+    }
+
+    #[tokio::test]
+    async fn responses_are_checked_a_few_at_once() {
+        // With every permit held a POST waits, and is answered once one is free. Without the
+        // permit it would be refused at once, well inside the wait.
+        let app = test_app_sso(Some(at()));
+        let held = Arc::clone(&app.saml_permits)
+            .acquire_many_owned(crate::saml::CHECKS_AT_ONCE as u32)
+            .await
+            .unwrap();
+        let waiting = send(&app, idp_post(SIGNED, None));
+        tokio::pin!(waiting);
+        tokio::select! {
+            a = &mut waiting => panic!("checked with no permit free: {}", a.status),
+            _ = tokio::time::sleep(std::time::Duration::from_millis(500)) => {}
+        }
+        drop(held);
+        assert_eq!(waiting.await.status, StatusCode::UNAUTHORIZED);
     }
 
     #[tokio::test]

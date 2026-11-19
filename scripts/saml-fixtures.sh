@@ -137,8 +137,9 @@ response "" "$(assertion "$(sig_entra _a1)")" > "$work/entra.xml"
 sign a "$work/entra.xml" "$out/response-entra.xml"
 
 # Every optional part the accepted shape has: an Id where the signature schema allows one, a
-# KeyName and a KeyValue (Keycloak sends both), and InclusiveNamespaces on both exclusive c14n
-# steps, naming a prefix the assertion declares but does not use, so the digest depends on it.
+# KeyName (Keycloak sends one) and a KeyValue (PingFederate can be set to send one), and
+# InclusiveNamespaces on both exclusive c14n steps, naming a prefix the assertion declares but does
+# not use, so the digest depends on it.
 sig_full() {
   local inc='<ec:InclusiveNamespaces xmlns:ec="http://www.w3.org/2001/10/xml-exc-c14n#" PrefixList="xs"/>'
   printf '%s' "<ds:Signature xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\" Id=\"_s1\"><ds:SignedInfo Id=\"_s2\"><ds:CanonicalizationMethod Algorithm=\"http://www.w3.org/2001/10/xml-exc-c14n#\">$inc</ds:CanonicalizationMethod><ds:SignatureMethod Algorithm=\"http://www.w3.org/2001/04/xmldsig-more#rsa-sha256\"/><ds:Reference Id=\"_s3\" URI=\"#$1\"><ds:Transforms><ds:Transform Algorithm=\"http://www.w3.org/2000/09/xmldsig#enveloped-signature\"/><ds:Transform Algorithm=\"http://www.w3.org/2001/10/xml-exc-c14n#\">$inc</ds:Transform></ds:Transforms><ds:DigestMethod Algorithm=\"http://www.w3.org/2001/04/xmlenc#sha256\"/><ds:DigestValue/></ds:Reference></ds:SignedInfo><ds:SignatureValue Id=\"_s4\"/><ds:KeyInfo Id=\"_s5\"><ds:KeyName>idp signing a</ds:KeyName><ds:X509Data/><ds:KeyValue/></ds:KeyInfo></ds:Signature>"
@@ -159,8 +160,9 @@ key() {
 metadata "$(key signing a)$(key encryption b)" > "$out/idp-metadata.xml"
 # A certificate rollover: the new key listed first.
 metadata "$(key signing b)$(key signing a)" > "$out/idp-metadata-rollover.xml"
-# Signing certificates of other key sizes and types, for the checks made when metadata is read.
-for k in rsa:1024 rsa:2047 rsa:2048 rsa:8192 ec:p256; do
+# Signing certificates of other key sizes and types, for the checks made when metadata is read:
+# 8200 bits is over the 8192 rsa 0.10 reads.
+for k in rsa:1024 rsa:2047 rsa:2048 rsa:8192 rsa:8200 ec:p256; do
   name=${k/:/-}
   case $k in
     ec:*) newkey=(-newkey ec -pkeyopt ec_paramgen_curve:P-256) ;;
