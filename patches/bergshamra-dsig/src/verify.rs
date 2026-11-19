@@ -396,6 +396,7 @@ fn verify_signature_node(
             &ctx.url_maps,
             ctx.debug,
             ctx.base_dir.as_deref(),
+            ctx.c14n_budget.as_ref(),
         )?;
         verified_refs.push(vref);
         if let Some(reason) = mismatch {
@@ -417,11 +418,14 @@ fn verify_signature_node(
     // 5. Canonicalize <SignedInfo>
     // We need to canonicalize the SignedInfo element as a document subset
     let signed_info_ns = NodeSet::tree_without_comments(signed_info, doc);
-    let c14n_signed_info = bergshamra_c14n::canonicalize_doc(
+    let mut c14n_signed_info = Vec::new();
+    canonicalize_within(
+        ctx.c14n_budget.as_ref(),
         doc,
         c14n_mode,
         Some(&signed_info_ns),
         &inclusive_prefixes,
+        &mut c14n_signed_info,
     )?;
 
     if ctx.debug {
@@ -828,6 +832,7 @@ fn verify_reference(
     url_maps: &[(String, String)],
     debug: bool,
     base_dir: Option<&str>,
+    budget: Option<&bergshamra_c14n::C14nBudget>,
 ) -> Result<(Option<String>, VerifiedReference), Error> {
     // Read URI attribute
     let uri = doc
@@ -877,9 +882,15 @@ fn verify_reference(
     // callers asked to see the exact pre-digest bytes.
     let transforms_node = find_child_element(doc, reference, ns::DSIG, ns::node::TRANSFORMS);
     if !debug {
-        if let Some((computed, resolved_node)) =
-            try_fast_reference_digest(doc, id_map, uri, sig_node, transforms_node, digest_uri)?
-        {
+        if let Some((computed, resolved_node)) = try_fast_reference_digest(
+            doc,
+            id_map,
+            uri,
+            sig_node,
+            transforms_node,
+            digest_uri,
+            budget,
+        )? {
             let vref = VerifiedReference {
                 uri: uri.to_owned(),
                 resolved_node,
@@ -895,10 +906,15 @@ fn verify_reference(
     }
 
     let (bytes, resolved_node, debug_pre_digest_bytes) = if let Some((bytes, resolved_node)) =
-        try_fast_reference_bytes(doc, id_map, uri, sig_node, transforms_node)?
+        try_fast_reference_bytes(doc, id_map, uri, sig_node, transforms_node, budget)?
     {
         (bytes, resolved_node, true)
     } else {
+        if budget.is_some() {
+            return Err(Error::Canonicalization(format!(
+                "reference {uri}: its transforms are outside the bounded canonicalization"
+            )));
+        }
         // Resolve URI and get initial data for the generic transform pipeline.
         let owned_xml;
         let xml_text = match xml {
@@ -1071,6 +1087,7 @@ fn try_fast_reference_digest(
     sig_node: NodeId,
     transforms_node: Option<NodeId>,
     digest_uri: &str,
+    budget: Option<&bergshamra_c14n::C14nBudget>,
 ) -> Result<Option<FastReferenceBytes>, Error> {
     let Some((node_set, resolved_node)) = fast_reference_node_set(doc, id_map, uri)? else {
         return Ok(None);
@@ -1082,7 +1099,8 @@ fn try_fast_reference_digest(
     };
 
     let mut sink = ReferenceDigestSink::new(digest_uri)?;
-    bergshamra_c14n::canonicalize_doc_to(
+    canonicalize_within(
+        budget,
         doc,
         c14n_mode,
         node_set.as_ref(),
@@ -1090,6 +1108,30 @@ fn try_fast_reference_digest(
         &mut sink,
     )?;
     Ok(Some((sink.finalize()?, resolved_node)))
+}
+
+/// Canonicalize into `output`, through `budget` when there is one.
+fn canonicalize_within<S: AsRef<str>, W: bergshamra_c14n::C14nSink>(
+    budget: Option<&bergshamra_c14n::C14nBudget>,
+    doc: &Document<'_>,
+    mode: C14nMode,
+    node_set: Option<&NodeSet>,
+    inclusive_prefixes: &[S],
+    output: &mut W,
+) -> Result<(), Error> {
+    match budget {
+        Some(b) => bergshamra_c14n::canonicalize_doc_bounded_to(
+            doc,
+            mode,
+            node_set,
+            inclusive_prefixes,
+            output,
+            b,
+        ),
+        None => {
+            bergshamra_c14n::canonicalize_doc_to(doc, mode, node_set, inclusive_prefixes, output)
+        }
+    }
 }
 
 /// Return canonicalized reference bytes through the fast path.
@@ -1103,11 +1145,13 @@ fn try_fast_reference_bytes(
     uri: &str,
     sig_node: NodeId,
     transforms_node: Option<NodeId>,
+    budget: Option<&bergshamra_c14n::C14nBudget>,
 ) -> Result<Option<FastReferenceBytes>, Error> {
     let Some((node_set, resolved_node)) = fast_reference_node_set(doc, id_map, uri)? else {
         return Ok(None);
     };
-    let Some(bytes) = try_fast_reference_c14n_bytes(doc, sig_node, node_set, transforms_node)?
+    let Some(bytes) =
+        try_fast_reference_c14n_bytes(doc, sig_node, node_set, transforms_node, budget)?
     else {
         return Ok(None);
     };
@@ -1163,6 +1207,7 @@ fn try_fast_reference_c14n_bytes(
     sig_node: NodeId,
     node_set: Option<NodeSet>,
     transforms_node: Option<NodeId>,
+    budget: Option<&bergshamra_c14n::C14nBudget>,
 ) -> Result<Option<Vec<u8>>, Error> {
     let Some((c14n_mode, inclusive_prefixes, node_set)) =
         fast_reference_c14n_params(doc, sig_node, node_set, transforms_node)?
@@ -1170,8 +1215,16 @@ fn try_fast_reference_c14n_bytes(
         return Ok(None);
     };
 
-    bergshamra_c14n::canonicalize_doc(doc, c14n_mode, node_set.as_ref(), &inclusive_prefixes)
-        .map(Some)
+    let mut bytes = Vec::new();
+    canonicalize_within(
+        budget,
+        doc,
+        c14n_mode,
+        node_set.as_ref(),
+        &inclusive_prefixes,
+        &mut bytes,
+    )?;
+    Ok(Some(bytes))
 }
 
 /// Parse the fast-path transform list and return canonicalization parameters.
@@ -4349,6 +4402,7 @@ mod tests {
             &[],
             false,
             None,
+            None,
         )
         .expect("verify_reference failed");
         assert!(
@@ -4390,6 +4444,7 @@ mod tests {
             sig_node,
             &[],
             false,
+            None,
             None,
         )
         .expect("verify_reference failed");

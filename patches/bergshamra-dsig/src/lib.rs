@@ -153,6 +153,7 @@ pub mod context;
 pub mod sign;
 pub mod verify;
 
+pub use bergshamra_c14n::C14nBudget;
 pub use context::DsigContext;
 pub use verify::{VerifiedKeyInfo, VerifiedReference, VerifyResult};
 
