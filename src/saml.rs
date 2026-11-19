@@ -18,7 +18,7 @@ use crate::config::SamlConfig;
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use bergshamra_dsig::verify::verify_all_document;
-use bergshamra_dsig::{DsigContext, VerifyResult};
+use bergshamra_dsig::{C14nBudget, DsigContext, VerifyResult};
 use bergshamra_keys::KeysManager;
 use ring::hmac;
 use ring::rand::{SecureRandom, SystemRandom};
@@ -70,8 +70,24 @@ const MAX_NAMESPACES_IN_SCOPE: usize = 64;
 /// listed prefix at every element it renders; identity providers list xs or xsd, or nothing.
 const MAX_INCLUSIVE_PREFIXES: usize = 8;
 const MAX_PREFIX_BYTES: usize = 64;
+/// The longest namespace URI a declaration may bind. SAML's and XML-DSig's are 34 to 41 bytes, the
+/// longest in the fixtures (AD FS, Entra ID and Keycloak included) is 41, and the WS-Federation
+/// ones in Entra's metadata are 53. uppsala copies a URI written with a character reference onto
+/// every element and attribute in its scope, and exclusive c14n writes a URI again on each element
+/// that uses its prefix, so this bounds each copy.
+const MAX_NAMESPACE_URI_BYTES: usize = 256;
+/// Canonical bytes the signatures of a response may produce: `C14N_BYTES_PER_BYTE` per byte of the
+/// response plus `C14N_BASE_BYTES`. Every fixture, the Keycloak capture included, produces at most
+/// 1.3 per byte (a Response signature canonicalizes nearly all of it, an Assertion signature the
+/// assertion again); see `c14n_budget`.
+const C14N_BYTES_PER_BYTE: usize = 3;
+const C14N_BASE_BYTES: usize = 16 * 1024;
 /// Responses checked at once, each on a blocking thread, so senders cannot hold the runtime.
 pub const CHECKS_AT_ONCE: usize = 2;
+/// Responses that may wait for a check; more are turned away at once. Sign-ins come at the pace of
+/// people, and a check is a few milliseconds even at the limits (canonicalizing to the whole budget
+/// of a 220 KB response took 1.9 ms in a release build), so a full queue clears in tens of them.
+pub const CHECKS_WAITING: usize = 16;
 
 #[derive(Debug, thiserror::Error)]
 pub enum SamlError {
@@ -119,14 +135,24 @@ pub struct ServiceProvider {
     pub test_now: Option<i64>,
 }
 
+/// The canonical bytes the signatures of a response of `len` bytes may produce.
+fn c14n_budget(len: usize) -> usize {
+    len.saturating_mul(C14N_BYTES_PER_BYTE)
+        .saturating_add(C14N_BASE_BYTES)
+}
+
 /// The XML parser for anything from outside: no DTD, bounded depth, and bounded attributes per
-/// element and namespaces in scope, so its scans cost at most a constant per byte.
+/// element and namespaces in scope, so its scans cost at most a constant per byte. It keeps at most
+/// the input's length in strings it decoded or copied: a decoded value is never longer than what it
+/// was decoded from, so only copies of a namespace URI written with a reference can pass it.
 fn parse(xml: &str) -> Result<Document<'_>, String> {
     uppsala::Parser::new()
         .with_forbid_dtd(true)
         .with_max_depth(MAX_DEPTH)
         .with_max_attributes(MAX_ATTRIBUTES)
         .with_max_namespace_bindings(MAX_NAMESPACES_IN_SCOPE)
+        .with_max_namespace_uri_bytes(MAX_NAMESPACE_URI_BYTES)
+        .with_max_retained_bytes(xml.len())
         .parse(xml)
         .map_err(|e| e.to_string())
 }
@@ -665,7 +691,7 @@ impl ServiceProvider {
             return refuse("the response must carry exactly one assertion");
         }
         let assertion = direct[0];
-        self.check_signatures(&doc, root, assertion)?;
+        self.check_signatures(&doc, xml.len(), root, assertion)?;
         let (verified, assertion_id, expires) =
             self.check_assertion(&doc, assertion, &request_id, now)?;
         // Both IDs are spent only by a response that passed every check, so a forged response
@@ -707,6 +733,7 @@ impl ServiceProvider {
     fn check_signatures(
         &self,
         doc: &Document<'_>,
+        len: usize,
         root: NodeId,
         assertion: NodeId,
     ) -> Result<(), SamlError> {
@@ -718,8 +745,8 @@ impl ServiceProvider {
         if sigs.is_empty() {
             return refuse("the assertion is not signed");
         }
-        // bergshamra canonicalizes and digests the signed element once per signature and pinned
-        // certificate before any signature value is checked, so at most one per element is read.
+        // bergshamra canonicalizes and digests each signed element before any signature value is
+        // checked, so at most one signature per element is read.
         let mut parents = Vec::with_capacity(sigs.len());
         for s in &sigs {
             let parent = doc.parent(*s);
@@ -734,41 +761,33 @@ impl ServiceProvider {
         for s in &sigs {
             check_signature_shape(doc, *s)?;
         }
+        let results = self.verify_signatures(doc, c14n_budget(len)).0?;
+        if results.len() != sigs.len() {
+            return refuse("the signatures found differ from the signatures checked");
+        }
         let mut valid = vec![false; sigs.len()];
         let mut covers_assertion = false;
-        for cert in &self.idp.certs {
-            let key = bergshamra_keys::loader::load_x509_cert_der(cert)
-                .map_err(|e| SamlError::Refused(format!("a pinned certificate: {e}")))?;
-            let mut keys = KeysManager::new();
-            keys.add_key(key);
-            let ctx = DsigContext::new(keys);
-            let results = verify_all_document(&ctx, doc)
-                .map_err(|e| SamlError::Refused(format!("the signature cannot be checked: {e}")))?;
-            if results.len() != sigs.len() {
-                return refuse("the signatures found differ from the signatures checked");
+        for (i, r) in results.iter().enumerate() {
+            let VerifyResult::Valid {
+                signature_node,
+                references,
+                ..
+            } = r
+            else {
+                continue;
+            };
+            if *signature_node != sigs[i] || !r.all_reference_digests_verified() {
+                continue;
             }
-            for (i, r) in results.iter().enumerate() {
-                let VerifyResult::Valid {
-                    signature_node,
-                    references,
-                    ..
-                } = r
-                else {
-                    continue;
-                };
-                if *signature_node != sigs[i] || !r.all_reference_digests_verified() {
-                    continue;
-                }
-                let [reference] = &references[..] else {
-                    continue;
-                };
-                let signed = doc.parent(sigs[i]);
-                if reference.resolved_node != signed {
-                    continue;
-                }
-                valid[i] = true;
-                covers_assertion |= signed == Some(assertion);
+            let [reference] = &references[..] else {
+                continue;
+            };
+            let signed = doc.parent(sigs[i]);
+            if reference.resolved_node != signed {
+                continue;
             }
+            valid[i] = true;
+            covers_assertion |= signed == Some(assertion);
         }
         if !valid.iter().all(|v| *v) {
             return refuse(
@@ -779,6 +798,40 @@ impl ServiceProvider {
             return refuse("the assertion is not signed");
         }
         Ok(())
+    }
+
+    /// bergshamra's verdict on each signature in `doc`, and the canonical bytes it took. One key
+    /// manager holds every pinned certificate, and bergshamra tries each on the one canonical form
+    /// and digest of a signature. Every canonical byte, each signed element and each SignedInfo,
+    /// comes out of one budget of `budget` bytes, and the check stops once it is spent, before
+    /// more is hashed.
+    fn verify_signatures(
+        &self,
+        doc: &Document<'_>,
+        budget: usize,
+    ) -> (Result<Vec<VerifyResult>, SamlError>, usize) {
+        let mut keys = KeysManager::new();
+        for cert in &self.idp.certs {
+            match bergshamra_keys::loader::load_x509_cert_der(cert) {
+                Ok(key) => keys.add_key(key),
+                Err(e) => return (refuse(format!("a pinned certificate: {e}")), 0),
+            }
+        }
+        let mut ctx = DsigContext::new(keys);
+        ctx.c14n_budget = Some(C14nBudget::new(budget));
+        let mut results = verify_all_document(&ctx, doc)
+            .map_err(|e| SamlError::Refused(format!("the signature cannot be checked: {e}")));
+        let (used, ran_out) = ctx
+            .c14n_budget
+            .as_ref()
+            .map_or((0, false), |b| (b.used(), b.ran_out()));
+        // bergshamra reports it per signature, among the reasons a signature is invalid.
+        if ran_out {
+            results = refuse(format!(
+                "the response's signed elements are longer than {budget} bytes canonicalized"
+            ));
+        }
+        (results, used)
     }
 
     /// The checks of the Web SSO profile on the signed assertion. Returns what was verified, the
@@ -942,8 +995,9 @@ const SHAPE: &str = "a signature has a form this proxy does not accept";
 /// alone, so a prefixed attribute or an unlisted child could be what it acts on while this check
 /// read another: those are refused, which leaves no attribute or element the two read differently.
 /// So no reference or transform can read a file or run a stylesheet or an XPath, and a signature
-/// costs one canonicalization and digest of the element holding it: linear in the response's size,
-/// since the PrefixList is bounded and `parse` bounds attributes and namespaces in scope.
+/// costs one canonicalization and digest of the element holding it. That is not linear in the
+/// response's size by itself: exclusive c14n writes a namespace declaration again on each element
+/// that uses its prefix. `check_signatures` bounds it with a budget of canonical bytes.
 fn check_signature_shape(doc: &Document<'_>, sig: NodeId) -> Result<(), SamlError> {
     let [Some(info), Some(signature_value), key_info] = element(
         doc,
@@ -1407,8 +1461,8 @@ mod tests {
 
     #[test]
     fn two_signatures_on_one_element_are_refused() {
-        // Both copies verify; each one more costs a canonicalization and a digest of the whole
-        // response per pinned certificate, so one per element is all that is accepted.
+        // Both copies verify; each one more costs a canonicalization and a digest of the signed
+        // element, so one per element is all that is accepted.
         let a = signed_assertion();
         let start = a.find("<ds:Signature").unwrap();
         let end = a.find("</ds:Signature>").unwrap() + "</ds:Signature>".len();
@@ -1832,7 +1886,10 @@ mod tests {
     fn attributes_and_namespaces_in_scope_are_counted_before_the_parser_scans_them() {
         // uppsala scans an element's earlier attributes for each attribute, and the namespaces in
         // scope for each prefixed name. Each limit holds those scans to 64 entries whatever the
-        // input, so parsing costs at most a constant per byte.
+        // input, so parsing costs at most a constant per byte. That each count comes before its
+        // scan shows in which refusal wins where both apply: an attribute past the limit that
+        // repeats an earlier one, and declarations past the limit on an element whose own prefix
+        // is undeclared, are refused by the count, which a count after the scan would not be.
         let attrs = |n: usize| (0..n).map(|i| format!(" a{i}=\"\"")).collect::<String>();
         let decls = |p: &str, n: usize| {
             (0..n)
@@ -1867,6 +1924,16 @@ mod tests {
             (
                 "32 and 33 in scope",
                 format!("<p0:r{}><q0:c{}/></p0:r>", decls("p", 32), decls("q", 33)),
+                Some("More than 64 namespace declarations"),
+            ),
+            (
+                "a 65th attribute that repeats the first",
+                format!("<r{} a0=\"\"/>", attrs(64)),
+                Some("more than 64 attributes"),
+            ),
+            (
+                "32 and 33 in scope on an element of an undeclared prefix",
+                format!("<p0:r{}><u:c{}/></p0:r>", decls("p", 32), decls("q", 33)),
                 Some("More than 64 namespace declarations"),
             ),
             // The review's forms, within the size limit: a start tag of 20,000 attributes or of
@@ -1905,6 +1972,474 @@ mod tests {
         refused(
             sp().take(&format!("<samlp:Response{}/>", attrs(20_000))),
             "more than 64 attributes",
+        );
+    }
+
+    /// Bytes of owned strings in `doc`: what uppsala decoded or copied rather than sliced from
+    /// the input.
+    fn retained_bytes(doc: &Document<'_>) -> usize {
+        use std::borrow::Cow;
+        use uppsala::NodeKind;
+        // The Cow itself is the question: owned or borrowed.
+        #[allow(clippy::ptr_arg)]
+        fn owned(s: &Cow<'_, str>) -> usize {
+            match s {
+                Cow::Owned(o) => o.len(),
+                Cow::Borrowed(_) => 0,
+            }
+        }
+        fn name(q: &uppsala::QName<'_>) -> usize {
+            q.namespace_uri.as_ref().map_or(0, owned)
+                + q.prefix.as_ref().map_or(0, owned)
+                + owned(&q.local_name)
+        }
+        doc.descendants(doc.root())
+            .into_iter()
+            .map(|n| match doc.node_kind(n) {
+                Some(NodeKind::Element(e)) => {
+                    name(&e.name)
+                        + e.attributes
+                            .iter()
+                            .map(|a| name(&a.name) + owned(&a.value))
+                            .sum::<usize>()
+                        + e.namespace_declarations
+                            .iter()
+                            .map(|(p, u)| owned(p) + owned(u))
+                            .sum::<usize>()
+                }
+                Some(NodeKind::Text(t) | NodeKind::CData(t) | NodeKind::Comment(t)) => owned(t),
+                Some(NodeKind::ProcessingInstruction(pi)) => {
+                    owned(&pi.target) + pi.data.as_ref().map_or(0, owned)
+                }
+                _ => 0,
+            })
+            .sum()
+    }
+
+    /// uppsala with this proxy's other limits but no URI or retained-bytes limit.
+    fn parse_unbudgeted(xml: &str) -> Document<'_> {
+        uppsala::Parser::new()
+            .with_forbid_dtd(true)
+            .with_max_depth(MAX_DEPTH)
+            .with_max_attributes(MAX_ATTRIBUTES)
+            .with_max_namespace_bindings(MAX_NAMESPACES_IN_SCOPE)
+            .parse(xml)
+            .unwrap()
+    }
+
+    #[test]
+    fn a_namespace_uri_written_with_a_reference_is_not_copied_past_the_input() {
+        // uppsala copies a URI it decoded onto each element and attribute in its scope. The
+        // review's form, a default namespace of a reference and 128 KiB, held 258 MB from 64 KiB.
+        // Here 1,000 elements under a 16 KiB URI, then 2,000 under a 240-byte one: the length
+        // limit refuses the first, the retained-bytes limit the second.
+        let doc_of = |pad: usize, n: usize| {
+            format!(
+                "<r xmlns=\"urn:&#x61;{}\">{}</r>",
+                "a".repeat(pad),
+                "<c/>".repeat(n)
+            )
+        };
+        let long = doc_of(16 * 1024, 1000);
+        let held = retained_bytes(&parse_unbudgeted(&long));
+        assert!(held > 1000 * 16 * 1024, "{held} bytes held");
+        assert!(held > 500 * long.len(), "{held} from {}", long.len());
+        let e = parse(&long).unwrap_err();
+        assert!(e.contains("namespace URI is longer than 256 bytes"), "{e}");
+
+        let short = doc_of(240, 2000);
+        let held = retained_bytes(&parse_unbudgeted(&short));
+        assert!(held > 2000 * 240, "{held} bytes held");
+        assert!(held > 50 * short.len(), "{held} from {}", short.len());
+        let e = parse(&short).unwrap_err();
+        assert!(
+            e.contains(&format!(
+                "holds more than {} bytes of decoded strings",
+                short.len()
+            )),
+            "{e}"
+        );
+        // The same copies onto attributes of the prefix, on elements of no namespace.
+        let attrs = format!(
+            "<r xmlns:p=\"urn:&#x61;{}\">{}</r>",
+            "a".repeat(240),
+            "<c p:a=\"\"/>".repeat(1000)
+        );
+        let held = retained_bytes(&parse_unbudgeted(&attrs));
+        assert!(held > 1000 * 240, "{held} bytes held");
+        let e = parse(&attrs).unwrap_err();
+        assert!(e.contains("bytes of decoded strings"), "{e}");
+
+        for (what, xml) in [("long", long), ("short", short)] {
+            let wrapped =
+                format!("<samlp:Response xmlns:samlp=\"{NS_PROTOCOL}\">{xml}</samlp:Response>");
+            match sp().take(&wrapped) {
+                Err(SamlError::Refused(m)) if m.contains("is refused") => {}
+                other => panic!("{what}: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn identity_providers_write_short_namespaces_and_no_references_in_them() {
+        // Every fixture holds no more decoded bytes than its own length, and its longest
+        // namespace URI is far under the limit.
+        let mut longest = 0;
+        for (name, xml) in fixtures() {
+            let doc = parse(xml).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert!(retained_bytes(&doc) <= xml.len(), "{name}");
+            for n in doc.descendants(doc.root()) {
+                if let Some(e) = doc.element(n) {
+                    for (_, uri) in &e.namespace_declarations {
+                        longest = longest.max(uri.len());
+                    }
+                }
+            }
+        }
+        assert!(longest <= MAX_NAMESPACE_URI_BYTES / 2, "{longest}");
+    }
+
+    /// Every response and metadata fixture, by name.
+    fn fixtures() -> [(&'static str, &'static str); 17] {
+        [
+            ("SIGNED", SIGNED),
+            ("BOTH", BOTH),
+            ("RESPONSE_ONLY", RESPONSE_ONLY),
+            ("KEY_B", KEY_B),
+            ("ELSEWHERE", ELSEWHERE),
+            ("ADFS", ADFS),
+            ("ENTRA", ENTRA),
+            ("FULL_SHAPE", FULL_SHAPE),
+            ("KEYCLOAK", KEYCLOAK),
+            ("META", META),
+            ("ROLLOVER", ROLLOVER),
+            ("KEYCLOAK_META", KEYCLOAK_META),
+            ("META_RSA_1024", META_RSA_1024),
+            ("META_RSA_2048", META_RSA_2048),
+            ("META_RSA_8192", META_RSA_8192),
+            ("META_RSA_8200", META_RSA_8200),
+            ("META_EC_P256", META_EC_P256),
+        ]
+    }
+
+    /// The signatures of `xml` checked against `meta`'s certificates under a budget of `budget`
+    /// canonical bytes: "valid" or the reason for each, or the refusal, and the bytes the
+    /// budget gave.
+    fn verify_within(meta: &str, xml: &str, budget: usize) -> (Result<Vec<String>, String>, usize) {
+        let doc = parse(xml).unwrap();
+        let (results, used) = sp_with(&cfg(), meta).verify_signatures(&doc, budget);
+        let reasons = results
+            .map(|rs| {
+                rs.into_iter()
+                    .map(|r| match r {
+                        VerifyResult::Valid { .. } => "valid".to_owned(),
+                        VerifyResult::Invalid { reason } => reason,
+                    })
+                    .collect()
+            })
+            .map_err(|e| e.to_string());
+        (reasons, used)
+    }
+
+    /// The exclusive canonical form of `node`'s subtree less `without`'s.
+    fn exclusive(doc: &Document<'_>, node: NodeId, without: Option<NodeId>) -> Vec<u8> {
+        let mut set = bergshamra_xml::NodeSet::tree_without_comments(node, doc);
+        if let Some(cut) = without {
+            for n in doc.descendants(cut) {
+                set.remove_id(n);
+            }
+            set.remove_id(cut);
+        }
+        bergshamra_c14n::canonicalize_doc(
+            doc,
+            bergshamra_c14n::C14nMode::Exclusive,
+            Some(&set),
+            &[] as &[&str],
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn a_signature_is_canonicalized_once_whatever_the_number_of_pinned_certificates() {
+        // The budget counts the assertion without its signature and the SignedInfo, once each:
+        // one key manager holds every pinned certificate and tries each on the one digest. The
+        // response signed by the rollover's other key is the one a manager per certificate would
+        // canonicalize twice.
+        assert_eq!(sp_with(&cfg(), ROLLOVER).idp.certs.len(), 2);
+        for (what, meta, xml) in [
+            ("one certificate", META, SIGNED),
+            ("two, signed by the first", ROLLOVER, SIGNED),
+            ("two, signed by the other", ROLLOVER, KEY_B),
+        ] {
+            let doc = parse(xml).unwrap();
+            let assertion = doc
+                .descendants(doc.root())
+                .into_iter()
+                .find(|n| is(&doc, *n, NS_ASSERTION, "Assertion"))
+                .unwrap();
+            let sig = children_named(&doc, assertion, NS_DSIG, "Signature")[0];
+            let info = children_named(&doc, sig, NS_DSIG, "SignedInfo")[0];
+            let expected =
+                exclusive(&doc, assertion, Some(sig)).len() + exclusive(&doc, info, None).len();
+            let (r, used) = verify_within(meta, xml, usize::MAX);
+            assert_eq!(r, Ok(vec!["valid".to_owned()]), "{what}");
+            assert_eq!(used, expected, "{what}");
+            assert!(sp_with(&cfg(), meta).take(xml).is_ok(), "{what}");
+        }
+    }
+
+    #[test]
+    fn identity_providers_responses_canonicalize_well_inside_the_budget() {
+        // The budget's basis: the canonical bytes each response fixture's signatures produce, per
+        // byte of the response, the Keycloak capture's Response and Assertion signatures included.
+        let mut worst = 0.0f64;
+        for (name, meta, xml) in [
+            ("assertion signed", META, SIGNED),
+            ("both signed", META, BOTH),
+            ("response signed", META, RESPONSE_ONLY),
+            ("key b", ROLLOVER, KEY_B),
+            ("AD FS", META, ADFS),
+            ("Entra ID", META, ENTRA),
+            ("full shape", META, FULL_SHAPE),
+            ("Keycloak", KEYCLOAK_META, KEYCLOAK),
+        ] {
+            let (r, used) = verify_within(meta, xml, usize::MAX);
+            assert!(
+                r.as_ref().is_ok_and(|v| v.iter().all(|r| r == "valid")),
+                "{name}: {r:?}"
+            );
+            let ratio = used as f64 / xml.len() as f64;
+            eprintln!(
+                "{name}: {} bytes, {used} canonical, {ratio:.3} per byte",
+                xml.len()
+            );
+            worst = worst.max(ratio);
+        }
+        assert!(worst < 1.5, "{worst}");
+    }
+
+    #[test]
+    fn a_reference_outside_the_streaming_path_is_not_canonicalized_under_a_budget() {
+        // The transforms reversed take bergshamra's generic pipeline, which no budget bounds.
+        let reversed = signature_changed(
+            &format!(
+                "<ds:Transform Algorithm=\"{ENVELOPED}\"/><ds:Transform Algorithm=\"{EXC_C14N}\"/>"
+            ),
+            &format!(
+                "<ds:Transform Algorithm=\"{EXC_C14N}\"/><ds:Transform Algorithm=\"{ENVELOPED}\"/>"
+            ),
+        );
+        let (r, used) = verify_within(META, &reversed, usize::MAX);
+        let [reason] = &r.unwrap()[..] else {
+            panic!("one signature")
+        };
+        assert!(
+            reason.contains("outside the bounded canonicalization"),
+            "{reason}"
+        );
+        assert_eq!(used, 0);
+    }
+
+    #[test]
+    fn canonical_bytes_over_the_budget_are_refused_before_the_signature_is_checked() {
+        // The review's form: a prefix declared on the assertion with a long URI and used by
+        // thousands of its children, each of which exclusive c14n gives the declaration again.
+        // With the URI limit the review's 2.45 GB is about 45 bytes out per byte in; the budget
+        // stops it at its limit.
+        let uri = format!("urn:{}", "p".repeat(240));
+        let children = "<p:c/>".repeat(30_000);
+        let a = signed_assertion();
+        let open_end = a.find('>').unwrap();
+        let close = a.rfind("</saml:Assertion>").unwrap();
+        let amplified = format!(
+            "{} xmlns:p=\"{uri}\"{}{children}{}",
+            &a[..open_end],
+            &a[open_end..close],
+            &a[close..]
+        );
+        let xml = SIGNED.replace(a, &amplified);
+        assert!(xml.len() <= MAX_RESPONSE_BYTES, "{}", xml.len());
+        let budget = c14n_budget(xml.len());
+        // Unbounded it is read through, and the digest of the changed assertion differs.
+        let (r, unbounded) = verify_within(META, &xml, usize::MAX);
+        assert!(r.is_ok(), "{r:?}");
+        assert!(unbounded > 30_000 * 240, "{unbounded}");
+        assert!(unbounded > 4 * budget, "{unbounded} against {budget}");
+        let (r, used) = verify_within(META, &xml, budget);
+        let e = r.unwrap_err();
+        assert!(e.contains("bytes canonicalized"), "{e}");
+        assert!(used <= budget, "{used} against {budget}");
+        refused(
+            sp().take(&xml),
+            &format!("longer than {budget} bytes canonicalized"),
+        );
+    }
+
+    #[test]
+    fn canonicalization_stops_at_the_node_where_its_sink_is_exhausted() {
+        // A sink that is exhausted after 1,000 bytes and counts the writes it gets after that:
+        // the node being rendered finishes, and no other node is visited.
+        struct Counting {
+            bytes: usize,
+            late_writes: usize,
+        }
+        impl bergshamra_c14n::C14nSink for Counting {
+            fn write(&mut self, bytes: &[u8]) {
+                if self.exhausted() {
+                    self.late_writes += 1;
+                }
+                self.bytes += bytes.len();
+            }
+            fn exhausted(&self) -> bool {
+                self.bytes >= 1000
+            }
+        }
+        let xml = format!("<r>{}</r>", "<c a=\"1\">t</c>".repeat(10_000));
+        let doc = parse(&xml).unwrap();
+        let mut sink = Counting {
+            bytes: 0,
+            late_writes: 0,
+        };
+        let r = bergshamra_c14n::canonicalize_doc_to(
+            &doc,
+            bergshamra_c14n::C14nMode::Exclusive,
+            None,
+            &[] as &[&str],
+            &mut sink,
+        );
+        assert!(r.is_err());
+        assert!(sink.late_writes < 10, "{} late writes", sink.late_writes);
+        // Run out on the last byte, with no node left to visit: still refused, not a short form.
+        let doc = parse("<r/>").unwrap();
+        let mut out = Vec::new();
+        let budget = C14nBudget::new("<r></r>".len() - 1);
+        let r = bergshamra_c14n::canonicalize_doc_bounded_to(
+            &doc,
+            bergshamra_c14n::C14nMode::Exclusive,
+            None,
+            &[] as &[&str],
+            &mut out,
+            &budget,
+        );
+        assert!(r.is_err(), "{:?}", String::from_utf8_lossy(&out));
+        assert_eq!(out, b"<r></r"[..]);
+    }
+
+    /// A deterministic stream of numbers for generated documents.
+    struct XorShift(u64);
+
+    impl XorShift {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n as u64) as usize
+        }
+    }
+
+    /// A document of at most `MAX_RESPONSE_BYTES`, mixing what amplifies: namespace URIs short
+    /// and long, plain and written with references; prefixes declared on one element and used
+    /// by many below it; references in values and text; deep and wide nesting. A third of the
+    /// documents use short plain URIs and few children per prefix, a third long plain URIs and
+    /// many, and a third anything.
+    fn generated(rng: &mut XorShift) -> String {
+        let mode = rng.below(3);
+        let budget = 1024 + rng.below(MAX_RESPONSE_BYTES - 8192);
+        let mut out = String::from("<r xmlns:q=\"urn:q\">");
+        // The open elements, each with the prefix it declares.
+        let mut open: Vec<(String, String)> = vec![("r".to_owned(), "q".to_owned())];
+        while out.len() < budget {
+            match rng.below(10) {
+                0 | 1 if open.len() < 40 => {
+                    let p = format!("p{}", rng.below(6));
+                    let (pad, reference) = match mode {
+                        0 => ([0, 20][rng.below(2)], false),
+                        1 => (200, false),
+                        _ => ([0, 20, 200, 300][rng.below(4)], rng.below(2) == 0),
+                    };
+                    let uri = format!(
+                        "urn:{}{}",
+                        if reference { "&#x61;" } else { "" },
+                        "u".repeat(pad)
+                    );
+                    let tag = format!("q:e{}", rng.below(3));
+                    out.push_str(&format!("<{tag} xmlns:{p}=\"{uri}\">"));
+                    open.push((tag, p));
+                }
+                2 if open.len() > 1 => {
+                    out.push_str(&format!("</{}>", open.pop().unwrap().0));
+                }
+                3..=5 => {
+                    let p = &open[rng.below(open.len())].1;
+                    let n = match mode {
+                        0 => 1 + rng.below(3),
+                        _ => 1 + rng.below(400),
+                    };
+                    for _ in 0..n {
+                        out.push_str(&format!("<{p}:c/>"));
+                    }
+                }
+                6 => out.push_str("<q:t a=\"x &amp; y\" q:b=\"&#x41;\">a &lt; b</q:t>"),
+                _ => out.push_str(&"text ".repeat(1 + rng.below(50))),
+            }
+        }
+        while let Some((tag, _)) = open.pop() {
+            out.push_str(&format!("</{tag}>"));
+        }
+        out
+    }
+
+    #[test]
+    fn generated_documents_stay_within_both_budgets_or_are_refused() {
+        // Whatever the parser keeps is at most the input's length, and every canonical byte of
+        // a document fits its budget, which never changes the bytes: the same as unbounded.
+        let mut rng = XorShift(0x5eed_5a41_c14e_b0d9);
+        let (mut kept, mut parse_refused, mut c14n_refused) = (0, 0, 0);
+        for _ in 0..48 {
+            let xml = generated(&mut rng);
+            assert!(xml.len() <= MAX_RESPONSE_BYTES, "{}", xml.len());
+            let doc = match parse(&xml) {
+                Ok(d) => d,
+                Err(_) => {
+                    parse_refused += 1;
+                    continue;
+                }
+            };
+            assert!(retained_bytes(&doc) <= xml.len());
+            let budget = C14nBudget::new(c14n_budget(xml.len()));
+            let mut out = Vec::new();
+            let r = bergshamra_c14n::canonicalize_doc_bounded_to(
+                &doc,
+                bergshamra_c14n::C14nMode::Exclusive,
+                None,
+                &[] as &[&str],
+                &mut out,
+                &budget,
+            );
+            assert!(out.len() <= budget.limit());
+            assert_eq!(budget.used(), out.len());
+            match r {
+                Ok(()) => {
+                    let whole = bergshamra_c14n::canonicalize_doc(
+                        &doc,
+                        bergshamra_c14n::C14nMode::Exclusive,
+                        None,
+                        &[] as &[&str],
+                    )
+                    .unwrap();
+                    assert_eq!(out, whole);
+                    kept += 1;
+                }
+                Err(_) => c14n_refused += 1,
+            }
+        }
+        // Each outcome happens, so neither budget is checked only where it cannot bind.
+        assert!(
+            kept > 0 && parse_refused > 0 && c14n_refused > 0,
+            "{kept} kept, {parse_refused} refused at the parse, {c14n_refused} at c14n"
         );
     }
 

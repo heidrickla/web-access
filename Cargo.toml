@@ -82,6 +82,9 @@ flate2 = { version = "1", default-features = false, features = ["rust_backend"] 
 
 [dev-dependencies]
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+# The SAML tests count canonical bytes directly.
+bergshamra-c14n = "=0.12.0"
+bergshamra-xml = "=0.12.0"
 
 # The build script compresses a multi-megabyte WASM file; optimised, a debug build does it in a moment.
 [profile.dev.build-override]

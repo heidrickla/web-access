@@ -10,7 +10,7 @@
 
 use crate::app::App;
 use crate::auth;
-use crate::saml::{FLOW_COOKIE, FLOW_SECS};
+use crate::saml::{CHECKS_AT_ONCE, CHECKS_WAITING, FLOW_COOKIE, FLOW_SECS};
 use crate::store::now;
 use crate::web::{self, ApiError, ApiResult, Shared};
 use axum::extract::{Form, State};
@@ -19,10 +19,96 @@ use axum::response::{AppendHeaders, Html, IntoResponse, Response};
 use axum::Json;
 use serde::Deserialize;
 use serde_json::json;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use tokio::sync::Semaphore;
 
 /// The activity log's name for a sign-in whose account is not known yet.
 const WHO: &str = "(single sign-on)";
+
+/// Admission to the SAML checks: `CHECKS_AT_ONCE` run, each on a blocking thread, and at most
+/// `CHECKS_WAITING` more wait for a turn. Anyone can get a flow cookie, so a check is work any
+/// sender can ask for; past the queue a response is turned away at once instead of waiting behind
+/// the sender's.
+pub struct CheckQueue {
+    permits: Arc<Semaphore>,
+    waiting: AtomicUsize,
+}
+
+/// A place in the queue, given back when its request gets a permit or is abandoned.
+struct Place<'q>(&'q AtomicUsize);
+
+impl Drop for Place<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+impl CheckQueue {
+    pub fn new() -> Self {
+        Self {
+            permits: Arc::new(Semaphore::new(CHECKS_AT_ONCE)),
+            waiting: AtomicUsize::new(0),
+        }
+    }
+
+    /// What `check` returns, run on a blocking thread once a permit is free, or `None` when
+    /// `CHECKS_WAITING` requests already wait. The permit moves to the blocking thread, so a
+    /// request abandoned during its check still holds it until the check ends.
+    pub async fn run<T: Send + 'static>(
+        &self,
+        check: impl FnOnce() -> T + Send + 'static,
+    ) -> ApiResult<Option<T>> {
+        let taken = self
+            .waiting
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |w| {
+                (w < CHECKS_WAITING).then_some(w + 1)
+            });
+        if taken.is_err() {
+            return Ok(None);
+        }
+        let place = Place(&self.waiting);
+        let permit = Arc::clone(&self.permits)
+            .acquire_owned()
+            .await
+            .map_err(ApiError::internal)?;
+        drop(place);
+        let checked = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            check()
+        })
+        .await
+        .map_err(ApiError::internal)?;
+        Ok(Some(checked))
+    }
+
+    /// Requests waiting for a permit.
+    #[cfg(test)]
+    pub fn waiting(&self) -> usize {
+        self.waiting.load(Ordering::SeqCst)
+    }
+
+    /// Permits no check holds.
+    #[cfg(test)]
+    pub fn free(&self) -> usize {
+        self.permits.available_permits()
+    }
+
+    /// Every permit, so checks wait until it is dropped.
+    #[cfg(test)]
+    pub async fn hold_all(&self) -> tokio::sync::OwnedSemaphorePermit {
+        Arc::clone(&self.permits)
+            .acquire_many_owned(CHECKS_AT_ONCE as u32)
+            .await
+            .unwrap()
+    }
+}
+
+impl Default for CheckQueue {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 pub async fn methods(State(app): State<Shared>) -> Json<serde_json::Value> {
     Json(json!({ "sso": app.saml.is_some() }))
@@ -136,25 +222,25 @@ async fn sign_in(app: &Shared, headers: &HeaderMap, response: &str) -> ApiResult
         let _shared = app.gate.read().await;
         (app.generation(), app.directory_password())
     };
-    // Anyone can get a flow cookie, so the check is work any sender can ask for: it runs on a
-    // blocking thread, a few at once, and the permit belongs to that thread so an abandoned
-    // request still holds it until its check ends.
-    let permit = Arc::clone(&app.saml_permits)
-        .acquire_owned()
-        .await
-        .map_err(ApiError::internal)?;
     let (checker, response, flow) = (
         Arc::clone(app),
         response.to_owned(),
         flow.map(str::to_owned),
     );
-    let checked = tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        let sp = checker.saml.as_ref().ok_or_else(ApiError::not_found)?;
-        Ok::<_, ApiError>(sp.accept(&response, flow.as_deref(), sp.now()))
-    })
-    .await
-    .map_err(ApiError::internal)??;
+    let queued = app
+        .saml_checks
+        .run(move || {
+            let sp = checker.saml.as_ref().ok_or_else(ApiError::not_found)?;
+            Ok::<_, ApiError>(sp.accept(&response, flow.as_deref(), sp.now()))
+        })
+        .await?;
+    let Some(checked) = queued else {
+        return Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "too many sign-ins are being checked; try again in a moment",
+        ));
+    };
+    let checked = checked?;
     let verified = match checked {
         Ok(v) => v,
         Err(e) => return Err(refuse(app, WHO, StatusCode::UNAUTHORIZED, e.to_string()).await),
@@ -218,7 +304,7 @@ async fn sign_in(app: &Shared, headers: &HeaderMap, response: &str) -> ApiResult
 
 #[cfg(test)]
 mod tests {
-    use crate::saml::{parse_instant, FLOW_COOKIE, FLOW_SECS};
+    use crate::saml::{parse_instant, CHECKS_AT_ONCE, CHECKS_WAITING, FLOW_COOKIE, FLOW_SECS};
     use crate::web::tests::{test_app, test_app_sso};
     use crate::web::{router, Shared};
     use axum::body::Body;
@@ -391,10 +477,7 @@ mod tests {
         // With every permit held a POST waits, and is answered once one is free. Without the
         // permit it would be refused at once, well inside the wait.
         let app = test_app_sso(Some(at()));
-        let held = Arc::clone(&app.saml_permits)
-            .acquire_many_owned(crate::saml::CHECKS_AT_ONCE as u32)
-            .await
-            .unwrap();
+        let held = app.saml_checks.hold_all().await;
         let waiting = send(&app, idp_post(SIGNED, None));
         tokio::pin!(waiting);
         tokio::select! {
@@ -403,6 +486,99 @@ mod tests {
         }
         drop(held);
         assert_eq!(waiting.await.status, StatusCode::UNAUTHORIZED);
+    }
+
+    /// Waits up to five seconds for `done`.
+    async fn until(what: &str, done: impl Fn() -> bool) {
+        for _ in 0..500 {
+            if done() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("{what}: not within five seconds");
+    }
+
+    #[tokio::test]
+    async fn past_the_queue_a_response_is_turned_away_at_once() {
+        // Every permit held and the queue full: the next POST is answered 503 without waiting,
+        // and the queued ones run once permits are free.
+        let app = test_app_sso(Some(at()));
+        let held = app.saml_checks.hold_all().await;
+        let queued: Vec<_> = (0..CHECKS_WAITING)
+            .map(|_| {
+                let app = Arc::clone(&app);
+                tokio::spawn(async move { app.saml_checks.run(|| ()).await.unwrap().is_some() })
+            })
+            .collect();
+        until("the queue fills", || {
+            app.saml_checks.waiting() == CHECKS_WAITING
+        })
+        .await;
+        let turned = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            send(&app, idp_post(SIGNED, None)),
+        )
+        .await
+        .expect("answered while every permit was held");
+        assert_eq!(
+            turned.status,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{}",
+            turned.body
+        );
+        assert!(turned.body.contains("too many sign-ins"), "{}", turned.body);
+        drop(held);
+        for q in queued {
+            assert!(q.await.unwrap(), "a queued check ran");
+        }
+        assert_eq!(app.saml_checks.waiting(), 0);
+    }
+
+    #[tokio::test]
+    async fn an_abandoned_wait_gives_its_place_back() {
+        let app = test_app_sso(Some(at()));
+        let _held = app.saml_checks.hold_all().await;
+        let waiter = {
+            let app = Arc::clone(&app);
+            tokio::spawn(async move { app.saml_checks.run(|| ()).await.map(|_| ()) })
+        };
+        until("the request waits", || app.saml_checks.waiting() == 1).await;
+        waiter.abort();
+        assert!(waiter.await.unwrap_err().is_cancelled());
+        assert_eq!(app.saml_checks.waiting(), 0);
+    }
+
+    #[tokio::test]
+    async fn an_abandoned_check_keeps_its_permit_until_it_ends() {
+        // The request is dropped while its check runs: the permit stays with the blocking
+        // thread, so the check still counts against the limit until it returns.
+        let app = test_app_sso(Some(at()));
+        let (entered, started) = std::sync::mpsc::channel::<()>();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let request = {
+            let app = Arc::clone(&app);
+            tokio::spawn(async move {
+                app.saml_checks
+                    .run(move || {
+                        entered.send(()).unwrap();
+                        released.recv().unwrap();
+                    })
+                    .await
+                    .map(|_| ())
+            })
+        };
+        tokio::task::spawn_blocking(move || started.recv().unwrap())
+            .await
+            .unwrap();
+        request.abort();
+        assert!(request.await.unwrap_err().is_cancelled());
+        assert_eq!(app.saml_checks.free(), CHECKS_AT_ONCE - 1);
+        release.send(()).unwrap();
+        until("the permit comes back", || {
+            app.saml_checks.free() == CHECKS_AT_ONCE
+        })
+        .await;
     }
 
     #[tokio::test]
