@@ -15,10 +15,10 @@ admins = ["jdoe"]
 # Where the database lives. Defaults to the directory holding this file.
 # data_dir = 'C:\ProgramData\web-access'
 
-# Connections served at once. A WebSocket counts until its RDP session is connected.
+# Connections served at once, 1 to 4096. A WebSocket counts until its RDP session is connected.
 # max_connections = 1024
 
-# Days the activity log keeps an entry.
+# Days the activity log keeps an entry, 1 to 1830.
 # audit_days = 400
 
 # HTTPS. PEM files: the certificate for the name users browse to followed by its chain, and its
@@ -41,7 +41,7 @@ domain = "corp.example.com"
 # The domain's NetBIOS name. A bare username binds as NETBIOS\user, which works whatever sign-in
 # name an account has, and a password accepted for an account in another domain is refused.
 netbios = "CORP"
-# Domain controllers, tried in order.
+# Domain controllers, tried in order, 1 to 8.
 urls = ["ldaps://dc1.corp.example.com", "ldaps://dc2.corp.example.com"]
 # CA that issued the domain controllers' certificates; they are checked against it alone. Omit it
 # and Windows' own certificate verification checks them, with its trusted roots, its distrust
@@ -49,15 +49,17 @@ urls = ["ldaps://dc1.corp.example.com", "ldaps://dc2.corp.example.com"]
 ca_bundle = 'C:\ProgramData\web-access\directory-ca.pem'
 # Where accounts are looked up. Derived from domain when omitted (DC=corp,DC=example,DC=com).
 # base_dn = "OU=Staff,DC=corp,DC=example,DC=com"
-# Seconds to wait for a domain controller.
+# Seconds to wait for a domain controller, 1 to 30. A sign-in takes at most 30 seconds in all,
+# shared among the controllers.
 # timeout_secs = 10
 # Wrong passwords one client address may try in five minutes before its sign-ins are refused
-# without asking the directory. 0 for no limit.
+# without asking the directory. 0 for no limit, at most 100.
 # failed_signins_per_address = 30
 # Optional read-only account. With it, the proxy checks usernames when an administrator adds them,
 # and ends the sessions of accounts disabled in the directory. Its password is set on the admin
 # Migration page or with `web-access-proxy.exe set-secret directory`, never in this file.
 # service_account = "svc-webaccess"
+# Seconds between account checks, 30 to 86400.
 # check_interval_secs = 600
 
 # Files crossing the clipboard channel, in both directions, are held on the proxy until scanned,
@@ -70,9 +72,9 @@ ca_bundle = 'C:\ProgramData\web-access\directory-ca.pem'
 # is one EICAR detection in the anti-malware product's own log.
 [scan]
 # scanner = "amsi"
-# Seconds a file waits for its verdict before the transfer is refused.
+# Seconds a file waits for its verdict before the transfer is refused, at most 3600.
 # timeout_secs = 120
-# Megabytes held for scanning at once, across every session.
+# Megabytes held for scanning at once, across every session, at most 1048576.
 # max_staged_mb = 2048
 # check_every_mins = 60
 # For the command scanner. {file} is replaced by the copy's path.
