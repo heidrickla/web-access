@@ -13,7 +13,7 @@ permissions:
 
 jobs:
   rust:
-    runs-on: ubuntu-latest
+    runs-on: rust-1.98
     env:
       CARGO_TERM_COLOR: never
       CARGO_INCREMENTAL: 0
@@ -32,20 +32,14 @@ jobs:
           grep -qxF "directory = \"$HOME/web-access-vendor\"" .cargo/config.toml
           find "$HOME/web-access-vendor" -exec touch -h -d @946684800 {} +
 
-      # rustup-init pinned by version and checked against its published digest. Every download retries:
-      # one refused connection to static.rust-lang.org failed a whole run (forge run 38, 2026-11-19).
-      - name: toolchain (pinned)
-        timeout-minutes: 15
-        shell: bash
+      # The runner image (heidrickla/forge-runner-image) carries the pinned toolchain and tools, so
+      # nothing is downloaded here; a stale image fails this step instead of running the gates.
+      - name: toolchain (runner image)
+        timeout-minutes: 5
         run: |
-          r=1.29.1
-          i="$RUNNER_TEMP/rustup-init"
-          curl --retry 5 --retry-all-errors --retry-delay 5 --connect-timeout 20 --proto '=https' --tlsv1.2 -sSf -o "$i" "https://static.rust-lang.org/rustup/archive/$r/x86_64-unknown-linux-gnu/rustup-init"
-          echo "dda7234360b7f578ca8b0ddcb80145646fa61a67c1720a5abc7051b35c9fcb71  $i" | sha256sum -c -
-          chmod +x "$i"
-          "$i" -y --profile minimal --default-toolchain 1.98.1 --component clippy,rustfmt
-          "$HOME/.cargo/bin/rustc" --version | grep -F ' 1.98.1 '
-          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          rustc --version | grep -F ' 1.98.1 '
+          cargo deny --version | grep -F ' 0.20.2'
+          cargo nextest --version | grep -F ' 0.9.146'
 
       # target, kept between runs keyed on the toolchain, Cargo.lock and the cargo config, which names
       # the vendored sources' path. rust-cache drops the builds of crates inside the workspace.
@@ -54,26 +48,6 @@ jobs:
         with:
           path: target
           key: ${{ runner.os }}-target-1.98.1-${{ hashFiles('Cargo.lock', '.cargo/config.toml') }}
-
-      # A release binary checked against its published digest, not a build on every push.
-      - name: cargo-deny (pinned)
-        timeout-minutes: 15
-        run: |
-          v=0.20.2
-          d=cargo-deny-$v-x86_64-unknown-linux-musl
-          curl --retry 5 --retry-all-errors --retry-delay 5 --connect-timeout 20 -sSfL -o "$d.tar.gz" "https://github.com/EmbarkStudios/cargo-deny/releases/download/$v/$d.tar.gz"
-          echo "9f12ed4c49936e09b48bf862b595cde2fe64fcbd9d74dfacac6131ca824c8d5f  $d.tar.gz" | sha256sum -c -
-          tar -xzf "$d.tar.gz" --strip-components=1 -C "$HOME/.cargo/bin" "$d/cargo-deny"
-
-      - name: cargo-nextest (pinned)
-        timeout-minutes: 15
-        run: |
-          n=cargo-nextest-0.9.146-x86_64-unknown-linux-musl.tar.gz
-          curl --retry 5 --retry-all-errors --retry-delay 5 --connect-timeout 20 -sSfL -o "$n" "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.146/$n"
-          echo "b64617e8640624e8f9ba99819e37d7971154e97836d7ae4774fed4715501a6aa  $n" | sha256sum -c -
-          mkdir -p "$RUNNER_TEMP/nextest" && tar -xzf "$n" -C "$RUNNER_TEMP/nextest"
-          install -m 755 "$(find "$RUNNER_TEMP/nextest" -type f -name cargo-nextest)" "$HOME/.cargo/bin/"
-          cargo nextest --version
 
       - name: format
         timeout-minutes: 15
