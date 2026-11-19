@@ -271,13 +271,17 @@ async fn a_never_reading_client_on_a_normal_route_is_cut_over_https() {
     watchdog(never_reading_on_a_normal_route(true)).await;
 }
 
-/// One slot at `pace`, with a lease longer than any test, so only the floor could end it.
-fn steady(pace: Pace) -> Limits {
+/// One slot with a lease longer than any test, so the lease cannot be what ends a connection.
+fn unleased() -> Limits {
     Limits {
-        pace,
         anonymous_lease: WATCHDOG,
         ..limits(1)
     }
+}
+
+/// One slot at `pace`, unleased, so only the floor could end it.
+fn steady(pace: Pace) -> Limits {
+    Limits { pace, ..unleased() }
 }
 
 /// The success control on the same path: a client reading well above the floor keeps its
@@ -638,7 +642,7 @@ async fn released(p: &Proxy, what: &str) {
 }
 
 async fn silent_head(https: bool) {
-    let p = start(https, limits(1)).await;
+    let p = start(https, unleased()).await;
     let mut c = open(&p, None).await.unwrap();
     let took = closed_within(&mut c, HEAD + SLACK).await;
     println!("silent head, https {https}: closed after {took:?}");
@@ -660,7 +664,7 @@ async fn a_silent_head_is_cut_at_the_head_deadline_over_https() {
 #[tokio::test]
 async fn a_slow_head_is_cut_at_the_head_deadline() {
     watchdog(async {
-        let p = start(false, limits(1)).await;
+        let p = start(false, unleased()).await;
         let c = open(&p, None).await.unwrap();
         let (mut rx, mut tx) = tokio::io::split(c);
         let trickle = tokio::spawn(async move {
@@ -688,7 +692,7 @@ async fn a_slow_head_is_cut_at_the_head_deadline() {
 #[tokio::test]
 async fn a_kept_alive_connection_that_sends_nothing_is_cut_at_the_head_deadline() {
     watchdog(async {
-        let p = start(false, limits(1)).await;
+        let p = start(false, unleased()).await;
         let mut c = open(&p, None).await.unwrap();
         c.write_all(get("/theme.js", false).as_bytes())
             .await
