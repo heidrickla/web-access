@@ -3,8 +3,9 @@
 
 use crate::app::App;
 use crate::config::Config;
+use crate::pace::{Pace, Paced, Watch};
 use crate::store::now;
-use crate::web::{ConnectionPermit, Peer};
+use crate::web::{ConnectionPermit, Peer, SignedIn};
 
 use axum::Router;
 use hyper_util::rt::{TokioIo, TokioTimer};
@@ -79,6 +80,7 @@ pub async fn run(
         )
         .into());
     }
+    check_descriptors(cfg.max_connections)?;
     let listen = cfg.listen.clone();
     let certificate = match &cfg.https {
         Some(h) => Some(crate::https::Certificate::open(h)?),
@@ -110,10 +112,7 @@ pub async fn run(
         tokio::spawn(scan_checks(Arc::clone(&app), scan));
     }
 
-    let limits = Limits {
-        max_connections: app.cfg.max_connections,
-        tls_handshake: TLS_HANDSHAKE,
-    };
+    let limits = Limits::new(app.cfg.max_connections);
     let router = crate::web::router(Arc::clone(&app));
     let listener = tokio::net::TcpListener::bind(&listen)
         .await
@@ -147,13 +146,57 @@ fn serving_lock(data_dir: &std::path::Path) -> Result<std::fs::File, Box<dyn std
 /// A client that has not finished its TLS handshake by now is dropped.
 pub const TLS_HANDSHAKE: Duration = Duration::from_secs(10);
 
-#[derive(Debug, Clone, Copy)]
+/// A request head must arrive whole within this, or the connection is closed. Hyper starts the
+/// timer when it begins reading a head, which on a kept-alive connection is as soon as the previous
+/// response is written, so it is also the longest a connection waits idle between requests.
+pub const HEAD_DEADLINE: Duration = Duration::from_secs(10);
+
+/// The longest a connection is served before a request on it shows a live sign-in: a handshake, a
+/// head, one request's own deadline and one write window, 150 s. Progress does not renew it.
+pub const ANONYMOUS_LEASE: Duration = Duration::from_secs(
+    TLS_HANDSHAKE.as_secs()
+        + HEAD_DEADLINE.as_secs()
+        + crate::web::REQUEST_DEADLINE.as_secs()
+        + crate::pace::WRITE_WINDOW.as_secs(),
+);
+
+/// Each accepted socket's kernel send buffer, set rather than left to autotuning: the most the
+/// kernel queues for a client that does not read (Linux reserves twice the figure set), and about
+/// 20 Mbit/s to a client 100 ms away.
+pub const SOCKET_SEND_BUFFER_BYTES: usize = 256 * 1024;
+
+#[derive(Debug, Clone)]
 pub struct Limits {
     /// Connections served at once, each from accept until its request cycle ends or, for a
     /// WebSocket, until its RDP session is established. A connection over the limit is closed on
     /// accept.
     pub max_connections: usize,
     pub tls_handshake: Duration,
+    /// `HEAD_DEADLINE`.
+    pub head: Duration,
+    /// `ANONYMOUS_LEASE`.
+    pub anonymous_lease: Duration,
+    /// The write floor and the close's deadline, `Pace::STANDARD`.
+    pub pace: Pace,
+    /// `SOCKET_SEND_BUFFER_BYTES`.
+    pub send_buffer: usize,
+    /// Counters a test reads; none in service.
+    pub watch: Option<Arc<Watch>>,
+}
+
+impl Limits {
+    /// The service's limits, with `max_connections` from the config.
+    pub fn new(max_connections: usize) -> Self {
+        Self {
+            max_connections,
+            tls_handshake: TLS_HANDSHAKE,
+            head: HEAD_DEADLINE,
+            anonymous_lease: ANONYMOUS_LEASE,
+            pace: Pace::STANDARD,
+            send_buffer: SOCKET_SEND_BUFFER_BYTES,
+            watch: None,
+        }
+    }
 }
 
 /// How long the accept loop waits after accept fails, 100 ms.
@@ -167,6 +210,9 @@ pub async fn accept_loop(
     shutdown: impl Future<Output = ()>,
 ) {
     let permits = Arc::new(tokio::sync::Semaphore::new(limits.max_connections));
+    if let Some(w) = &limits.watch {
+        w.set_slots(Arc::clone(&permits), limits.max_connections);
+    }
     let failures = Arc::new(crate::https::HandshakeLog::default());
     // A flood of connections over the limit, or of accept errors, is one line a minute each.
     let over_limit = crate::https::HandshakeLog::default();
@@ -200,31 +246,82 @@ pub async fn accept_loop(
                     drop(stream);
                     continue;
                 };
-                crate::proxy::tune(&stream);
-                let router = router.clone();
+                tune_accepted(&stream, limits.send_buffer);
+                let leased_until = tokio::time::Instant::now() + limits.anonymous_lease;
+                let accepted = Accepted {
+                    peer,
+                    // Held for the HTTP cycle; a WebSocket upgrade takes it over.
+                    slot: ConnectionPermit::new(permit),
+                    router: router.clone(),
+                    limits: limits.clone(),
+                    leased_until,
+                };
                 let acceptor = acceptor.clone();
                 let failures = Arc::clone(&failures);
                 tokio::spawn(async move {
-                    // Held for the HTTP cycle; a WebSocket upgrade takes it over.
-                    let slot = ConnectionPermit::new(permit);
-                    match acceptor {
-                        Some(acceptor) => {
-                            match tokio::time::timeout(limits.tls_handshake, acceptor.accept(stream)).await {
-                                Ok(Ok(tls)) => serve(tls, peer, slot, router).await,
-                                // A browser that does not trust the certificate fails here, so this
-                                // is worth seeing, but a scanner can produce a stream of them.
-                                Ok(Err(e)) => match failures.admit(std::time::Instant::now()) {
-                                    Some(skipped) => info!(%peer, error = %e, earlier_unlogged = skipped, "TLS handshake failed"),
-                                    None => debug!(%peer, error = %e, "TLS handshake failed"),
-                                },
-                                Err(_) => debug!(%peer, "TLS handshake timed out"),
-                            }
-                        }
-                        None => serve(stream, peer, slot, router).await,
+                    let slot = accepted.slot.clone();
+                    let watch = accepted.limits.watch.clone();
+                    connection(stream, acceptor, accepted, &failures).await;
+                    // Given back here at the latest, before the end is counted.
+                    drop(slot.take());
+                    if let Some(w) = watch {
+                        w.connection_ended();
                     }
                 });
             }
         }
+    }
+}
+
+/// The socket options every accepted connection gets: no-delay and keepalive as both relay legs
+/// have, and a send buffer of `send_buffer` bytes.
+pub fn tune_accepted(stream: &tokio::net::TcpStream, send_buffer: usize) {
+    crate::proxy::tune(stream);
+    if let Err(e) = socket2::SockRef::from(stream).set_send_buffer_size(send_buffer) {
+        debug!(error = %e, "could not set the send buffer");
+    }
+}
+
+/// One accepted connection's place, router, limits and lease.
+struct Accepted {
+    peer: SocketAddr,
+    slot: ConnectionPermit,
+    router: Router,
+    limits: Limits,
+    /// When an anonymous connection is closed, whatever it is doing.
+    leased_until: tokio::time::Instant,
+}
+
+/// The transport, then HTTP. The write guard sits on the TCP stream, below TLS, so every byte
+/// hyper, rustls and an upgraded relay write passes it; above TLS the close keeps its deadline.
+async fn connection(
+    stream: tokio::net::TcpStream,
+    acceptor: Option<TlsAcceptor>,
+    accepted: Accepted,
+    failures: &crate::https::HandshakeLog,
+) {
+    let peer = accepted.peer;
+    let limits = &accepted.limits;
+    let paced = Paced::new(stream, limits.pace, limits.watch.clone());
+    match acceptor {
+        Some(acceptor) => {
+            match tokio::time::timeout(limits.tls_handshake, acceptor.accept(paced)).await {
+                Ok(Ok(tls)) => {
+                    let pace = limits.pace;
+                    serve(Paced::closing(tls, pace), accepted).await;
+                }
+                // A browser that does not trust the certificate fails here, so this is worth
+                // seeing, but a scanner can produce a stream of them.
+                Ok(Err(e)) => match failures.admit(std::time::Instant::now()) {
+                    Some(skipped) => {
+                        info!(%peer, error = %e, earlier_unlogged = skipped, "TLS handshake failed");
+                    }
+                    None => debug!(%peer, error = %e, "TLS handshake failed"),
+                },
+                Err(_) => debug!(%peer, "TLS handshake timed out"),
+            }
+        }
+        None => serve(paced, accepted).await,
     }
 }
 
@@ -234,26 +331,118 @@ pub async fn accept_loop(
 /// so 816 KiB, `max_connections` times over.
 pub const CONNECTION_BUFFER_BYTES: usize = 64 * 1024;
 
-/// HTTP/1.1 on one connection, with upgrades so the WebSocket can take it over.
-async fn serve<S>(stream: S, peer: SocketAddr, permit: ConnectionPermit, router: Router)
+/// HTTP/1.1 on one connection, with upgrades so the WebSocket can take it over. A connection none
+/// of whose requests has shown a live sign-in is closed at its lease; a signed-in one has none.
+async fn serve<S>(stream: S, accepted: Accepted)
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    let Accepted {
+        peer,
+        slot,
+        router,
+        limits,
+        leased_until,
+    } = accepted;
+    let signed_in = SignedIn::default();
+    let marker = signed_in.clone();
     let svc = hyper::service::service_fn(move |mut req: hyper::Request<hyper::body::Incoming>| {
         req.extensions_mut().insert(Peer(peer));
-        req.extensions_mut().insert(permit.clone());
+        req.extensions_mut().insert(slot.clone());
+        req.extensions_mut().insert(marker.clone());
         router.clone().oneshot(req.map(axum::body::Body::new))
     });
-    let result = hyper::server::conn::http1::Builder::new()
+    let connection = hyper::server::conn::http1::Builder::new()
         .timer(TokioTimer::new())
-        .header_read_timeout(Duration::from_secs(30))
+        .header_read_timeout(limits.head)
         .max_buf_size(CONNECTION_BUFFER_BYTES)
         .serve_connection(TokioIo::new(stream), svc)
-        .with_upgrades()
-        .await;
+        .with_upgrades();
+    tokio::pin!(connection);
+    let lease = tokio::time::sleep_until(leased_until);
+    tokio::pin!(lease);
+    let mut leased = true;
+    let result = loop {
+        tokio::select! {
+            r = &mut connection => break r,
+            () = &mut lease, if leased => {
+                if signed_in.is_set() {
+                    leased = false;
+                    continue;
+                }
+                debug!(%peer, "anonymous connection closed at its lease");
+                return;
+            }
+        }
+    };
     if let Err(e) = result {
         debug!(%peer, error = %e, "connection ended with an error");
     }
+}
+
+/// Descriptors the process holds besides its connections: the listener, the database and its
+/// journal, the log files and the runtime's own, with room to spare.
+#[cfg_attr(not(unix), allow(dead_code))]
+pub const FIXED_DESCRIPTORS: u64 = 64;
+
+/// The file descriptors `max_connections` needs: each connection, the one outbound connection it
+/// may hold (a domain controller for a sign-in, the RDP server while a session sets up), as many
+/// established sessions at two sockets each, and `FIXED_DESCRIPTORS`.
+#[cfg_attr(not(unix), allow(dead_code))]
+pub fn descriptors_needed(max_connections: usize) -> u64 {
+    4 * max_connections as u64 + FIXED_DESCRIPTORS
+}
+
+/// The process's descriptor limit is raised to its hard limit, and serving is refused, naming
+/// `max_connections`, when even that cannot cover what the setting needs.
+#[cfg(unix)]
+pub fn check_descriptors(max_connections: usize) -> Result<(), String> {
+    let need = descriptors_needed(max_connections);
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: getrlimit writes the limits into the struct it is given and nothing else.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } != 0 {
+        return Err(format!(
+            "reading the file descriptor limit: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    if limit.rlim_cur < need && limit.rlim_cur < limit.rlim_max {
+        let raised = libc::rlimit {
+            rlim_cur: limit.rlim_max,
+            rlim_max: limit.rlim_max,
+        };
+        // SAFETY: setrlimit reads the struct it is given; raising the soft limit to the hard one
+        // needs no privilege.
+        if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raised) } == 0 {
+            info!(
+                from = limit.rlim_cur,
+                to = raised.rlim_cur,
+                "file descriptor limit raised to its hard limit"
+            );
+            limit = raised;
+        }
+    }
+    let have = limit.rlim_cur;
+    if have < need {
+        return Err(format!(
+            "max_connections = {max_connections} needs {need} file descriptors (each connection, \
+             an outbound connection for it, as many established sessions at two each, and \
+             {FIXED_DESCRIPTORS} for the listener, database and logs), but this process may open \
+             {have} (RLIMIT_NOFILE, hard limit {}); raise the limit, for example LimitNOFILE= in \
+             the service unit, or lower max_connections",
+            limit.rlim_max
+        ));
+    }
+    Ok(())
+}
+
+/// Windows has no per-process limit on sockets: they are bounded by memory and ports.
+#[cfg(not(unix))]
+pub fn check_descriptors(_max_connections: usize) -> Result<(), String> {
+    Ok(())
 }
 
 /// How often connections are checked against the sign-in they were opened under.
@@ -728,8 +917,8 @@ mod tests {
     async fn a_silent_tls_client_is_dropped_at_the_handshake_deadline() {
         let (listener, addr) = loopback().await;
         let limits = Limits {
-            max_connections: 8,
             tls_handshake: Duration::from_millis(300),
+            ..Limits::new(8)
         };
         let router = crate::web::router(test_app());
         tokio::spawn(accept_loop(
@@ -753,8 +942,8 @@ mod tests {
     async fn connections_over_the_limit_are_closed_on_accept() {
         let (listener, addr) = loopback().await;
         let limits = Limits {
-            max_connections: 2,
             tls_handshake: Duration::from_secs(30),
+            ..Limits::new(2)
         };
         let router = crate::web::router(test_app());
         tokio::spawn(accept_loop(
@@ -786,8 +975,8 @@ mod tests {
     async fn a_connection_buffers_at_most_its_bytes() {
         let (listener, addr) = loopback().await;
         let limits = Limits {
-            max_connections: 8,
             tls_handshake: Duration::from_secs(30),
+            ..Limits::new(8)
         };
         let router = crate::web::router(test_app());
         tokio::spawn(accept_loop(
@@ -865,8 +1054,8 @@ mod tests {
         let text = logged(async {
             let (listener, addr) = loopback().await;
             let limits = Limits {
-                max_connections: 1,
                 tls_handshake: Duration::from_secs(30),
+                ..Limits::new(1)
             };
             let router = crate::web::router(test_app());
             tokio::spawn(accept_loop(
@@ -1064,8 +1253,8 @@ mod tests {
         let app = test_app();
         let (_, cookie) = signed_in(&app, "jdoe");
         let limits = Limits {
-            max_connections: 1,
             tls_handshake: Duration::from_secs(30),
+            ..Limits::new(1)
         };
         let router = crate::web::router(Arc::clone(&app));
         tokio::spawn(accept_loop(

@@ -56,6 +56,10 @@ Notable changes, newest first. Versions follow semantic versioning; the MSI and 
 - One account that cannot be looked up no longer stops the account checks for everyone else.
 - The domain controller that last answered is tried first.
 - Both legs of a relay use TCP keepalive and no-delay, so a vanished peer is found in about three minutes; writes to the server are flushed at once.
+- A connection whose client stops taking what it is sent is closed: while bytes wait for it, the client must take 16 KiB in every 10 seconds, on every page and API answer, the TLS close and both legs of a relay; a close has 10 seconds.
+- A request head must arrive within 10 seconds (30 before), and a kept-alive connection is closed after 10 idle seconds.
+- A connection none of whose requests carries a live sign-in is closed 150 seconds after it was accepted.
+- Each accepted socket's send buffer is 256 KiB instead of autotuned. On Linux the proxy raises its file descriptor limit to the hard limit and refuses to start, naming `max_connections`, when that limit is below what the setting needs.
 - A config key the proxy does not read is named in the log at start.
 - A failed TLS handshake is logged at info, at most one line a minute.
 - At most two uploaded imports are held, and unconfirmed ones are dropped after 30 minutes.

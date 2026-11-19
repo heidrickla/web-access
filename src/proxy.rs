@@ -11,6 +11,7 @@
 
 use crate::app::App;
 use crate::config::{Tls, VerifyMode};
+use crate::pace::{Pace, Paced};
 use crate::policy::{resolve, Denied, PolicyError};
 use crate::resolve::resolve_one;
 use crate::store::{now, Server, User};
@@ -560,12 +561,14 @@ impl Session<'_> {
                 SessionError::Timeout(what),
             ))
         };
-        let mut tcp = match timeout(SERVER_CONNECT, TcpStream::connect(addr)).await {
+        let tcp = match timeout(SERVER_CONNECT, TcpStream::connect(addr)).await {
             Ok(Ok(tcp)) => tcp,
             Ok(Err(e)) => return Err(Box::new((wsa_error(&e), e.into()))),
             Err(_) => return Err(timed_out("connecting to the server")),
         };
         tune(&tcp);
+        // The same write guard as the browser's leg: a server that stops reading ends the relay.
+        let mut tcp = Paced::new(tcp, Pace::STANDARD, None);
         let confirm = match timeout(SERVER_HANDSHAKE, async {
             tcp.write_all(x224).await?;
             read_tpkt(&mut tcp).await
@@ -639,8 +642,9 @@ impl Session<'_> {
 const KEEPALIVE_IDLE: Duration = Duration::from_secs(60);
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
 
-/// Both legs of a relay: an input event waits for nothing, and a peer that vanished (a laptop
-/// closed, a NAT entry dropped) is found instead of holding a connection slot for good.
+/// Both legs of a relay, and every accepted connection: an input event waits for nothing, and a
+/// peer that vanished (a laptop closed, a NAT entry dropped) is found instead of holding a
+/// connection slot for good.
 pub fn tune(stream: &TcpStream) {
     let keepalive = socket2::TcpKeepalive::new()
         .with_time(KEEPALIVE_IDLE)
@@ -654,7 +658,7 @@ pub fn tune(stream: &TcpStream) {
     }
 }
 
-type ServerTls = tokio_rustls::client::TlsStream<TcpStream>;
+type ServerTls = tokio_rustls::client::TlsStream<Paced<TcpStream>>;
 
 /// The security protocol the server's X.224 Connection Confirm selected.
 fn selected_protocol(confirm: &[u8]) -> Option<SecurityProtocol> {
@@ -772,7 +776,7 @@ where
 }
 
 /// Read one whole TPKT unit. A short read here would hand a truncated X.224 confirm to the client.
-async fn read_tpkt(stream: &mut TcpStream) -> Result<Vec<u8>, std::io::Error> {
+async fn read_tpkt<S: AsyncRead + Unpin>(stream: &mut S) -> Result<Vec<u8>, std::io::Error> {
     let mut head = [0u8; TPKT_HEADER];
     stream.read_exact(&mut head).await?;
     let length = u16::from_be_bytes([head[2], head[3]]) as usize;
@@ -829,7 +833,7 @@ pub fn tls_setup(cfg: &Tls) -> Result<TlsSetup, SessionError> {
     })
 }
 
-mod insecure {
+pub(crate) mod insecure {
     //! Kept in its own module so it is greppable and obvious in review.
     use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
     use rustls::pki_types::{CertificateDer, ServerName, UnixTime};

@@ -17,6 +17,8 @@
 mod admin;
 mod app;
 mod auth;
+#[cfg(test)]
+mod availability;
 mod bodies;
 mod config;
 mod directory;
@@ -28,6 +30,7 @@ mod live;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod logfile;
 mod migrate;
+mod pace;
 mod policy;
 mod proxy;
 mod refusals;

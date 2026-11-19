@@ -52,6 +52,21 @@ impl ConnectionPermit {
     }
 }
 
+/// Whether a request on the connection has shown a live sign-in. `CurrentUser` sets it; from then
+/// the accept loop's lease on anonymous connections no longer applies to the connection.
+#[derive(Clone, Default)]
+pub struct SignedIn(Arc<std::sync::atomic::AtomicBool>);
+
+impl SignedIn {
+    pub fn mark(&self) {
+        self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn is_set(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
 /// How long an accepted upgrade may take to hand over the connection.
 const UPGRADE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
 
@@ -265,6 +280,9 @@ impl FromRequestParts<Shared> for CurrentUser {
             .ok_or_else(|| ApiError::new(StatusCode::UNAUTHORIZED, "sign in"))?;
         let token_hash = auth::token_hash(token);
         let user = session_of(app, &token_hash)?;
+        if let Some(connection) = parts.extensions.get::<SignedIn>() {
+            connection.mark();
+        }
         Ok(Self { user, token_hash })
     }
 }
@@ -1497,7 +1515,13 @@ pub mod tests {
     }
 
     /// `extra` follows the directory section, so its first keys are the directory's.
-    fn build_app(key: [u8; 32], host: &str, top: &str, with_directory: bool, extra: &str) -> App {
+    pub(crate) fn build_app(
+        key: [u8; 32],
+        host: &str,
+        top: &str,
+        with_directory: bool,
+        extra: &str,
+    ) -> App {
         let dir =
             std::env::temp_dir().join(format!("web-access-test-{}", &auth::random_token()[..12]));
         std::fs::create_dir_all(&dir).unwrap();

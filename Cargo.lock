@@ -3539,6 +3539,7 @@ dependencies = [
  "ironrdp-rdcleanpath",
  "ironrdp-svc",
  "ldap3",
+ "libc",
  "ring",
  "rusqlite",
  "rustls",

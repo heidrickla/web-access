@@ -144,7 +144,7 @@ With `allow_local_accounts = true`, the `[directory]` section may be left out en
 | `admins` | accounts that are always administrators |
 | `data_dir` | database location; defaults to the directory holding the config |
 | `allow_local_accounts` | let local accounts sign in; default false |
-| `max_connections` | connections served at once, 1 to 4096, default 1024; a WebSocket counts until its RDP session is connected |
+| `max_connections` | connections served at once, 1 to 4096, default 1024; a WebSocket counts until its RDP session is connected. On Linux the process needs 4 x `max_connections` + 64 file descriptors: it raises its soft limit to the hard one, and refuses to start, naming the setting, when that is not enough (`LimitNOFILE=` in a systemd unit) |
 | `audit_days` | days the activity log keeps an entry, 1 to 1830, default 400 |
 | `[https]` | `cert` (PEM, the server certificate first, then its chain) and `key` (PEM, unencrypted) |
 | `[tls]` | how RDP servers' certificates are checked: `verify = "ca"` with `ca_bundle`, or `"insecure"`. No default |
