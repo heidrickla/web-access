@@ -224,8 +224,6 @@ checksum = "2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06"
 [[package]]
 name = "bergshamra-c14n"
 version = "0.12.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d83629baad10a07a47d4e450d9ebbc266ba3d0ee1fcf63aba93a14d2190af024"
 dependencies = [
  "bergshamra-core",
  "bergshamra-xml",
@@ -255,8 +253,6 @@ dependencies = [
 [[package]]
 name = "bergshamra-dsig"
 version = "0.12.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1f1919ce4ba9a6dbb63185a82b5a69defe0bec621a0e52e50bababcf7a210b6e"
 dependencies = [
  "base64 0.23.1",
  "bergshamra-c14n",
@@ -3446,8 +3442,6 @@ checksum = "8ecb6da28b8a351d773b68d5825ac39017e680750f980f3a1a85cd8dd28a47c1"
 [[package]]
 name = "uppsala"
 version = "0.12.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "95eaea4bf5a4837be1861b8c45913dd6fd33f9ae9d9fcc60716399f7ebfd2122"
 
 [[package]]
 name = "url"
@@ -3523,8 +3517,10 @@ dependencies = [
  "argon2",
  "axum",
  "base64 0.22.1",
+ "bergshamra-c14n",
  "bergshamra-dsig",
  "bergshamra-keys",
+ "bergshamra-xml",
  "flate2",
  "form_urlencoded",
  "futures-util",

@@ -156,6 +156,9 @@ pub struct Limits {
     pub tls_handshake: Duration,
 }
 
+/// How long the accept loop waits after accept fails, 100 ms.
+pub const ACCEPT_ERROR_PAUSE: Duration = Duration::from_millis(100);
+
 pub async fn accept_loop(
     listener: tokio::net::TcpListener,
     acceptor: Option<TlsAcceptor>,
@@ -165,6 +168,9 @@ pub async fn accept_loop(
 ) {
     let permits = Arc::new(tokio::sync::Semaphore::new(limits.max_connections));
     let failures = Arc::new(crate::https::HandshakeLog::default());
+    // A flood of connections over the limit, or of accept errors, is one line a minute each.
+    let over_limit = crate::https::HandshakeLog::default();
+    let accept_errors = crate::https::HandshakeLog::default();
     tokio::pin!(shutdown);
     loop {
         tokio::select! {
@@ -176,14 +182,21 @@ pub async fn accept_loop(
                 let (stream, peer) = match accepted {
                     Ok(pair) => pair,
                     Err(e) => {
-                        error!(error = %e, "accept failed");
+                        if let Some(skipped) = accept_errors.admit(std::time::Instant::now()) {
+                            error!(error = %e, earlier_unlogged = skipped, "accept failed");
+                        }
+                        // Out of file descriptors, accept fails at once until one is freed:
+                        // without a pause the loop would spin.
+                        tokio::time::sleep(ACCEPT_ERROR_PAUSE).await;
                         continue;
                     }
                 };
                 // Admission before any work is spawned: unauthenticated clients cannot hold more
                 // than the limit, whatever they send or fail to send.
                 let Ok(permit) = Arc::clone(&permits).try_acquire_owned() else {
-                    warn!(%peer, "connection limit reached; closing");
+                    if let Some(skipped) = over_limit.admit(std::time::Instant::now()) {
+                        warn!(%peer, earlier_unlogged = skipped, "connection limit reached; closing");
+                    }
                     drop(stream);
                     continue;
                 };
@@ -215,6 +228,12 @@ pub async fn accept_loop(
     }
 }
 
+/// The most hyper reads into on one connection before it refuses a request's head, 64 KiB; a body is
+/// read through the same buffer a piece at a time. The buffer grows by doubling and a read fills
+/// what it has room for, so it holds at most twice this, 128 KiB. Hyper's own default is 408 KiB,
+/// so 816 KiB, `max_connections` times over.
+pub const CONNECTION_BUFFER_BYTES: usize = 64 * 1024;
+
 /// HTTP/1.1 on one connection, with upgrades so the WebSocket can take it over.
 async fn serve<S>(stream: S, peer: SocketAddr, permit: ConnectionPermit, router: Router)
 where
@@ -228,6 +247,7 @@ where
     let result = hyper::server::conn::http1::Builder::new()
         .timer(TokioTimer::new())
         .header_read_timeout(Duration::from_secs(30))
+        .max_buf_size(CONNECTION_BUFFER_BYTES)
         .serve_connection(TokioIo::new(stream), svc)
         .with_upgrades()
         .await;
@@ -547,7 +567,7 @@ mod tests {
     use crate::web::tests::{signed_in, test_app};
     use rustls_pki_types::pem::PemObject;
     use rustls_pki_types::{CertificateDer, PrivateKeyDer};
-    use tokio::io::AsyncReadExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     fn hash_of(cookie: &str) -> Vec<u8> {
         crate::auth::token_hash(cookie.split_once('=').unwrap().1)
@@ -759,6 +779,117 @@ mod tests {
         assert!(still.is_err(), "a connection within the limit was closed");
     }
 
+    /// Hyper buffers at most twice `CONNECTION_BUFFER_BYTES` on a connection: a request whose
+    /// headers fit is answered, and one whose headers are past twice it is refused 431, where
+    /// hyper's own default would have read 408 KiB of them.
+    #[tokio::test]
+    async fn a_connection_buffers_at_most_its_bytes() {
+        let (listener, addr) = loopback().await;
+        let limits = Limits {
+            max_connections: 8,
+            tls_handshake: Duration::from_secs(30),
+        };
+        let router = crate::web::router(test_app());
+        tokio::spawn(accept_loop(
+            listener,
+            None,
+            router,
+            limits,
+            std::future::pending(),
+        ));
+        let status = |header_bytes: usize| async move {
+            let mut c = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let request = format!(
+                "GET /app.css HTTP/1.1\r\nHost: localhost\r\nX-Fill: {}\r\nConnection: close\r\n\r\n",
+                "a".repeat(header_bytes)
+            );
+            // The server may answer before it has read everything sent.
+            let _ = c.write_all(request.as_bytes()).await;
+            let mut answer = Vec::new();
+            let _ = tokio::time::timeout(Duration::from_secs(10), c.read_to_end(&mut answer)).await;
+            String::from_utf8_lossy(&answer)
+                .lines()
+                .next()
+                .unwrap_or("")
+                .to_owned()
+        };
+        let fits = status(CONNECTION_BUFFER_BYTES / 2).await;
+        let over = status(2 * CONNECTION_BUFFER_BYTES + 1024).await;
+        println!("{} bytes of headers: {fits}", CONNECTION_BUFFER_BYTES / 2);
+        println!(
+            "{} bytes of headers: {over}",
+            2 * CONNECTION_BUFFER_BYTES + 1024
+        );
+        assert!(fits.starts_with("HTTP/1.1 200"), "{fits}");
+        assert!(over.starts_with("HTTP/1.1 431"), "{over}");
+    }
+
+    /// The log lines written while `body` runs on this thread, whole.
+    async fn logged<F: Future<Output = ()>>(body: F) -> String {
+        #[derive(Clone, Default)]
+        struct Lines(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Lines {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let lines = Lines::default();
+        let writer = lines.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .finish();
+        // tracing caches whether a call site is enabled once, for every thread. With one
+        // dispatcher registered it asks the thread that first reaches the call site, which may be
+        // another test's, with no subscriber, and the answer "never" would hide this thread's
+        // lines. A second dispatcher makes it ask every registered one, this thread's included.
+        let _second = tracing::Dispatch::new(
+            tracing_subscriber::fmt()
+                .with_writer(std::io::sink)
+                .finish(),
+        );
+        let _default = tracing::subscriber::set_default(subscriber);
+        body.await;
+        let text = String::from_utf8_lossy(&lines.0.lock().unwrap()).into_owned();
+        text
+    }
+
+    /// A flood of connections over the limit is one log line a minute, carrying the count of
+    /// those it stands for, not a line each.
+    #[tokio::test]
+    async fn connections_over_the_limit_are_logged_once_a_minute() {
+        let text = logged(async {
+            let (listener, addr) = loopback().await;
+            let limits = Limits {
+                max_connections: 1,
+                tls_handshake: Duration::from_secs(30),
+            };
+            let router = crate::web::router(test_app());
+            tokio::spawn(accept_loop(
+                listener,
+                Some(test_acceptor()),
+                router,
+                limits,
+                std::future::pending(),
+            ));
+            let _held = tokio::net::TcpStream::connect(addr).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            for _ in 0..50 {
+                let mut c = tokio::net::TcpStream::connect(addr).await.unwrap();
+                let mut buf = [0u8; 1];
+                let _ = tokio::time::timeout(Duration::from_secs(2), c.read(&mut buf)).await;
+            }
+        })
+        .await;
+        let lines = text.matches("connection limit reached").count();
+        println!("50 connections over the limit: {lines} log lines");
+        assert_eq!(lines, 1, "{text}");
+    }
+
     /// A config file in a scratch data directory, as its path.
     fn scratch_config() -> String {
         let dir = std::env::temp_dir().join(format!(
@@ -929,7 +1060,6 @@ mod tests {
     /// is established or it ends.
     #[tokio::test]
     async fn a_websocket_setting_up_keeps_its_place_under_the_limit() {
-        use tokio::io::AsyncWriteExt;
         let (listener, addr) = loopback().await;
         let app = test_app();
         let (_, cookie) = signed_in(&app, "jdoe");

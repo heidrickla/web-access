@@ -63,6 +63,21 @@ pub struct Parser {
     /// DTD are rejected while the rest of the DTD is still parsed. Off by
     /// default. See [`Parser::with_forbid_entities`].
     forbid_entities: bool,
+    /// Most attributes, namespace declarations included, on one element.
+    /// Unlimited by default. See [`Parser::with_max_attributes`].
+    max_attributes: usize,
+    /// Most namespace declarations in scope at once. Unlimited by default.
+    /// See [`Parser::with_max_namespace_bindings`].
+    max_namespace_bindings: usize,
+    /// Longest namespace URI a declaration may bind, in bytes. Unlimited by
+    /// default. See [`Parser::with_max_namespace_uri_bytes`].
+    max_namespace_uri_bytes: usize,
+    /// Most bytes of owned strings the document may hold. Unlimited by
+    /// default. See [`Parser::with_max_retained_bytes`].
+    max_retained_bytes: usize,
+    /// Most nodes the document may have besides the document node.
+    /// Unlimited by default. See [`Parser::with_max_nodes`].
+    max_nodes: usize,
 }
 
 impl Parser {
@@ -75,6 +90,11 @@ impl Parser {
             max_entity_expansion: DEFAULT_MAX_ENTITY_EXPANSION,
             forbid_dtd: false,
             forbid_entities: false,
+            max_attributes: usize::MAX,
+            max_namespace_bindings: usize::MAX,
+            max_namespace_uri_bytes: usize::MAX,
+            max_retained_bytes: usize::MAX,
+            max_nodes: usize::MAX,
         }
     }
 
@@ -87,7 +107,61 @@ impl Parser {
             max_entity_expansion: DEFAULT_MAX_ENTITY_EXPANSION,
             forbid_dtd: false,
             forbid_entities: false,
+            max_attributes: usize::MAX,
+            max_namespace_bindings: usize::MAX,
+            max_namespace_uri_bytes: usize::MAX,
+            max_retained_bytes: usize::MAX,
+            max_nodes: usize::MAX,
         }
+    }
+
+    /// Refuse an element with more than `max` attributes, namespace
+    /// declarations included. Each attribute is checked against the element's
+    /// earlier ones by a scan, so without a limit one start tag costs the square
+    /// of its attribute count.
+    pub fn with_max_attributes(mut self, max: usize) -> Self {
+        self.max_attributes = max;
+        self
+    }
+
+    /// Refuse a document with more than `max` namespace declarations in scope
+    /// at once. A prefix is resolved by a scan of the declarations in scope, so
+    /// without a limit each prefixed name costs their count.
+    pub fn with_max_namespace_bindings(mut self, max: usize) -> Self {
+        self.max_namespace_bindings = max;
+        self
+    }
+
+    /// Refuse a namespace declaration whose URI, after its character and
+    /// entity references are replaced, is longer than `max` bytes. Every
+    /// element and attribute in the declaration's scope carries the URI, and
+    /// one written with a reference is a copy of it, not a slice of the input.
+    pub fn with_max_namespace_uri_bytes(mut self, max: usize) -> Self {
+        self.max_namespace_uri_bytes = max;
+        self
+    }
+
+    /// Refuse a document that holds more than `max` bytes of owned strings:
+    /// text, values and names whose references were replaced, and the copies
+    /// of such a namespace URI on each element and attribute in its scope.
+    /// Everything else in the document is a slice of the input. Checked by
+    /// [`Parser::parse`] after each token, so the document never holds more
+    /// than `max` plus one start tag.
+    pub fn with_max_retained_bytes(mut self, max: usize) -> Self {
+        self.max_retained_bytes = max;
+        self
+    }
+
+    /// Refuse a document with more than `max` nodes besides the document
+    /// node: elements, text, CDATA, comments and processing instructions.
+    /// When set, the node arena is reserved once for `max + 2` nodes (the
+    /// document node, `max`, and the one that is refused) and never grows, so
+    /// it holds exactly `(max + 2) * NODE_BYTES` bytes whatever the input's
+    /// shape. Unset, the arena is sized by an estimate from the input's length
+    /// and grows by doubling.
+    pub fn with_max_nodes(mut self, max: usize) -> Self {
+        self.max_nodes = max;
+        self
     }
 
     /// Override the maximum element-nesting depth. Returns `self` so it can
@@ -132,7 +206,12 @@ impl Parser {
             .with_max_depth(self.max_depth)
             .with_max_entity_expansion(self.max_entity_expansion)
             .with_forbid_dtd(self.forbid_dtd)
-            .with_forbid_entities(self.forbid_entities);
+            .with_forbid_entities(self.forbid_entities)
+            .with_max_attributes(self.max_attributes)
+            .with_max_namespace_bindings(self.max_namespace_bindings)
+            .with_max_namespace_uri_bytes(self.max_namespace_uri_bytes)
+            .with_max_retained_bytes(self.max_retained_bytes)
+            .with_max_nodes(self.max_nodes);
         crate::pull::build_document(input, tokenizer)
     }
 }

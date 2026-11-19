@@ -537,8 +537,9 @@ impl<'a> Clip<'a> {
                 return self.refuse_files(dir, &files, "larger than the file-size limit");
             }
         }
-        let total: u64 = sizes.iter().sum();
-        let Some(reservation) = self.ctx.staging.reserve(total) else {
+        // Sizes the sender states: a sum past u64 is more than any staging holds.
+        let total = sizes.iter().try_fold(0u64, |sum, s| sum.checked_add(*s));
+        let Some(reservation) = total.and_then(|t| self.ctx.staging.reserve(t)) else {
             return self.refuse_files(dir, &files, "too much is being scanned at once");
         };
         (self.ctx.report)(Report::Started {
@@ -1310,6 +1311,13 @@ mod tests {
         refused_with(
             &mut harness_with(None, 100, true),
             &[("a.bin", 60), ("b.bin", 60)],
+            "at once",
+        );
+        // Sizes whose sum is past u64: refused as too much, never wrapped to a small sum that
+        // would pass the staging check and then ask for buffers of the stated sizes.
+        refused_with(
+            &mut harness_with(None, 100, true),
+            &[("a.bin", usize::MAX), ("b.bin", 2)],
             "at once",
         );
     }

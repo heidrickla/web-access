@@ -180,6 +180,8 @@ enum Phase {
 struct OpenElement<'a> {
     raw_name: Cow<'a, str>,
     pushed_ns_scope: bool,
+    /// Namespace declarations on this element, counted in `namespace_bindings`.
+    declared: usize,
 }
 
 /// Shared XML tokenizer: one syntactic unit per [`Tokenizer::step`], reported
@@ -196,6 +198,15 @@ pub(crate) struct Tokenizer<'a> {
     entity_budget: usize,
     stack: Vec<OpenElement<'a>>,
     phase: Phase,
+    max_attributes: usize,
+    max_namespace_bindings: usize,
+    /// Namespace declarations on the open elements.
+    namespace_bindings: usize,
+    max_namespace_uri_bytes: usize,
+    /// Enforced by [`build_document`], which holds what is retained.
+    max_retained_bytes: usize,
+    /// Enforced by [`build_document`], which holds the nodes.
+    max_nodes: usize,
 }
 
 impl<'a> Tokenizer<'a> {
@@ -212,7 +223,38 @@ impl<'a> Tokenizer<'a> {
             entity_budget: DEFAULT_MAX_ENTITY_EXPANSION,
             stack: Vec::new(),
             phase: Phase::Start,
+            max_attributes: usize::MAX,
+            max_namespace_bindings: usize::MAX,
+            namespace_bindings: 0,
+            max_namespace_uri_bytes: usize::MAX,
+            max_retained_bytes: usize::MAX,
+            max_nodes: usize::MAX,
         }
+    }
+
+    pub(crate) fn with_max_nodes(mut self, max: usize) -> Self {
+        self.max_nodes = max;
+        self
+    }
+
+    pub(crate) fn with_max_namespace_uri_bytes(mut self, max: usize) -> Self {
+        self.max_namespace_uri_bytes = max;
+        self
+    }
+
+    pub(crate) fn with_max_retained_bytes(mut self, max: usize) -> Self {
+        self.max_retained_bytes = max;
+        self
+    }
+
+    pub(crate) fn with_max_attributes(mut self, max: usize) -> Self {
+        self.max_attributes = max;
+        self
+    }
+
+    pub(crate) fn with_max_namespace_bindings(mut self, max: usize) -> Self {
+        self.max_namespace_bindings = max;
+        self
     }
 
     pub(crate) fn with_max_depth(mut self, max_depth: u32) -> Self {
@@ -621,6 +663,28 @@ impl<'a> Tokenizer<'a> {
                 &mut self.entity_cache,
                 &mut self.entity_budget,
             )?;
+            // Before the duplicate scans below, which cover every earlier attribute.
+            if raw_attrs.len() + ns_decls.len() >= self.max_attributes {
+                return Err(XmlError::parse(
+                    format!(
+                        "An element has more than {} attributes",
+                        self.max_attributes
+                    ),
+                    self.cursor.line(),
+                    self.cursor.column(),
+                ));
+            }
+            let declares = &*attr_name == "xmlns" || attr_name.starts_with("xmlns:");
+            if declares && attr_value.len() > self.max_namespace_uri_bytes {
+                return Err(XmlError::parse(
+                    format!(
+                        "A namespace URI is longer than {} bytes",
+                        self.max_namespace_uri_bytes
+                    ),
+                    self.cursor.line(),
+                    self.cursor.column(),
+                ));
+            }
 
             if &*attr_name == "xmlns" {
                 if ns_decls.iter().any(|(p, _)| p.is_empty()) {
@@ -710,6 +774,20 @@ impl<'a> Tokenizer<'a> {
             }
         }
 
+        // Before the scope is pushed: every prefixed name is resolved by a scan of it.
+        let declared = ns_decls.len();
+        if declared > self.max_namespace_bindings - self.namespace_bindings {
+            return Err(XmlError::parse(
+                format!(
+                    "More than {} namespace declarations are in scope",
+                    self.max_namespace_bindings
+                ),
+                self.cursor.line(),
+                self.cursor.column(),
+            ));
+        }
+        self.namespace_bindings += declared;
+
         let pushed_ns_scope = self.ns_resolver.is_some() && !ns_decls.is_empty();
         if let Some(resolver) = self.ns_resolver.as_mut() {
             if pushed_ns_scope {
@@ -731,6 +809,7 @@ impl<'a> Tokenizer<'a> {
             match self.resolve_and_close_start_tag(&tag_name, raw_attrs) {
                 Ok(parts) => parts,
                 Err(err) => {
+                    self.namespace_bindings -= declared;
                     if pushed_ns_scope {
                         if let Some(resolver) = self.ns_resolver.as_mut() {
                             resolver.pop_scope();
@@ -744,6 +823,7 @@ impl<'a> Tokenizer<'a> {
 
         if self_closing {
             sink.end_element(start_pos, byte_end, depth);
+            self.namespace_bindings -= declared;
             if pushed_ns_scope {
                 if let Some(resolver) = self.ns_resolver.as_mut() {
                     resolver.pop_scope();
@@ -753,6 +833,7 @@ impl<'a> Tokenizer<'a> {
             self.stack.push(OpenElement {
                 raw_name: tag_name,
                 pushed_ns_scope,
+                declared,
             });
         }
         Ok(())
@@ -868,6 +949,7 @@ impl<'a> Tokenizer<'a> {
 
         // After the pop, the stack length equals this element's depth.
         sink.end_element(start, self.cursor.pos, self.stack.len() as u32);
+        self.namespace_bindings -= open.declared;
         if open.pushed_ns_scope {
             if let Some(resolver) = self.ns_resolver.as_mut() {
                 resolver.pop_scope();
@@ -1073,9 +1155,51 @@ impl<'a> Iterator for PullParser<'a> {
 struct DomSink<'a> {
     doc: Document<'a>,
     stack: Vec<NodeId>,
+    /// Bytes of owned strings in `doc`; the rest of it borrows the input.
+    retained: usize,
+}
+
+/// The length of `s` when it is owned rather than a slice of the input.
+#[inline]
+fn owned_len(s: &Cow<'_, str>) -> usize {
+    match s {
+        Cow::Owned(o) => o.len(),
+        Cow::Borrowed(_) => 0,
+    }
+}
+
+/// Bytes of owned strings in a name.
+#[inline]
+fn qname_owned_len(name: &QName<'_>) -> usize {
+    name.namespace_uri.as_ref().map_or(0, owned_len)
+        + name.prefix.as_ref().map_or(0, owned_len)
+        + owned_len(&name.local_name)
 }
 
 impl<'a> DomSink<'a> {
+    /// A sink whose arena holds the document node and at most `max_nodes`
+    /// more, reserved once: [`Tokenizer::step`] adds at most one node, and
+    /// [`build_document`] refuses the document after the step that passes
+    /// `max_nodes`, so the arena is exactly `max_nodes + 2` long and never
+    /// grows. Refused when the arena cannot be reserved.
+    fn with_node_limit(input: &'a str, max_nodes: usize) -> XmlResult<Self> {
+        let mut doc = Document::new();
+        doc.input = input;
+        if doc.nodes.try_reserve_exact(max_nodes.saturating_add(1)).is_err() {
+            return Err(XmlError::parse(
+                format!("Room for {max_nodes} nodes cannot be reserved"),
+                0,
+                0,
+            ));
+        }
+        let root = doc.root();
+        Ok(DomSink {
+            doc,
+            stack: vec![root],
+            retained: 0,
+        })
+    }
+
     fn new(input: &'a str) -> Self {
         let mut doc = Document::new();
         doc.input = input;
@@ -1103,6 +1227,7 @@ impl<'a> DomSink<'a> {
         DomSink {
             doc,
             stack: vec![root],
+            retained: 0,
         }
     }
 
@@ -1123,7 +1248,7 @@ impl<'a> DomSink<'a> {
     }
 
     fn finish(self, input: &'a str) -> XmlResult<Document<'a>> {
-        let DomSink { mut doc, stack } = self;
+        let DomSink { mut doc, stack, .. } = self;
         if stack.len() != 1 {
             return Err(XmlError::UnexpectedEof);
         }
@@ -1152,6 +1277,7 @@ impl<'a> TokenSink<'a> for DomSink<'a> {
 
     #[inline]
     fn doctype(&mut self, raw: Cow<'a, str>) {
+        self.retained += owned_len(&raw);
         self.doc.doctype = Some(raw);
     }
 
@@ -1165,6 +1291,13 @@ impl<'a> TokenSink<'a> for DomSink<'a> {
         _byte_end: usize,
         _depth: u32,
     ) {
+        self.retained += qname_owned_len(&name);
+        for a in &attributes {
+            self.retained += qname_owned_len(&a.name) + owned_len(&a.value);
+        }
+        for (prefix, uri) in &namespace_declarations {
+            self.retained += owned_len(prefix) + owned_len(uri);
+        }
         let parent = self.parent();
         let id = self.doc.alloc_node(
             NodeKind::Element(Element {
@@ -1191,16 +1324,19 @@ impl<'a> TokenSink<'a> for DomSink<'a> {
 
     #[inline]
     fn text(&mut self, content: Cow<'a, str>, byte_start: usize, byte_end: usize) {
+        self.retained += owned_len(&content);
         self.append_leaf(NodeKind::Text(content), byte_start, byte_end);
     }
 
     #[inline]
     fn cdata(&mut self, content: Cow<'a, str>, byte_start: usize, byte_end: usize) {
+        self.retained += owned_len(&content);
         self.append_leaf(NodeKind::CData(content), byte_start, byte_end);
     }
 
     #[inline]
     fn comment(&mut self, content: Cow<'a, str>, byte_start: usize, byte_end: usize) {
+        self.retained += owned_len(&content);
         self.append_leaf(NodeKind::Comment(content), byte_start, byte_end);
     }
 
@@ -1211,6 +1347,7 @@ impl<'a> TokenSink<'a> for DomSink<'a> {
         byte_start: usize,
         byte_end: usize,
     ) {
+        self.retained += owned_len(&pi.target) + pi.data.as_ref().map_or(0, owned_len);
         self.append_leaf(NodeKind::ProcessingInstruction(pi), byte_start, byte_end);
     }
 }
@@ -1222,8 +1359,34 @@ pub(crate) fn build_document<'a>(
     input: &'a str,
     mut tokenizer: Tokenizer<'a>,
 ) -> XmlResult<Document<'a>> {
-    let mut sink = DomSink::new(input);
-    while tokenizer.step(&mut sink)? {}
+    let mut sink = if tokenizer.max_nodes == usize::MAX {
+        DomSink::new(input)
+    } else {
+        DomSink::with_node_limit(input, tokenizer.max_nodes)?
+    };
+    while tokenizer.step(&mut sink)? {
+        // The document node is not counted.
+        if sink.doc.nodes.len() - 1 > tokenizer.max_nodes {
+            return Err(XmlError::parse(
+                format!(
+                    "The document has more than {} nodes",
+                    tokenizer.max_nodes
+                ),
+                tokenizer.cursor.line(),
+                tokenizer.cursor.column(),
+            ));
+        }
+        if sink.retained > tokenizer.max_retained_bytes {
+            return Err(XmlError::parse(
+                format!(
+                    "The document holds more than {} bytes of decoded strings",
+                    tokenizer.max_retained_bytes
+                ),
+                tokenizer.cursor.line(),
+                tokenizer.cursor.column(),
+            ));
+        }
+    }
     sink.finish(input)
 }
 

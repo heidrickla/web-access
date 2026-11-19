@@ -19,6 +19,8 @@ pub mod inclusive;
 pub mod inclusive11;
 pub mod render;
 
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
 use bergshamra_core::{algorithm, Error};
 use bergshamra_xml::NodeSet;
 use uppsala::{Document, NodeId};
@@ -49,6 +51,118 @@ pub trait C14nSink {
     fn write_byte(&mut self, byte: u8) {
         self.write(&[byte]);
     }
+
+    /// Whether the sink takes no more bytes.
+    ///
+    /// Canonicalization checks this before each node and fails once it is
+    /// true, so no further node is rendered. The default sink is never
+    /// exhausted; [`Bounded`] is once its [`C14nBudget`] is spent.
+    fn exhausted(&self) -> bool {
+        false
+    }
+}
+
+/// The canonical bytes a verification may still produce.
+///
+/// One budget is shared by every canonicalization of a verification, so the
+/// bytes rendered and hashed for a document, over all its signatures and
+/// references, stay under one limit the caller derives from the input.
+#[derive(Debug)]
+pub struct C14nBudget {
+    limit: usize,
+    remaining: AtomicUsize,
+    ran_out: AtomicBool,
+}
+
+impl C14nBudget {
+    /// A budget of `limit` canonical bytes.
+    pub fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            remaining: AtomicUsize::new(limit),
+            ran_out: AtomicBool::new(false),
+        }
+    }
+
+    /// The bytes this budget allowed when it was made.
+    pub fn limit(&self) -> usize {
+        self.limit
+    }
+
+    /// The bytes written through this budget so far.
+    pub fn used(&self) -> usize {
+        self.limit - self.remaining.load(Ordering::Relaxed)
+    }
+
+    /// Whether a write was refused for want of budget.
+    pub fn ran_out(&self) -> bool {
+        self.ran_out.load(Ordering::Relaxed)
+    }
+
+    /// Take `n` bytes, or none and return false when fewer remain.
+    fn take(&self, n: usize) -> bool {
+        let taken = self
+            .remaining
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |r| r.checked_sub(n))
+            .is_ok();
+        if !taken {
+            self.ran_out.store(true, Ordering::Relaxed);
+        }
+        taken
+    }
+}
+
+/// A sink that passes bytes on to `inner` while its budget lasts.
+///
+/// The first write the budget cannot cover is dropped, and the sink is
+/// exhausted from then on: nothing past the budget reaches `inner`.
+pub struct Bounded<'b, W: C14nSink> {
+    inner: &'b mut W,
+    budget: &'b C14nBudget,
+    exhausted: bool,
+}
+
+impl<'b, W: C14nSink> Bounded<'b, W> {
+    /// Wrap `inner` so it receives at most what `budget` has left.
+    pub fn new(inner: &'b mut W, budget: &'b C14nBudget) -> Self {
+        Self {
+            inner,
+            budget,
+            exhausted: false,
+        }
+    }
+}
+
+impl<W: C14nSink> C14nSink for Bounded<'_, W> {
+    fn reserve(&mut self, additional: usize) {
+        let left = self.budget.limit() - self.budget.used();
+        self.inner.reserve(additional.min(left));
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        if self.exhausted || !self.budget.take(bytes.len()) {
+            self.exhausted = true;
+            return;
+        }
+        self.inner.write(bytes);
+    }
+
+    fn write_byte(&mut self, byte: u8) {
+        if self.exhausted || !self.budget.take(1) {
+            self.exhausted = true;
+            return;
+        }
+        self.inner.write_byte(byte);
+    }
+
+    fn exhausted(&self) -> bool {
+        self.exhausted || self.inner.exhausted()
+    }
+}
+
+/// The error canonicalization returns once its sink is exhausted.
+pub(crate) fn exhausted_error() -> Error {
+    Error::Canonicalization("the canonical form is longer than its budget allows".into())
 }
 
 impl C14nSink for Vec<u8> {
@@ -281,6 +395,30 @@ pub fn canonicalize_doc_to<S: AsRef<str>, W: C14nSink>(
             output,
         ),
     }
+}
+
+/// Canonicalize into `output` through `budget`: as [`canonicalize_doc_to`],
+/// but an error, and nothing more written, once the canonical bytes pass what
+/// the budget has left.
+///
+/// # Errors
+///
+/// Returns errors from the selected canonicalization implementation, and
+/// [`Error::Canonicalization`] when the budget is spent.
+pub fn canonicalize_doc_bounded_to<S: AsRef<str>, W: C14nSink>(
+    doc: &Document<'_>,
+    mode: C14nMode,
+    node_set: Option<&NodeSet>,
+    inclusive_prefixes: &[S],
+    output: &mut W,
+    budget: &C14nBudget,
+) -> Result<(), Error> {
+    let mut sink = Bounded::new(output, budget);
+    let result = canonicalize_doc_to(doc, mode, node_set, inclusive_prefixes, &mut sink);
+    if sink.exhausted() {
+        return Err(exhausted_error());
+    }
+    result
 }
 
 #[cfg(test)]

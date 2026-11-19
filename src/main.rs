@@ -17,8 +17,11 @@
 mod admin;
 mod app;
 mod auth;
+mod bodies;
 mod config;
 mod directory;
+#[cfg(test)]
+mod heap;
 mod https;
 mod live;
 // Used by the Windows service; built and tested everywhere.
@@ -27,6 +30,7 @@ mod logfile;
 mod migrate;
 mod policy;
 mod proxy;
+mod refusals;
 mod resolve;
 mod saml;
 mod scan;

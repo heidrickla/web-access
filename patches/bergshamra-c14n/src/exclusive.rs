@@ -108,6 +108,10 @@ impl<'a, 'doc> ExcC14nContext<'a, 'doc> {
         rendered_ns: &mut BTreeMap<String, String>,
         inscope_ns: &mut BTreeMap<String, String>,
     ) -> Result<(), Error> {
+        // An exhausted sink takes nothing more, so no further node is rendered.
+        if output.exhausted() {
+            return Err(crate::exhausted_error());
+        }
         match self.doc.node_kind(id) {
             Some(NodeKind::Document) => {
                 for child in self.doc.children_iter(id) {

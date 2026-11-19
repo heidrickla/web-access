@@ -74,6 +74,12 @@ pub struct DsigContext {
     pub hsm_signer: Option<Box<dyn Signer>>,
     /// Optional HSM-backed verifier. When set, bypasses KeysManager for verification.
     pub hsm_verifier: Option<Box<dyn Verifier>>,
+    /// When set, every canonicalization of a verification, each `<SignedInfo>`
+    /// and each reference, writes through this one budget, and verification
+    /// fails once it is spent, before more is rendered or hashed. A reference
+    /// whose transforms the streaming path does not take is refused, since the
+    /// generic transform pipeline is not bounded. `None` by default.
+    pub c14n_budget: Option<bergshamra_c14n::C14nBudget>,
 }
 
 impl std::fmt::Debug for DsigContext {
@@ -111,6 +117,7 @@ impl std::fmt::Debug for DsigContext {
                 "hsm_verifier",
                 &self.hsm_verifier.as_ref().map(|_| "<hsm_verifier>"),
             )
+            .field("c14n_budget", &self.c14n_budget)
             .finish()
     }
 }
@@ -172,6 +179,7 @@ impl DsigContext {
             require_reference_digests: true,
             hsm_signer: None,
             hsm_verifier: None,
+            c14n_budget: None,
         }
     }
 

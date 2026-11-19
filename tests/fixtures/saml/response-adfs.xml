@@ -1,0 +1,74 @@
+<?xml version="1.0"?>
+<samlp:Response xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol" ID="_r1" Version="2.0" IssueInstant="2026-10-08T12:00:00Z" Destination="https://access.example.test/api/saml/acs" InResponseTo="_req1">
+  <Issuer xmlns="urn:oasis:names:tc:SAML:2.0:assertion">https://idp.example.test/adfs/services/trust</Issuer>
+  <samlp:Status>
+    <samlp:StatusCode Value="urn:oasis:names:tc:SAML:2.0:status:Success"/>
+  </samlp:Status>
+  <Assertion xmlns="urn:oasis:names:tc:SAML:2.0:assertion" ID="_a1" IssueInstant="2026-10-08T12:00:00Z" Version="2.0">
+    <Issuer>https://idp.example.test/adfs/services/trust</Issuer>
+    <ds:Signature xmlns:ds="http://www.w3.org/2000/09/xmldsig#">
+      <ds:SignedInfo>
+        <ds:CanonicalizationMethod Algorithm="http://www.w3.org/2001/10/xml-exc-c14n#"/>
+        <ds:SignatureMethod Algorithm="http://www.w3.org/2001/04/xmldsig-more#rsa-sha256"/>
+        <ds:Reference URI="#_a1">
+          <ds:Transforms>
+            <ds:Transform Algorithm="http://www.w3.org/2000/09/xmldsig#enveloped-signature"/>
+            <ds:Transform Algorithm="http://www.w3.org/2001/10/xml-exc-c14n#"/>
+          </ds:Transforms>
+          <ds:DigestMethod Algorithm="http://www.w3.org/2001/04/xmlenc#sha256"/>
+          <ds:DigestValue>xHMYKCBtlXkibRcpvINYDP0I+kVdM4pl3eizpA8L1nY=</ds:DigestValue>
+        </ds:Reference>
+      </ds:SignedInfo>
+      <ds:SignatureValue>WaDTWFKvwmOlSSrUk0ppiPLzpIp3upD+ZXGKssVQJt5aIDLS0wzvvGo6AHzv1qUN
+mmHKhHESsfHRY8L5bmvB1+e6SvkaK24tw8rNIs0VlC4ApB1O1WDIp5vHbvKcnHX7
+isuSzXKokAOloGk+6JXSe7wFoH0c5SEjdLy2Oo5wN7UZkJ4Pd50ryW/2u7IXbf9r
+DsZLVC6MZ4KwlnSnIMcBqJBY558k/9vUL6P9kZRk1zKp0MxWzJUpACcgd9Aqkn4f
+xtfUsyhYrgVSjencKsdXdbSMEM5rd2PjSEBR/nZ//MBNxFcDCihNEd/ivK8Z8HS8
+wjs3GR7QEcAs+M7SygB0GA==</ds:SignatureValue>
+      <KeyInfo xmlns="http://www.w3.org/2000/09/xmldsig#">
+        <X509Data>
+          <X509Certificate>MIIDLTCCAhWgAwIBAgIUFV44CpVyW+Ax1q3McveH9bEhWpkwDQYJKoZIhvcNAQEL
+BQAwJTEjMCEGA1UEAwwaaWRwLmV4YW1wbGUudGVzdCBzaWduaW5nIGEwIBcNMjYx
+MTE5MDE0OTQwWhgPMjEyNjEwMjYwMTQ5NDBaMCUxIzAhBgNVBAMMGmlkcC5leGFt
+cGxlLnRlc3Qgc2lnbmluZyBhMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKC
+AQEAuM+DQl16xeoWwasrEX1OtZSjRlTrYhYicHkvuTVtE+afNkUxi4SSJ4pEK8Oz
+OosYq/WAtguWiQC8ThmIE5hIOIvKKHHM0pYl4GkhlzeQJ8C5DnvyoBuaUCajo59Y
+T314Q24mYkYuIL39B32jiC7DRn1jzSZAD+U+7d64duOGSyFyuLiWWJRhGpGvgLFK
+DhfJcwtCRwolQxm1uhhuff7bzsuYNGBAy1n+TAPqsQQqLiZwpBwGuuNZxwDumnqF
+BUFWhE3MWC0hw2JTpT2vfUioT4UQ1MX0JJz1CnqpQay+zWzMop6pmbOKEgMDwFRk
+G+iujCIPR7vDITg1PzE1+0FGZQIDAQABo1MwUTAdBgNVHQ4EFgQUPNrmfkH0OtaA
+drp+onxwzt13bz8wHwYDVR0jBBgwFoAUPNrmfkH0OtaAdrp+onxwzt13bz8wDwYD
+VR0TAQH/BAUwAwEB/zANBgkqhkiG9w0BAQsFAAOCAQEAjKkuR66avJ3eVEPpdc9J
++4e7og9kq0xuJAtxrQAwklVcyUtxlcrta+lS0BWP/+eMovxFwv8yB50EIiJn/3rR
+NCG6dQ/ThVg4F642+6/zZI3n+G55sXnRfZRNxj4wpXbU4xu+FvcD+3ATVeF2896Y
+XAjDSloG4K9Th/zeXpprGQbP1X1UjMg7l5Lshr3ouvLAnbHkCmqZENLH0NbSrSSM
+aG60eP7gMPn01KvOQ58R464ECWIscSpGpk5Ljs7b/iLXXdxuKr4qfZOSJyBM4eZw
+IqOsNg62iA4dSIRatzQ5UyFgiE/xmwFmt3F5VdVQ5fO2PGmYi23ZNP6QLhl5b3kF
+uQ==
+</X509Certificate>
+        </X509Data>
+      </KeyInfo>
+    </ds:Signature>
+    <Subject>
+      <NameID>jdoe@corp.example.test</NameID>
+      <SubjectConfirmation Method="urn:oasis:names:tc:SAML:2.0:cm:bearer">
+        <SubjectConfirmationData InResponseTo="_req1" NotOnOrAfter="2026-10-08T12:05:00Z" Recipient="https://access.example.test/api/saml/acs"/>
+      </SubjectConfirmation>
+    </Subject>
+    <Conditions NotBefore="2026-10-08T11:59:00Z" NotOnOrAfter="2026-10-08T13:00:00Z">
+      <AudienceRestriction>
+        <Audience>https://access.example.test/api/saml/metadata</Audience>
+      </AudienceRestriction>
+    </Conditions>
+    <AttributeStatement>
+      <Attribute Name="http://schemas.microsoft.com/ws/2008/06/identity/claims/primarysid">
+        <AttributeValue>S-1-5-21-1004336348-1177238915-682003330-1105</AttributeValue>
+      </Attribute>
+    </AttributeStatement>
+    <AuthnStatement AuthnInstant="2026-10-08T12:00:00Z" SessionIndex="_a1">
+      <AuthnContext>
+        <AuthnContextClassRef>urn:oasis:names:tc:SAML:2.0:ac:classes:PasswordProtectedTransport</AuthnContextClassRef>
+      </AuthnContext>
+    </AuthnStatement>
+  </Assertion>
+</samlp:Response>

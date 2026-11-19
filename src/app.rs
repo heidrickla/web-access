@@ -49,6 +49,8 @@ pub struct App {
     generation: AtomicU64,
     /// Bounds concurrent password hashing, whatever the connection count.
     pub hash_permits: Arc<tokio::sync::Semaphore>,
+    /// Bounds the SAML responses checked at once, each on a blocking thread, and those waiting.
+    pub saml_checks: crate::sso::CheckQueue,
     /// One export at a time, so a failed export can only undo a freeze it set itself.
     pub export_lock: Arc<tokio::sync::Mutex<()>>,
     /// Notified when an export has packaged its archive, so a test can cancel it at that step.
@@ -58,6 +60,12 @@ pub struct App {
     pub throttle: crate::auth::Throttle,
     /// Failed directory sign-ins, per client address.
     pub address_throttle: crate::auth::Throttle,
+    /// Single sign-on responses refused, per client address, against the same budget.
+    pub saml_throttle: crate::auth::Throttle,
+    /// Refused sign-ins on their way to the activity log, written off the response path.
+    pub refusals: crate::refusals::RefusalLog,
+    /// Bytes of request bodies read before their sender is known, across every connection.
+    pub bodies: crate::bodies::BodyBudget,
     /// How the directory account checks last went, for the Migration tab.
     pub revocation: Mutex<RevocationHealth>,
     /// Files on the clipboard channel are scanned before they are passed on; none when off.
@@ -166,6 +174,14 @@ impl App {
             .directory
             .as_ref()
             .map_or(0, |d| d.failed_signins_per_address);
+        // Single sign-on refusals are counted whether or not a directory is configured: without
+        // one nothing can sign in, but a sender can still be refused.
+        let saml_per_address = cfg
+            .directory
+            .as_ref()
+            .map_or(crate::config::DEFAULT_FAILED_SIGNINS_PER_ADDRESS, |d| {
+                d.failed_signins_per_address
+            });
         Self {
             secure_cookies,
             host_name,
@@ -181,11 +197,15 @@ impl App {
             gate: tokio::sync::RwLock::new(()),
             generation: AtomicU64::new(0),
             hash_permits: Arc::new(tokio::sync::Semaphore::new(HASH_PERMITS)),
+            saml_checks: crate::sso::CheckQueue::new(),
             export_lock: Arc::new(tokio::sync::Mutex::new(())),
             #[cfg(test)]
             packaged: tokio::sync::Notify::new(),
             throttle: crate::auth::Throttle::default(),
-            address_throttle: crate::auth::Throttle::new(per_address),
+            address_throttle: crate::auth::Throttle::new("directory sign-ins", per_address),
+            saml_throttle: crate::auth::Throttle::new("single sign-on", saml_per_address),
+            refusals: crate::refusals::RefusalLog::new(),
+            bodies: crate::bodies::BodyBudget::new(),
             revocation: Mutex::new(RevocationHealth::default()),
             scan,
             notices: crate::scan::Notices::default(),

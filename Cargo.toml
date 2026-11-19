@@ -81,7 +81,12 @@ strip = true
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 
 [dev-dependencies]
+# The SAML body deadline is tested on a paused clock.
+tokio = { version = "1", features = ["test-util"] }
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+# The SAML tests count canonical bytes directly.
+bergshamra-c14n = "=0.12.0"
+bergshamra-xml = "=0.12.0"
 
 # The build script compresses a multi-megabyte WASM file; optimised, a debug build does it in a moment.
 [profile.dev.build-override]
@@ -91,3 +96,10 @@ opt-level = 3
 # tsp-ltv 0.6.1 on jiff instead: forge heidrickla/tsp-ltv, commit 2e4e48f (docs/architecture.md).
 [patch.crates-io]
 tsp-ltv = { path = "patches/tsp-ltv" }
+# uppsala 0.12.1 is applied from patches/uppsala, so the parser the SAML checks use can carry
+# in-repo changes (docs/architecture.md).
+uppsala = { path = "patches/uppsala" }
+# bergshamra-c14n and bergshamra-dsig 0.12.0 are applied from patches/, so canonicalization can
+# carry an output budget (docs/architecture.md).
+bergshamra-c14n = { path = "patches/bergshamra-c14n" }
+bergshamra-dsig = { path = "patches/bergshamra-dsig" }

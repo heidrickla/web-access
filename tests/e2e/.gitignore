@@ -32,3 +32,5 @@ data5/
 log5
 pid5
 idp-metadata.xml
+keycloak-response.b64
+keycloak-response.xml

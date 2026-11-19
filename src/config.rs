@@ -196,9 +196,8 @@ impl Scan {
                 return Err("an exit code cannot mean both clean and detected".into());
             }
         }
-        if self.timeout_secs == 0 || self.max_staged_mb == 0 {
-            return Err("timeout_secs and max_staged_mb must be at least 1".into());
-        }
+        within("timeout_secs", self.timeout_secs, 1..=MAX_SCAN_TIMEOUT_SECS)?;
+        within("max_staged_mb", self.max_staged_mb, 1..=MAX_STAGED_MB)?;
         if !(5..=1440).contains(&self.check_every_mins) {
             return Err("check_every_mins must be 5 to 1440".into());
         }
@@ -283,6 +282,38 @@ pub struct DirectoryConfig {
     pub failed_signins_per_address: usize,
 }
 
+impl DirectoryConfig {
+    /// The ranges and lengths of the settings a sign-in's work carries.
+    fn check(&self) -> Result<(), String> {
+        within("urls", self.urls.len(), 1..=MAX_DIRECTORY_URLS)
+            .map_err(|_| format!("urls must list 1 to {MAX_DIRECTORY_URLS} domain controllers"))?;
+        within(
+            "timeout_secs",
+            self.timeout_secs,
+            1..=crate::directory::CALL_BUDGET.as_secs(),
+        )?;
+        within(
+            "check_interval_secs",
+            self.check_interval_secs,
+            CHECK_INTERVAL_SECS,
+        )?;
+        for url in &self.urls {
+            at_most("each of urls", url, SETTING_MAX_BYTES)?;
+        }
+        at_most("domain", &self.domain, SETTING_MAX_BYTES)?;
+        for (name, value) in [
+            ("netbios", &self.netbios),
+            ("base_dn", &self.base_dn),
+            ("service_account", &self.service_account),
+        ] {
+            if let Some(value) = value {
+                at_most(name, value, SETTING_MAX_BYTES)?;
+            }
+        }
+        Ok(())
+    }
+}
+
 /// The site's SAML 2.0 identity provider.
 #[derive(Debug, Deserialize, Clone)]
 pub struct SamlConfig {
@@ -336,6 +367,16 @@ impl SamlConfig {
         if self.clock_skew_secs > 300 {
             return Err("clock_skew_secs must be at most 300".into());
         }
+        // The addresses made from `url` are settings too, held to the same length.
+        at_most(
+            "url",
+            &self.url,
+            SETTING_MAX_BYTES - "/api/saml/metadata".len(),
+        )?;
+        if let Some(id) = &self.entity_id {
+            at_most("entity_id", id, SETTING_MAX_BYTES)?;
+        }
+        at_most("sid_attribute", &self.sid_attribute, SETTING_MAX_BYTES)?;
         Ok(())
     }
 }
@@ -348,8 +389,11 @@ fn default_clock_skew() -> u64 {
     180
 }
 
+/// Seconds each directory step (connect, bind, search) may take when `timeout_secs` is not set.
+pub const DEFAULT_DIRECTORY_TIMEOUT_SECS: u64 = 10;
+
 fn default_timeout() -> u64 {
-    10
+    DEFAULT_DIRECTORY_TIMEOUT_SECS
 }
 
 fn default_max_connections() -> usize {
@@ -360,8 +404,12 @@ fn default_check_interval() -> u64 {
     600
 }
 
+/// Wrong passwords, and refused single sign-on responses, one client address may send in
+/// `auth::THROTTLE_WINDOW` when `failed_signins_per_address` is not set.
+pub const DEFAULT_FAILED_SIGNINS_PER_ADDRESS: usize = 30;
+
 fn default_failed_signins_per_address() -> usize {
-    30
+    DEFAULT_FAILED_SIGNINS_PER_ADDRESS
 }
 
 fn default_audit_days() -> u32 {
@@ -378,6 +426,60 @@ pub struct Target {
 
 fn default_port() -> u16 {
     3389
+}
+
+/// The longest a setting that a request's work carries may be, 256 bytes: the directory's names
+/// and controllers, and the single sign-on addresses and attribute, which a refusal can quote
+/// (`saml::REFUSAL_MAX_BYTES` counts one).
+pub const SETTING_MAX_BYTES: usize = 256;
+
+/// The most connections `max_connections` may admit, 4,096. `docs/bounds.md` gives what each holds.
+pub const MAX_CONNECTIONS: usize = 4096;
+
+/// The most days `audit_days` may keep, 1,830 (five years): the activity log's disk is this many
+/// days of what a day may add.
+pub const AUDIT_DAYS_MAX: u32 = 1830;
+
+/// The most domain controllers `urls` may list, 8: each is given at least an eighth of
+/// `directory::CALL_BUDGET`.
+pub const MAX_DIRECTORY_URLS: usize = 8;
+
+/// The most `max_staged_mb` may be, 1,048,576 (1 TiB), so its bytes fit in any count of them.
+pub const MAX_STAGED_MB: u64 = 1 << 20;
+
+/// The longest `scan.timeout_secs` may be, an hour.
+pub const MAX_SCAN_TIMEOUT_SECS: u64 = 3600;
+
+/// `check_interval_secs` runs from 30 seconds to a day.
+pub const CHECK_INTERVAL_SECS: std::ops::RangeInclusive<u64> = 30..=86_400;
+
+/// `name` holds a value in `range`, or the refusal says what it may be.
+fn within<T: PartialOrd + std::fmt::Display>(
+    name: &str,
+    value: T,
+    range: std::ops::RangeInclusive<T>,
+) -> Result<(), String> {
+    if range.contains(&value) {
+        Ok(())
+    } else {
+        Err(format!(
+            "{name} must be {} to {}, not {value}",
+            range.start(),
+            range.end()
+        ))
+    }
+}
+
+/// `name` is at most `most` bytes long.
+fn at_most(name: &str, value: &str, most: usize) -> Result<(), String> {
+    if value.len() <= most {
+        Ok(())
+    } else {
+        Err(format!(
+            "{name} must be at most {most} bytes, not {}",
+            value.len()
+        ))
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -398,8 +500,9 @@ pub enum ConfigError {
     DuplicateTarget(String),
     #[error("tls.verify is \"ca\" but no tls.ca_bundle was given")]
     MissingCaBundle,
-    #[error("audit_days must be at least 1")]
-    AuditDays,
+    /// A top-level setting outside what it may be.
+    #[error("{0}")]
+    Setting(String),
     #[error("scan: {0}")]
     Scan(String),
     #[error("directory: {0}")]
@@ -444,9 +547,9 @@ impl Config {
         if self.tls.verify == VerifyMode::Ca && self.tls.ca_bundle.is_none() {
             return Err(ConfigError::MissingCaBundle);
         }
-        if self.audit_days == 0 {
-            return Err(ConfigError::AuditDays);
-        }
+        within("max_connections", self.max_connections, 1..=MAX_CONNECTIONS)
+            .and_then(|()| within("audit_days", self.audit_days, 1..=AUDIT_DAYS_MAX))
+            .map_err(ConfigError::Setting)?;
         self.scan.check().map_err(ConfigError::Scan)?;
         if let Some(s) = &self.saml {
             s.check().map_err(ConfigError::Saml)?;
@@ -472,11 +575,19 @@ impl Config {
                 "domain must be a DNS domain such as corp.example.com".into(),
             ));
         }
+        if d.failed_signins_per_address > crate::auth::MAX_FAILED_SIGNINS_PER_ADDRESS {
+            return Err(ConfigError::Directory(format!(
+                "failed_signins_per_address must be 0 to {}: the sign-in throttles are sized for \
+                 at most that many attempts an address",
+                crate::auth::MAX_FAILED_SIGNINS_PER_ADDRESS
+            )));
+        }
         if d.urls.is_empty() {
             return Err(ConfigError::Directory(
                 "urls lists no domain controller".into(),
             ));
         }
+        d.check().map_err(ConfigError::Directory)?;
         if let Some(bad) = d
             .urls
             .iter()
@@ -678,6 +789,184 @@ verify = "insecure"
             );
         }
         assert!(Config::parse("t", &(with_service + SAML + "clock_skew_secs = 300\n")).is_ok());
+    }
+
+    #[test]
+    fn the_address_budget_is_held_to_what_the_throttles_are_sized_for() {
+        let at = |n: usize| {
+            GOOD.replace(
+                "[directory]\n",
+                &format!("[directory]\nfailed_signins_per_address = {n}\n"),
+            )
+        };
+        let max = crate::auth::MAX_FAILED_SIGNINS_PER_ADDRESS;
+        assert!(Config::parse("t", &at(max)).is_ok());
+        assert!(Config::parse("t", &at(0)).is_ok());
+        match Config::parse("t", &at(max + 1)) {
+            Err(ConfigError::Directory(m)) => {
+                assert!(m.contains("failed_signins_per_address"), "{m}")
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// Every number a derivation rests on, and every setting a request's work carries, is held
+    /// to its range at load: one past it refuses to start with the setting named, and the limit
+    /// itself is accepted.
+    #[test]
+    fn a_setting_out_of_its_range_refuses_to_start_and_is_named() {
+        let long = |n: usize| "a".repeat(n);
+        let dir = |line: String| GOOD.replace("[directory]\n", &format!("[directory]\n{line}\n"));
+        let top = |line: String| GOOD.replacen("listen", &format!("{line}\nlisten"), 1);
+        let scan = |line: String| format!("{GOOD}\n[scan]\nscanner = \"off\"\n{line}\n");
+        let saml = |line: String| {
+            let text = dir("service_account = \"svc\"".into());
+            format!(
+                "{text}\n[saml]\nurl = \"https://access.example.com\"\nidp_metadata = \"idp.xml\"\n{line}\n"
+            )
+        };
+        let urls = |n: usize| {
+            let list: Vec<String> = (0..n)
+                .map(|i| format!("ldaps://dc{i}.corp.example.com"))
+                .collect();
+            GOOD.replace(
+                "urls = [\"ldaps://dc1.corp.example.com\"]",
+                &format!("urls = {list:?}"),
+            )
+        };
+        let url_of = |n: usize| {
+            let host = long(n - "ldaps://".len());
+            GOOD.replace("ldaps://dc1.corp.example.com", &format!("ldaps://{host}"))
+        };
+        let saml_url = |n: usize| format!("url = \"https://{}\"", long(n - "https://".len()));
+        let saml_url_text = |n: usize| {
+            saml(String::new()).replace("url = \"https://access.example.com\"", &saml_url(n))
+        };
+        let domain = |n: usize| {
+            let name = format!("{}.example.com", long(n - ".example.com".len()));
+            GOOD.replace(
+                "domain = \"corp.example.com\"",
+                &format!("domain = \"{name}\""),
+            )
+        };
+        let url_most = SETTING_MAX_BYTES - "/api/saml/metadata".len();
+        let cases: Vec<(&str, String, String)> = vec![
+            (
+                "max_connections",
+                top(format!("max_connections = {MAX_CONNECTIONS}")),
+                top(format!("max_connections = {}", MAX_CONNECTIONS + 1)),
+            ),
+            (
+                "max_connections",
+                top("max_connections = 1".into()),
+                top("max_connections = 0".into()),
+            ),
+            (
+                "audit_days",
+                top(format!("audit_days = {AUDIT_DAYS_MAX}")),
+                top(format!("audit_days = {}", AUDIT_DAYS_MAX + 1)),
+            ),
+            (
+                "audit_days",
+                top("audit_days = 1".into()),
+                top("audit_days = 0".into()),
+            ),
+            (
+                "timeout_secs",
+                dir("timeout_secs = 30".into()),
+                dir("timeout_secs = 31".into()),
+            ),
+            (
+                "timeout_secs",
+                dir("timeout_secs = 1".into()),
+                dir("timeout_secs = 0".into()),
+            ),
+            (
+                "check_interval_secs",
+                dir("check_interval_secs = 30".into()),
+                dir("check_interval_secs = 29".into()),
+            ),
+            (
+                "check_interval_secs",
+                dir("check_interval_secs = 86400".into()),
+                dir("check_interval_secs = 86401".into()),
+            ),
+            (
+                "urls",
+                urls(MAX_DIRECTORY_URLS),
+                urls(MAX_DIRECTORY_URLS + 1),
+            ),
+            (
+                "each of urls",
+                url_of(SETTING_MAX_BYTES),
+                url_of(SETTING_MAX_BYTES + 1),
+            ),
+            (
+                "domain",
+                domain(SETTING_MAX_BYTES),
+                domain(SETTING_MAX_BYTES + 1),
+            ),
+            (
+                "netbios",
+                dir(format!("netbios = \"{}\"", long(SETTING_MAX_BYTES))),
+                dir(format!("netbios = \"{}\"", long(SETTING_MAX_BYTES + 1))),
+            ),
+            (
+                "base_dn",
+                dir(format!("base_dn = \"{}\"", long(SETTING_MAX_BYTES))),
+                dir(format!("base_dn = \"{}\"", long(SETTING_MAX_BYTES + 1))),
+            ),
+            (
+                "service_account",
+                dir(format!("service_account = \"{}\"", long(SETTING_MAX_BYTES))),
+                dir(format!(
+                    "service_account = \"{}\"",
+                    long(SETTING_MAX_BYTES + 1)
+                )),
+            ),
+            (
+                "max_staged_mb",
+                scan(format!("max_staged_mb = {MAX_STAGED_MB}")),
+                scan(format!("max_staged_mb = {}", MAX_STAGED_MB + 1)),
+            ),
+            (
+                "timeout_secs",
+                scan(format!("timeout_secs = {MAX_SCAN_TIMEOUT_SECS}")),
+                scan(format!("timeout_secs = {}", MAX_SCAN_TIMEOUT_SECS + 1)),
+            ),
+            ("url", saml_url_text(url_most), saml_url_text(url_most + 1)),
+            (
+                "entity_id",
+                saml(format!("entity_id = \"{}\"", long(SETTING_MAX_BYTES))),
+                saml(format!("entity_id = \"{}\"", long(SETTING_MAX_BYTES + 1))),
+            ),
+            (
+                "sid_attribute",
+                saml(format!("sid_attribute = \"{}\"", long(SETTING_MAX_BYTES))),
+                saml(format!(
+                    "sid_attribute = \"{}\"",
+                    long(SETTING_MAX_BYTES + 1)
+                )),
+            ),
+        ];
+        for (name, at_limit, past) in cases {
+            if let Err(e) = Config::parse("t", &at_limit) {
+                panic!("{name} at its limit: {e}");
+            }
+            match Config::parse("t", &past) {
+                Ok(_) => panic!("{name} past its limit was accepted"),
+                Err(e) => {
+                    println!("{name}: {e}");
+                    assert!(e.to_string().contains(name), "{name}: {e}");
+                }
+            }
+        }
+        // What the limits are for: the longest single sign-on settings, made into the addresses
+        // a refusal quotes, are each within one setting's room.
+        let c = Config::parse("t", &saml_url_text(url_most)).unwrap();
+        let s = c.saml.unwrap();
+        assert!(s.acs_url().len() <= SETTING_MAX_BYTES);
+        assert_eq!(s.entity_id().len(), SETTING_MAX_BYTES);
     }
 
     #[test]
