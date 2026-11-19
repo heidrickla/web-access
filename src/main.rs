@@ -17,6 +17,7 @@
 mod admin;
 mod app;
 mod auth;
+mod bodies;
 mod config;
 mod directory;
 #[cfg(test)]

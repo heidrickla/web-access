@@ -377,7 +377,10 @@ async fn security_headers(State(app): State<Shared>, mut res: Response) -> Respo
 
 pub fn router(app: Shared) -> Router {
     Router::new()
-        .route("/api/login", post(login))
+        .route(
+            "/api/login",
+            post(login).layer(axum::extract::DefaultBodyLimit::max(LOGIN_BODY_LIMIT)),
+        )
         .route("/api/sign-in-methods", get(crate::sso::methods))
         .route("/api/saml/start", get(crate::sso::start))
         .route(SSO_POST, post(crate::sso::acs))
@@ -437,13 +440,54 @@ fn route_in(routes: &[(&str, &str)], method: &Method, path: &str) -> bool {
 }
 
 /// Largest body read before the gate is taken. The same as axum's default body limit.
-const GATED_BODY_LIMIT: usize = 2 * 1024 * 1024;
+pub const GATED_BODY_LIMIT: usize = 2 * 1024 * 1024;
+
+/// Largest password sign-in form, 8 KiB: a name of 256 bytes and a password of 1,024, every byte
+/// written as a six-byte `\u` escape (7,680), and the braces and keys around them.
+pub const LOGIN_BODY_LIMIT: usize = 8 * 1024;
+
+/// What a body read before its sender is known may bring, by route: None for a self-gated route
+/// that checks its caller before it reads, as every one but the password sign-in and the identity
+/// provider's POST does. The identity provider's POST takes its room itself, so it can answer with
+/// a page.
+fn unauthenticated_body_limit(method: &Method, path: &str) -> Option<usize> {
+    if !route_in(SELF_GATED_ROUTES, method, path) {
+        Some(GATED_BODY_LIMIT)
+    } else if method == Method::POST && path == "/api/login" {
+        Some(LOGIN_BODY_LIMIT)
+    } else {
+        None
+    }
+}
+
+/// The answer to a request whose body finds `bodies::BODIES_HELD_MAX_BYTES` taken.
+pub fn bodies_busy() -> ApiError {
+    ApiError::new(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "the proxy is reading as many requests as it holds at once; try again",
+    )
+}
 
 /// Every request runs under a shared hold of the gate, so an import or a freezing export waits for
 /// requests in flight and none straddles the swap. THE BODY IS READ FIRST: the lock queues new
 /// readers behind a waiting writer, so a client dribbling a body while holding a share would stall
-/// every request behind the import it delays.
+/// every request behind the import it delays. A body read before its sender is known first takes
+/// its room from `App::bodies` and keeps it until the response, or is answered 503 at once.
 async fn gate_requests(State(app): State<Shared>, req: Request, next: Next) -> Response {
+    let _held = match unauthenticated_body_limit(req.method(), req.uri().path()) {
+        Some(limit) => match app
+            .bodies
+            .reserve(crate::bodies::most_of(req.body(), limit))
+        {
+            Some(held) => Some(held),
+            None => {
+                let mut res = bodies_busy().into_response();
+                stamp_instance(&app, &mut res);
+                return res;
+            }
+        },
+        None => None,
+    };
     if route_in(SELF_GATED_ROUTES, req.method(), req.uri().path()) {
         let mut res = next.run(req).await;
         stamp_instance(&app, &mut res);
@@ -2065,6 +2109,101 @@ pub mod tests {
             }
             assert!(!t.take("192.0.2.7"), "{what}: past its budget");
         }
+    }
+
+    /// Senders that start a body and never finish it, its length unstated, on a gated route and
+    /// on the password sign-in: as many wait as `BODIES_HELD_MAX_BYTES` has room for at the
+    /// route's limit, the next is answered 503 at once, and the room comes back when they go.
+    #[tokio::test(start_paused = true)]
+    async fn bodies_past_their_budget_are_answered_busy_at_once() {
+        use crate::bodies::BODIES_HELD_MAX_BYTES;
+        for (what, path, limit) in [
+            ("a gated route", "/api/logout", GATED_BODY_LIMIT),
+            ("the password sign-in", "/api/login", LOGIN_BODY_LIMIT),
+        ] {
+            let app = test_app_local(true, false);
+            let request = || {
+                Request::builder()
+                    .method("POST")
+                    .uri(path)
+                    .header(header::HOST, "proxy.test")
+                    .header(header::ORIGIN, "https://proxy.test")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from_stream(futures_util::stream::pending::<
+                        Result<axum::body::Bytes, std::io::Error>,
+                    >()))
+                    .unwrap()
+            };
+            let fit = BODIES_HELD_MAX_BYTES / limit;
+            let waiting: Vec<_> = (0..fit)
+                .map(|_| tokio::spawn(router(Arc::clone(&app)).oneshot(request())))
+                .collect();
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            let held = BODIES_HELD_MAX_BYTES - app.bodies.left();
+            let next = tokio::time::timeout(
+                std::time::Duration::from_secs(1),
+                router(Arc::clone(&app)).oneshot(request()),
+            )
+            .await;
+            println!(
+                "{what}: {fit} bodies of at most {limit} wait, holding {held} of \
+                 {BODIES_HELD_MAX_BYTES} bytes; the next: {:?}",
+                next.as_ref().map(|r| r.as_ref().map(|r| r.status()))
+            );
+            let next = next.unwrap_or_else(|_| panic!("{what}: the next is not answered at once"));
+            assert_eq!(
+                next.unwrap().status(),
+                StatusCode::SERVICE_UNAVAILABLE,
+                "{what}"
+            );
+            assert_eq!(held, fit * limit, "{what}");
+            for w in &waiting {
+                assert!(
+                    !w.is_finished(),
+                    "{what}: a body within the budget was answered"
+                );
+                w.abort();
+            }
+            for w in waiting {
+                let _ = w.await;
+            }
+            assert_eq!(app.bodies.left(), BODIES_HELD_MAX_BYTES, "{what}");
+        }
+    }
+
+    /// A password sign-in form past `LOGIN_BODY_LIMIT` is refused unread.
+    #[tokio::test]
+    async fn a_sign_in_form_past_its_limit_is_refused() {
+        let app = test_app_local(true, false);
+        let form = |password: String| {
+            Request::builder()
+                .method("POST")
+                .uri("/api/login")
+                .header(header::HOST, "proxy.test")
+                .header(header::ORIGIN, "https://proxy.test")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({"username": "nobody", "password": password}).to_string(),
+                ))
+                .unwrap()
+        };
+        // The largest form that passes the limit: every byte of the longest password escaped.
+        let escaped = form("\u{1}".repeat(1024));
+        let size = crate::bodies::most_of(escaped.body(), usize::MAX);
+        assert!(size <= LOGIN_BODY_LIMIT, "{size}");
+        let res = router(Arc::clone(&app)).oneshot(escaped).await.unwrap();
+        println!("a form of {size} bytes: {}", res.status());
+        assert_ne!(res.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        let res = router(Arc::clone(&app))
+            .oneshot(form("a".repeat(LOGIN_BODY_LIMIT)))
+            .await
+            .unwrap();
+        println!(
+            "a form of {} bytes: {}",
+            LOGIN_BODY_LIMIT + 40,
+            res.status()
+        );
+        assert_eq!(res.status(), StatusCode::PAYLOAD_TOO_LARGE);
     }
 
     /// A flood of refused sign-ins writes at most the hour's budget of rows to the activity log,

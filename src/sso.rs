@@ -55,8 +55,9 @@ pub const ACS_BODY_DEADLINE: Duration =
 /// The longest the assertion consumer works on one POST, 110 seconds. It holds the body
 /// (`ACS_BODY_DEADLINE`, 67 s), a wait behind `CHECKS_WAITING` others and the check (16 checks two
 /// at a time at the most measured, 23.75 ms, under a second), and one directory lookup after the
-/// response is spent (connect, bind and search, each `DEFAULT_DIRECTORY_TIMEOUT_SECS`, 30 s): 98
-/// seconds, under this. It is under `web::REQUEST_DEADLINE`, 120 s, so the outer deadline never
+/// response is spent (connect across every domain controller, bind and search, together within
+/// `directory::CALL_BUDGET`, 30 s, whatever `timeout_secs` and `urls` say): 98 seconds, under
+/// this. It is under `web::REQUEST_DEADLINE`, 120 s, so the outer deadline never
 /// answers this route: nothing `acs` does once its own deadline passes waits, and a tokio timeout
 /// polls what it wraps before its own clock, so even when both have passed at one poll, the outer
 /// one gets `acs`'s answer.
@@ -278,6 +279,22 @@ fn response_in(form: &[u8]) -> Result<std::ops::Range<usize>, Stop> {
     })
 }
 
+/// The Content-Length the POST states.
+fn declared_length(headers: &HeaderMap) -> Option<usize> {
+    headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<usize>().ok())
+}
+
+/// The buffer the form is read into, and the room `acs` takes for it from `App::bodies`: the
+/// Content-Length, or else `ACS_BODY_LIMIT`, and never more than the body can bring.
+fn form_room(headers: &HeaderMap, body: &axum::body::Body) -> usize {
+    declared_length(headers)
+        .unwrap_or(ACS_BODY_LIMIT)
+        .min(crate::bodies::most_of(body, ACS_BODY_LIMIT))
+}
+
 /// The SAMLResponse of the POST's form, read within `ACS_BODY_LIMIT` and `ACS_BODY_DEADLINE`
 /// into one buffer and decoded where it lies, so the read holds at most `acs_read_held` and what
 /// waits for the check is that buffer, cut to the value.
@@ -299,14 +316,10 @@ async fn read_form(headers: &HeaderMap, request: Request) -> Result<String, Stop
             "the identity provider's response is too large",
         ))
     };
-    let length = headers
-        .get(header::CONTENT_LENGTH)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.parse::<usize>().ok());
-    if length.is_some_and(|n| n > ACS_BODY_LIMIT) {
+    if declared_length(headers).is_some_and(|n| n > ACS_BODY_LIMIT) {
         return Err(too_large());
     }
-    let room = length.unwrap_or(ACS_BODY_LIMIT);
+    let room = form_room(headers, request.body());
     let mut buffer = Vec::with_capacity(room);
     let read = tokio::time::timeout(ACS_BODY_DEADLINE, async {
         let mut body = request.into_body().into_data_stream();
@@ -439,8 +452,13 @@ pub async fn acs(
     let client = web::client_key(peer.map(|p| p.0 .0));
     let attempt = Arc::new(Attempt::default());
     let work = async {
+        // The form's room is taken before a byte is read and goes with the form to its check.
+        let held = app
+            .bodies
+            .reserve(form_room(&headers, request.body()))
+            .ok_or_else(|| Stop::Transient(web::bodies_busy()))?;
         let response = read_form(&headers, request).await?;
-        sign_in(&app, &headers, &client, response, &attempt).await
+        sign_in(&app, &headers, &client, (response, held), &attempt).await
     };
     let outcome = match tokio::time::timeout(ACS_DEADLINE, work).await {
         Ok(outcome) => outcome,
@@ -492,12 +510,13 @@ fn html_escape(s: &str) -> String {
 }
 
 /// The session cookie for the account the identity provider vouched for. `response` moves to the
-/// check, so a waiting request holds the one buffer `read_form` made.
+/// check with its room in `App::bodies`, so a waiting request holds the one buffer `read_form`
+/// made, and both go when the check ends.
 async fn sign_in(
     app: &Shared,
     headers: &HeaderMap,
     client: &str,
-    response: String,
+    (response, held): (String, tokio::sync::OwnedSemaphorePermit),
     attempt: &Arc<Attempt>,
 ) -> Result<String, Stop> {
     use Stop::{Terminal, Transient};
@@ -551,6 +570,7 @@ async fn sign_in(
                 .as_ref()
                 .ok_or_else(|| Terminal(ApiError::not_found()))?;
             let result = sp.accept_if(&response, flow.as_deref(), sp.now(), &|| attempt_.spend());
+            drop((response, held));
             counted.refused = matches!(result, Err(SamlError::Refused(_)));
             drop(counted);
             result.map_err(|e| match e {
@@ -1131,6 +1151,57 @@ mod tests {
         assert!(took < super::ACS_BODY_DEADLINE, "{took:?}");
     }
 
+    /// Identity provider POSTs that start their form and never finish it: as many wait as
+    /// `BODIES_HELD_MAX_BYTES` has room for at `ACS_BODY_LIMIT`, and the next is answered 503 at
+    /// once with a page, its flow cookie kept for a retry.
+    #[tokio::test(start_paused = true)]
+    async fn forms_past_the_body_budget_are_answered_busy_at_once() {
+        use crate::bodies::BODIES_HELD_MAX_BYTES;
+        let app = test_app_sso(Some(at()));
+        let flow = app
+            .saml
+            .as_ref()
+            .unwrap()
+            .flow_for("_req1", at() + FLOW_SECS);
+        let stalled = || {
+            let mut r = trickled(String::new(), 1, &flow);
+            *r.body_mut() = Body::from_stream(futures_util::stream::pending::<
+                Result<axum::body::Bytes, std::io::Error>,
+            >());
+            r
+        };
+        let fit = BODIES_HELD_MAX_BYTES / super::ACS_BODY_LIMIT;
+        let waiting: Vec<_> = (0..fit)
+            .map(|_| tokio::spawn(router(Arc::clone(&app)).oneshot(stalled())))
+            .collect();
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        let held = BODIES_HELD_MAX_BYTES - app.bodies.left();
+        let next =
+            tokio::time::timeout(std::time::Duration::from_secs(1), send(&app, stalled())).await;
+        println!(
+            "{fit} forms wait, holding {held} of {BODIES_HELD_MAX_BYTES} bytes; the next: {:?}",
+            next.as_ref().map(|a| a.status)
+        );
+        let next = next.expect("the next form is not answered at once");
+        assert_eq!(
+            next.status,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{}",
+            next.body
+        );
+        assert!(next.body.contains("<html"), "{}", next.body);
+        assert!(next.cookies.is_empty(), "{:?}", next.cookies);
+        assert_eq!(held, fit * super::ACS_BODY_LIMIT);
+        for w in &waiting {
+            assert!(!w.is_finished(), "a form within the budget was answered");
+            w.abort();
+        }
+        for w in waiting {
+            let _ = w.await;
+        }
+        assert_eq!(app.bodies.left(), BODIES_HELD_MAX_BYTES);
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_slow_sender_is_cut_off_at_the_deadline() {
         // Half the slowest rate, and a sender that stops after its first bytes: each is answered
@@ -1318,27 +1389,34 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_directory_lookup_slower_than_the_acs_deadline_is_a_terminal_stop() {
-        // A domain controller that takes the connection and never answers, with each step's
-        // timeout ten times the deadline.
+    async fn a_silent_directory_is_a_terminal_stop_within_its_budget() {
+        // A domain controller that takes the connection and never answers, listed eight times
+        // with the longest timeout config accepts: the lookup gives up within
+        // `directory::CALL_BUDGET`, well inside `ACS_DEADLINE`, and the spent response's stop is
+        // terminal.
         let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = silent.local_addr().unwrap().port();
+        let urls: Vec<String> = (0..crate::config::MAX_DIRECTORY_URLS)
+            .map(|_| format!("ldaps://127.0.0.1:{port}"))
+            .collect();
         let app = test_app_sso_directory(
             Some(at()),
             &format!(
-                "[directory]\ndomain = \"corp.example.com\"\nurls = [\"ldaps://127.0.0.1:{port}\"]\n\
-                 timeout_secs = {}\n",
-                10 * ACS_DEADLINE.as_secs()
+                "[directory]\ndomain = \"corp.example.com\"\nurls = {urls:?}\ntimeout_secs = {}\n",
+                crate::directory::CALL_BUDGET.as_secs()
             ),
         );
         app.set_directory_password("throwaway").unwrap();
         let flow = started_flow(&app);
         let (a, took) = timed(&app, idp_post(SIGNED, Some(&flow))).await;
-        timed_out_at_the_acs_deadline(&a, took);
-        written(&app).await;
-        assert!(refusal_rows(&app)
-            .iter()
-            .any(|d| d.contains("timed out") && d.contains("after the identity provider")));
+        println!(
+            "{} silent controllers: answered {} after {took:?}",
+            urls.len(),
+            a.status
+        );
+        assert_eq!(a.status, StatusCode::SERVICE_UNAVAILABLE, "{}", a.body);
+        assert!(clears_flow(&a), "{:?}", a.cookies);
+        assert!(took <= crate::directory::CALL_BUDGET, "{took:?}");
         drop(silent);
     }
 
@@ -1394,12 +1472,13 @@ mod tests {
 
     #[test]
     fn the_acs_deadline_holds_its_stages_and_sits_under_the_request_deadline() {
-        let lookup = 3 * Duration::from_secs(crate::config::DEFAULT_DIRECTORY_TIMEOUT_SECS);
+        let lookup = crate::directory::CALL_BUDGET;
         assert!(ACS_BODY_DEADLINE + lookup + Duration::from_secs(1) <= ACS_DEADLINE);
         assert!(ACS_DEADLINE < REQUEST_DEADLINE);
+        assert_eq!(ACS_BODY_DEADLINE.as_secs(), 67);
         assert_eq!(ACS_DEADLINE.as_secs(), 110);
         assert_eq!(REQUEST_DEADLINE.as_secs(), 120);
-        assert_eq!(crate::config::DEFAULT_DIRECTORY_TIMEOUT_SECS, 10);
+        assert_eq!(lookup.as_secs(), 30);
     }
 
     // ---- the per-address budget --------------------------------------------------------------

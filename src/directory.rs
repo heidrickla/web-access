@@ -13,6 +13,13 @@ use rustls_pki_types::{CertificateDer, ServerName, UnixTime};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::time::Instant;
+
+/// The longest one sign-in or one account lookup takes with the directory, 30 seconds: connecting,
+/// across every domain controller, binding and searching, together. Connecting divides what is
+/// left among the controllers not yet tried, so a silent first one cannot use up the time of the
+/// rest, and no step waits longer than `timeout_secs`. `sso::ACS_DEADLINE` is derived from it.
+pub const CALL_BUDGET: Duration = Duration::from_secs(30);
 
 /// LDAP result code for a failed bind.
 const RC_INVALID_CREDENTIALS: u32 = 49;
@@ -413,9 +420,9 @@ impl Directory {
 
     /// Who the directory says this connection is bound as, from the WhoAmI operation (RFC 4532):
     /// the account's short name, and its NetBIOS domain where the answer carries one.
-    async fn whoami(&self, ldap: &mut Ldap) -> Result<(Option<String>, String)> {
+    async fn whoami(&self, ldap: &mut Ldap, until: Instant) -> Result<(Option<String>, String)> {
         let (exop, _) = ldap
-            .with_timeout(self.timeout())
+            .with_timeout(self.wait(until))
             .extended(ldap3::exop::WhoAmI)
             .await
             .map_err(|e| DirError::Protocol(e.to_string()))?
@@ -434,14 +441,29 @@ impl Directory {
         Duration::from_secs(self.cfg.timeout_secs.max(1))
     }
 
+    /// What one step may wait: `timeout_secs`, or what is left before `until` when that is less.
+    fn wait(&self, until: Instant) -> Duration {
+        self.timeout()
+            .min(until.saturating_duration_since(Instant::now()))
+    }
+
     /// Connect to the first domain controller that answers, starting with the last one that did.
-    async fn connect(&self) -> Result<Ldap> {
+    /// Each is given its share of what is left before `until`, split among those not yet tried,
+    /// and at most `timeout_secs`.
+    async fn connect(&self, until: Instant) -> Result<Ldap> {
         let mut last = String::from("no domain controller configured");
         let order = try_order(self.cfg.urls.len(), self.preferred.load(Ordering::Relaxed));
-        for index in order {
+        let count = order.len();
+        for (tried, index) in order.into_iter().enumerate() {
             let url = &self.cfg.urls[index];
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                last = format!("{last}; no time was left for {url}");
+                break;
+            }
+            let share = left / u32::try_from(count - tried).unwrap_or(u32::MAX);
             let settings = LdapConnSettings::new()
-                .set_conn_timeout(self.timeout())
+                .set_conn_timeout(self.timeout().min(share))
                 .set_config(Arc::clone(&self.tls));
             match LdapConnAsync::with_settings(settings, url).await {
                 Ok((conn, ldap)) => {
@@ -458,13 +480,19 @@ impl Directory {
         Err(DirError::Unreachable(last))
     }
 
-    async fn bind(&self, ldap: &mut Ldap, bind_name: &str, password: &str) -> Result<()> {
+    async fn bind(
+        &self,
+        ldap: &mut Ldap,
+        bind_name: &str,
+        password: &str,
+        until: Instant,
+    ) -> Result<()> {
         // An empty password is an UNAUTHENTICATED bind, which LDAP reports as success.
         if password.is_empty() {
             return Err(DirError::InvalidCredentials);
         }
         let result = ldap
-            .with_timeout(self.timeout())
+            .with_timeout(self.wait(until))
             .simple_bind(bind_name, password)
             .await
             .map_err(|e| DirError::Protocol(e.to_string()))?;
@@ -481,12 +509,17 @@ impl Directory {
         }
     }
 
-    async fn find(&self, ldap: &mut Ldap, username: &str) -> Result<Option<Account>> {
+    async fn find(
+        &self,
+        ldap: &mut Ldap,
+        username: &str,
+        until: Instant,
+    ) -> Result<Option<Account>> {
         let filter = format!(
             "(&(objectCategory=person)(objectClass=user)(sAMAccountName={}))",
             escape_filter(username)
         );
-        self.find_by(ldap, &filter, username).await
+        self.find_by(ldap, &filter, username, until).await
     }
 
     /// The account with this SID, whatever it is called now: a rename in the directory keeps
@@ -496,11 +529,12 @@ impl Directory {
         ldap: &mut Ldap,
         sid: &str,
         username: &str,
+        until: Instant,
     ) -> Result<Option<Account>> {
         let value =
             sid_filter(sid).ok_or_else(|| DirError::Protocol(format!("{sid} is not a SID")))?;
         let filter = format!("(&(objectCategory=person)(objectClass=user)(objectSid={value}))");
-        self.find_by(ldap, &filter, username).await
+        self.find_by(ldap, &filter, username, until).await
     }
 
     async fn find_by(
@@ -508,9 +542,10 @@ impl Directory {
         ldap: &mut Ldap,
         filter: &str,
         username: &str,
+        until: Instant,
     ) -> Result<Option<Account>> {
         let (entries, _) = ldap
-            .with_timeout(self.timeout())
+            .with_timeout(self.wait(until))
             .search(
                 &self.base_dn,
                 Scope::Subtree,
@@ -563,22 +598,24 @@ impl Directory {
 
     /// Password sign-in with the name as typed. The account signed in is the one the directory
     /// says the password was checked for, never one looked up by the typed name: AD resolves a
-    /// sign-in name before a short name, so the two can be different people.
+    /// sign-in name before a short name, so the two can be different people. Within
+    /// `CALL_BUDGET`.
     pub async fn authenticate(&self, typed: &str, password: &str) -> Result<Account> {
+        let until = Instant::now() + CALL_BUDGET;
         let bind_name = self
             .sign_in_name(typed)
             .ok_or(DirError::InvalidCredentials)?;
-        let mut ldap = self.connect().await?;
+        let mut ldap = self.connect(until).await?;
         let outcome = async {
-            self.bind(&mut ldap, &bind_name, password).await?;
-            let (domain, short) = self.whoami(&mut ldap).await?;
+            self.bind(&mut ldap, &bind_name, password, until).await?;
+            let (domain, short) = self.whoami(&mut ldap, until).await?;
             if let (Some(nb), Some(domain)) = (&self.cfg.netbios, &domain) {
                 if !nb.eq_ignore_ascii_case(domain) {
                     return Err(DirError::OtherDomain(format!("{domain}\\{short}")));
                 }
             }
             // An account may read its own entry, so no service account is needed here.
-            let account = self.find(&mut ldap, &short).await?.ok_or_else(|| {
+            let account = self.find(&mut ldap, &short, until).await?.ok_or_else(|| {
                 DirError::Protocol("bound, but the account's entry was not found".into())
             })?;
             if !account.usable() {
@@ -609,7 +646,7 @@ impl Directory {
 
     /// The one account with this SID, read with the service account, for a sign-in an identity
     /// provider vouched for. None when no account in the search base has it; the SID the
-    /// directory returns must be the one asked for.
+    /// directory returns must be the one asked for. Within `CALL_BUDGET`, search and all.
     pub async fn lookup_by_sid(
         &self,
         service_password: &str,
@@ -617,8 +654,13 @@ impl Directory {
     ) -> Result<Option<Account>> {
         let wanted =
             canonical_sid(sid).ok_or_else(|| DirError::Protocol(format!("{sid} is not a SID")))?;
+        let until = Instant::now() + CALL_BUDGET;
         let found = self
-            .lookup_each(service_password, &[(wanted.clone(), Some(wanted.clone()))])
+            .lookup_within(
+                service_password,
+                &[(wanted.clone(), Some(wanted.clone()))],
+                Some(until),
+            )
             .await?
             .pop()
             .map(|(_, found)| found)
@@ -635,36 +677,54 @@ impl Directory {
     /// As `lookup_many`, for `(username, SID)` pairs: an account with a SID is found by it, one
     /// without by name. A lookup that fails fails only its own account: one unreadable entry
     /// does not stop the checks of everyone else. Connecting and binding still fail the call.
+    /// Connecting and binding take at most `CALL_BUDGET`, and each search `timeout_secs`.
     pub async fn lookup_each(
         &self,
         service_password: &str,
         accounts: &[(String, Option<String>)],
     ) -> Result<Vec<(String, Result<Option<Account>>)>> {
+        self.lookup_within(service_password, accounts, None).await
+    }
+
+    /// `lookup_each`, all of it before `until` when one is given.
+    async fn lookup_within(
+        &self,
+        service_password: &str,
+        accounts: &[(String, Option<String>)],
+        until: Option<Instant>,
+    ) -> Result<Vec<(String, Result<Option<Account>>)>> {
+        let opened = until.unwrap_or_else(|| Instant::now() + CALL_BUDGET);
         let service = self
             .cfg
             .service_account
             .as_deref()
             .and_then(normalize_username)
             .ok_or_else(|| DirError::Config("no service_account configured".into()))?;
-        let mut ldap = self.connect().await?;
+        let mut ldap = self.connect(opened).await?;
         let outcome = async {
-            self.bind(&mut ldap, &self.bind_name(&service), service_password)
-                .await
-                .map_err(|e| match e {
-                    DirError::InvalidCredentials => {
-                        DirError::Config("the service account's password was refused".into())
-                    }
-                    DirError::Refused(r) => DirError::Config(format!(
-                        "the service account was refused: {r} (data {})",
-                        r.code()
-                    )),
-                    other => other,
-                })?;
+            self.bind(
+                &mut ldap,
+                &self.bind_name(&service),
+                service_password,
+                opened,
+            )
+            .await
+            .map_err(|e| match e {
+                DirError::InvalidCredentials => {
+                    DirError::Config("the service account's password was refused".into())
+                }
+                DirError::Refused(r) => DirError::Config(format!(
+                    "the service account was refused: {r} (data {})",
+                    r.code()
+                )),
+                other => other,
+            })?;
             let mut out = Vec::with_capacity(accounts.len());
             for (name, sid) in accounts {
+                let search = until.unwrap_or_else(|| Instant::now() + self.timeout());
                 let found = match sid {
-                    Some(sid) => self.find_sid(&mut ldap, sid, name).await,
-                    None => self.find(&mut ldap, name).await,
+                    Some(sid) => self.find_sid(&mut ldap, sid, name, search).await,
+                    None => self.find(&mut ldap, name, search).await,
                 };
                 out.push((name.clone(), found));
             }
@@ -799,8 +859,49 @@ mod tests {
         ))
         .unwrap();
         let d = Directory::new(&cfg).unwrap();
-        assert!(d.connect().await.is_ok());
+        assert!(d.connect(Instant::now() + CALL_BUDGET).await.is_ok());
         assert_eq!(d.preferred.load(Ordering::Relaxed), 1);
+    }
+
+    /// Three domain controllers that take the connection and never answer, each allowed 30
+    /// seconds: a lookup gives each its share and gives up within `CALL_BUDGET`, where each
+    /// waiting its whole timeout would take 90 seconds.
+    #[tokio::test(start_paused = true)]
+    async fn silent_controllers_share_one_budget() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let mut urls = Vec::new();
+        for _ in 0..3 {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            urls.push(format!(
+                "ldaps://127.0.0.1:{}",
+                listener.local_addr().unwrap().port()
+            ));
+            tokio::spawn(async move {
+                let mut held = Vec::new();
+                while let Ok((s, _)) = listener.accept().await {
+                    held.push(s);
+                }
+            });
+        }
+        let cfg: DirectoryConfig = toml::from_str(&format!(
+            "domain = \"corp.example.com\"\nurls = {urls:?}\nservice_account = \"svc\"\n\
+             timeout_secs = 30\n"
+        ))
+        .unwrap();
+        let d = Directory::unconnected(&cfg);
+        let started = Instant::now();
+        let found = d.lookup_by_sid("a password", "S-1-5-21-1-2-3-1000").await;
+        let took = started.elapsed();
+        println!(
+            "{} controllers, timeout_secs 30: {took:?}, {found:?}",
+            urls.len()
+        );
+        let Err(DirError::Unreachable(why)) = found else {
+            panic!("{found:?}");
+        };
+        assert!(took <= CALL_BUDGET, "{took:?}");
+        assert!(why.starts_with(&urls[2]), "the last was not tried: {why}");
+        assert!(!why.contains("no time was left"), "{why}");
     }
 
     // A domain controller's chain from scripts/directory-fixtures.sh: a root CA no store holds,
@@ -858,7 +959,10 @@ mod tests {
 
     /// Why connecting failed, or None when it succeeded.
     async fn refusal(d: &Directory) -> Option<String> {
-        d.connect().await.err().map(|e| e.to_string())
+        d.connect(Instant::now() + CALL_BUDGET)
+            .await
+            .err()
+            .map(|e| e.to_string())
     }
 
     /// Without ca_bundle, a controller whose chain ends at a CA in no certificate store is refused

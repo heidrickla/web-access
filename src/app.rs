@@ -64,6 +64,8 @@ pub struct App {
     pub saml_throttle: crate::auth::Throttle,
     /// Refused sign-ins on their way to the activity log, written off the response path.
     pub refusals: crate::refusals::RefusalLog,
+    /// Bytes of request bodies read before their sender is known, across every connection.
+    pub bodies: crate::bodies::BodyBudget,
     /// How the directory account checks last went, for the Migration tab.
     pub revocation: Mutex<RevocationHealth>,
     /// Files on the clipboard channel are scanned before they are passed on; none when off.
@@ -203,6 +205,7 @@ impl App {
             address_throttle: crate::auth::Throttle::new("directory sign-ins", per_address),
             saml_throttle: crate::auth::Throttle::new("single sign-on", saml_per_address),
             refusals: crate::refusals::RefusalLog::new(),
+            bodies: crate::bodies::BodyBudget::new(),
             revocation: Mutex::new(RevocationHealth::default()),
             scan,
             notices: crate::scan::Notices::default(),

@@ -19,13 +19,13 @@ use tokio::time::Instant;
 /// and counted.
 pub const REFUSALS_WAITING: usize = 1024;
 
-/// The most a queued refusal row holds, 4,472 bytes: the actor, quoted, at most
+/// The most a queued refusal row holds, 4,728 bytes: the actor, quoted, at most
 /// `QUOTED_MAX_BYTES`; `single sign-on: ` and the refusal, at most `REFUSAL_MAX_BYTES`; and
 /// `ROW_FIXED_BYTES`. A longer row is cut to it as it is queued.
 pub const REFUSAL_ROW_MAX_BYTES: usize =
     QUOTED_MAX_BYTES + "single sign-on: ".len() + REFUSAL_MAX_BYTES + ROW_FIXED_BYTES;
 
-/// The most the refusal queue holds, 4,579,328 bytes: `REFUSALS_WAITING` rows of
+/// The most the refusal queue holds, 4,841,472 bytes: `REFUSALS_WAITING` rows of
 /// `REFUSAL_ROW_MAX_BYTES`.
 pub const REFUSALS_HELD_MAX_BYTES: usize = REFUSALS_WAITING * REFUSAL_ROW_MAX_BYTES;
 
@@ -373,8 +373,8 @@ mod tests {
             held > REFUSALS_HELD_MAX_BYTES * 9 / 10,
             "{held}: not the rows"
         );
-        assert_eq!(REFUSAL_ROW_MAX_BYTES, 4_472);
-        assert_eq!(REFUSALS_HELD_MAX_BYTES, 4_579_328);
+        assert_eq!(REFUSAL_ROW_MAX_BYTES, 4_728);
+        assert_eq!(REFUSALS_HELD_MAX_BYTES, 4_841_472);
     }
 
     #[test]

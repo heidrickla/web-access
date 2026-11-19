@@ -140,9 +140,16 @@ const QUOTED_CHARS: usize = 100;
 /// off, `... (` and ` bytes)` around at most 20 digits. The tests hold it to that.
 pub const QUOTED_MAX_BYTES: usize = 2 + QUOTED_CHARS * 10 + 5 + 20 + 7;
 
-/// The longest refusal `accept` gives, 3,358 bytes: its own words, at most 256 bytes, and at most
-/// three pieces of quoted input. The tests hold every refusal that quotes input to it.
-pub const REFUSAL_MAX_BYTES: usize = 3 * QUOTED_MAX_BYTES + 256;
+/// The longest refusal `accept` gives, 3,614 bytes: its own words, at most 256 bytes, at most
+/// three pieces of quoted input, and at most one setting it names (the assertion consumer's
+/// address, this proxy's entity ID or the SID attribute), each held to
+/// `config::SETTING_MAX_BYTES` at load. The tests hold every refusal that quotes input to it, at
+/// the longest settings.
+pub const REFUSAL_MAX_BYTES: usize = 3 * QUOTED_MAX_BYTES + 256 + crate::config::SETTING_MAX_BYTES;
+
+/// The most signing certificates the identity provider's metadata may pin, 4: each response is
+/// checked against every one, so the check's time grows with them. A key rollover pins two.
+pub const MAX_SIGNING_CERTS: usize = 4;
 
 /// Whether `quoted` writes `c` as it is: printable ASCII, less the quote and the backslash that
 /// would end or confuse the quote. Everything else, control, format, separator, bidirectional and
@@ -498,6 +505,12 @@ pub fn parse_metadata(xml: &str) -> Result<Idp, SamlError> {
                     .map_err(|e| bad(format!("a signing certificate is not base64: {e}")))?;
                 signing_key_bits(&der).map_err(bad)?;
                 if !certs.contains(&der) {
+                    if certs.len() == MAX_SIGNING_CERTS {
+                        return Err(bad(format!(
+                            "more than {MAX_SIGNING_CERTS} signing certificates; each response \
+                             would be checked against every one"
+                        )));
+                    }
                     certs.push(der);
                 }
             }
@@ -716,13 +729,16 @@ impl ServiceProvider {
         spend: &dyn Fn() -> bool,
     ) -> Result<Verified, SamlError> {
         let request_id = self.flow_request(flow, now)?;
-        let compact: String = saml_response
-            .chars()
-            .filter(|c| !c.is_ascii_whitespace())
-            .collect();
         const TOO_LARGE: &str = "the identity provider's response is too large";
-        if compact.len() > MAX_RESPONSE_BYTES.div_ceil(3) * 4 {
-            return refuse(TOO_LARGE);
+        // The base64 of the largest response read, its line breaks left out. The length is
+        // checked as it is collected, so no more than this is ever copied.
+        let limit = MAX_RESPONSE_BYTES.div_ceil(3) * 4;
+        let mut compact = Vec::with_capacity(saml_response.len().min(limit));
+        for b in saml_response.bytes().filter(|b| !b.is_ascii_whitespace()) {
+            if compact.len() == limit {
+                return refuse(TOO_LARGE);
+            }
+            compact.push(b);
         }
         let Ok(bytes) = STANDARD.decode(compact) else {
             return refuse("the identity provider's response is not base64");
@@ -1824,6 +1840,66 @@ mod tests {
         assert!(wrong.is_empty(), "accepted: {wrong:?}");
     }
 
+    /// Metadata pinning `MAX_SIGNING_CERTS` signing certificates is read, and one more is
+    /// refused at start: each response is checked against every one.
+    #[test]
+    fn metadata_pins_at_most_its_signing_certificates() {
+        let certs_in = |xml: &str| {
+            let mut found = Vec::new();
+            let mut rest = xml;
+            while let Some(i) = rest.find("X509Certificate>") {
+                let after = &rest[i + "X509Certificate>".len()..];
+                let end = after.find('<').unwrap_or(after.len());
+                let text: String = after[..end].split_whitespace().collect();
+                if !text.is_empty() {
+                    found.push(text);
+                }
+                rest = &after[end..];
+            }
+            found
+        };
+        let mut usable: Vec<String> = Vec::new();
+        for xml in [META, ROLLOVER, META_RSA_2048, META_RSA_8192, KEYCLOAK_META] {
+            for c in certs_in(xml) {
+                let fits = STANDARD
+                    .decode(&c)
+                    .is_ok_and(|der| signing_key_bits(&der).is_ok());
+                if fits && !usable.contains(&c) {
+                    usable.push(c);
+                }
+            }
+        }
+        assert!(
+            usable.len() > MAX_SIGNING_CERTS,
+            "{} certificates",
+            usable.len()
+        );
+        let pinning = |n: usize| {
+            let descriptors: String = usable[..n]
+                .iter()
+                .map(|c| {
+                    format!(
+                        "<md:KeyDescriptor use=\"signing\"><ds:KeyInfo xmlns:ds=\"{NS_DSIG}\">\
+                         <ds:X509Data><ds:X509Certificate>{c}</ds:X509Certificate></ds:X509Data>\
+                         </ds:KeyInfo></md:KeyDescriptor>"
+                    )
+                })
+                .collect();
+            let at = META.find("<md:KeyDescriptor").unwrap();
+            let end = META.find("<md:SingleSignOnService").unwrap();
+            format!("{}{descriptors}{}", &META[..at], &META[end..])
+        };
+        let idp = parse_metadata(&pinning(MAX_SIGNING_CERTS)).unwrap();
+        assert_eq!(idp.certs.len(), MAX_SIGNING_CERTS);
+        match parse_metadata(&pinning(MAX_SIGNING_CERTS + 1)) {
+            Err(SamlError::Metadata(m)) => {
+                println!("{} certificates: {m}", MAX_SIGNING_CERTS + 1);
+                assert!(m.contains("more than 4 signing certificates"), "{m}");
+            }
+            other => panic!("{} certificates pinned: {other:?}", MAX_SIGNING_CERTS + 1),
+        }
+    }
+
     #[test]
     fn signing_keys_are_rsa_of_2048_bits_or_more() {
         // The fixtures sit at the bounds: MIN_RSA_BITS and MAX_RSA_BITS are read, one bit under
@@ -2044,7 +2120,65 @@ mod tests {
         assert_eq!((MIN_RSA_BITS, MAX_RSA_BITS), (2048, 8192));
         assert_eq!(
             (QUOTED_CHARS, QUOTED_MAX_BYTES, REFUSAL_MAX_BYTES),
-            (100, 1034, 3358)
+            (100, 1034, 3614)
+        );
+        assert_eq!(MAX_SIGNING_CERTS, 4);
+        // docs/bounds.md gives these.
+        use crate::config as c;
+        assert_eq!(c::SETTING_MAX_BYTES, 256);
+        assert_eq!(
+            (c::MAX_CONNECTIONS, c::AUDIT_DAYS_MAX, c::MAX_DIRECTORY_URLS),
+            (4096, 1830, 8)
+        );
+        assert_eq!(
+            (c::MAX_STAGED_MB, c::MAX_SCAN_TIMEOUT_SECS),
+            (1_048_576, 3600)
+        );
+        assert_eq!(c::CHECK_INTERVAL_SECS, 30..=86_400);
+        assert_eq!(crate::directory::CALL_BUDGET.as_secs(), 30);
+        assert_eq!(crate::bodies::BODIES_HELD_MAX_BYTES, 38_965_680);
+        assert_eq!(crate::sso::ACS_BODY_LIMIT, 1_082_380);
+        assert_eq!(
+            (crate::web::GATED_BODY_LIMIT, crate::web::LOGIN_BODY_LIMIT),
+            (2_097_152, 8192)
+        );
+        assert_eq!(crate::server::CONNECTION_BUFFER_BYTES, 65_536);
+        assert_eq!(crate::server::ACCEPT_ERROR_PAUSE.as_millis(), 100);
+        assert_eq!(
+            (
+                crate::logfile::LOG_DAY_MAX_BYTES,
+                crate::logfile::LOG_NOTE_MAX_BYTES
+            ),
+            (33_554_432, 256)
+        );
+        use crate::auth::{throttle_capacity, MAX_FAILED_SIGNINS_PER_ADDRESS, THROTTLE_KEY_BYTES};
+        assert_eq!(
+            (THROTTLE_KEY_BYTES, MAX_FAILED_SIGNINS_PER_ADDRESS),
+            (448, 100)
+        );
+        assert_eq!(
+            (
+                throttle_capacity(5),
+                throttle_capacity(30),
+                throttle_capacity(100)
+            ),
+            (9169, 5217, 2364)
+        );
+        use crate::refusals as r;
+        assert_eq!(
+            (
+                r::REFUSAL_BYTES_PER_HOUR,
+                r::ROW_STORED_BYTES,
+                r::REFUSAL_BYTES_PER_DAY
+            ),
+            (131_072, 64, 3_641_088)
+        );
+        assert_eq!(
+            (
+                crate::refusals::REFUSAL_ROW_MAX_BYTES,
+                crate::refusals::REFUSALS_HELD_MAX_BYTES
+            ),
+            (4728, 4_841_472)
         );
     }
 
@@ -2803,8 +2937,10 @@ mod tests {
     ///   way is 84.6 ("copied URIs", signed), under the bound, so the limit has its own test
     ///   (`a_namespace_uri_written_with_a_reference_is_not_copied_past_the_input`).
     /// - The response, decoded, kept while it is parsed: 1 per byte. Before the parse `accept`
-    ///   holds the base64 with its whitespace removed, a `String` that doubles (2 * 4/3 per byte),
-    ///   and the decoded bytes (1), 3.7 per byte, less than it holds after.
+    ///   holds the base64 with its whitespace removed, in a buffer of the value's length that is
+    ///   never grown and never more than the base64 of `MAX_RESPONSE_BYTES` (4/3 per byte), and
+    ///   the decoded bytes (1), 2.4 per byte, less than it holds after. A value past that limit is
+    ///   refused as it is collected, having decoded nothing, within `HEAP_BASE_BYTES`.
     ///
     /// 36 + 14.48 + 34.86 + 1 + 1 = 87.33, rounded up: 88, and 24,117,248 bytes at
     /// `MAX_RESPONSE_BYTES`. Measured, the most from 64 KiB is 56.3 per byte, a declaration on each
@@ -3095,6 +3231,116 @@ mod tests {
         assert!((56.25..56.35).contains(&worst.0), "{worst:?}");
     }
 
+    /// Every way `accept` refuses, each at its largest, holds at most `HEAP_PER_BYTE` for each byte
+    /// it decoded and `HEAP_BASE_BYTES`; a refusal before decoding holds `HEAP_BASE_BYTES` at
+    /// most, whatever was sent. The accepted fixtures are held to it by
+    /// `accept_holds_a_bounded_multiple_of_the_response_on_the_heap`.
+    #[test]
+    fn every_refusal_holds_a_bounded_multiple_of_what_it_decoded() {
+        let limit = MAX_RESPONSE_BYTES.div_ceil(3) * 4;
+        let late = parse_instant("2026-10-08T13:00:00Z").unwrap();
+        let padded = |xml: &str| {
+            format!(
+                "<r>{}</r>",
+                xml.repeat((MAX_RESPONSE_BYTES - 7) / xml.len())
+            )
+        };
+        let unclosed = format!("<r>{}", "<a/>".repeat(MAX_RESPONSE_BYTES / 4 - 1));
+        // (what, the form value, bytes decoded, the time, spent first, what the refusal says)
+        let cases: Vec<(&str, String, usize, i64, bool, &str)> = vec![
+            (
+                "too large",
+                "A".repeat(1_082_000),
+                0,
+                at(),
+                false,
+                "too large",
+            ),
+            (
+                "too large once decoded, by one byte",
+                STANDARD.encode(vec![b'<'; MAX_RESPONSE_BYTES + 1]),
+                MAX_RESPONSE_BYTES + 1,
+                at(),
+                false,
+                "too large",
+            ),
+            (
+                "not base64",
+                "!".repeat(limit),
+                0,
+                at(),
+                false,
+                "not base64",
+            ),
+            (
+                "not UTF-8",
+                STANDARD.encode(vec![0xff; MAX_RESPONSE_BYTES]),
+                MAX_RESPONSE_BYTES,
+                at(),
+                false,
+                "not UTF-8",
+            ),
+            (
+                "unparsed",
+                STANDARD.encode(&unclosed),
+                unclosed.len(),
+                at(),
+                false,
+                "is refused",
+            ),
+            (
+                "not a Response",
+                STANDARD.encode(padded("x")),
+                padded("x").len(),
+                at(),
+                false,
+                "SAML 2.0 Response",
+            ),
+            (
+                "wrong key",
+                STANDARD.encode(KEY_B),
+                KEY_B.len(),
+                at(),
+                false,
+                "signature",
+            ),
+            (
+                "expired",
+                STANDARD.encode(SIGNED),
+                SIGNED.len(),
+                late,
+                false,
+                "",
+            ),
+            (
+                "spent",
+                STANDARD.encode(SIGNED),
+                SIGNED.len(),
+                at(),
+                true,
+                "already used",
+            ),
+        ];
+        for (what, value, decoded, now, spend_first, says) in cases {
+            let sp = sp();
+            let flow = sp.flow_for("_req1", now + FLOW_SECS);
+            if spend_first {
+                sp.accept(&value, Some(&flow), now).unwrap();
+            }
+            let (result, held) = crate::heap::peak(|| sp.accept(&value, Some(&flow), now));
+            let bound = HEAP_PER_BYTE * decoded + HEAP_BASE_BYTES;
+            println!(
+                "{what}: {} bytes sent, {decoded} decoded, peak {held}, bound {bound}",
+                value.len()
+            );
+            match result {
+                Err(SamlError::Refused(m)) => assert!(m.contains(says), "{what}: {m}"),
+                other => panic!("{what}: not refused: {other:?}"),
+            }
+            assert!(held <= bound, "{what}: {held} bytes held, over {bound}");
+        }
+    }
+
     /// How long one check takes, the SimpleSAMLphp fixture's and the c14n amplification form's,
     /// the slowest of 20 each: the figures `CHECKS_WAITING` quotes. A measurement, not a bound, so
     /// it runs only when asked: `cargo test --release -- --ignored how_long_a_check_takes`.
@@ -3329,6 +3575,45 @@ mod tests {
             }
             assert!(q.chars().all(|o| (' '..='~').contains(&o)), "{c:?}: {q}");
         }
+    }
+
+    /// The refusals that name a setting, with the setting at the longest the config accepts and
+    /// the input quoted at its longest: each within `REFUSAL_MAX_BYTES`, which counts one setting.
+    #[test]
+    fn a_refusal_naming_a_setting_holds_to_its_limit_at_the_longest_setting() {
+        let most = crate::config::SETTING_MAX_BYTES;
+        let take = |c: &SamlConfig, xml: &str| match sp_with(c, META).take(xml) {
+            Err(SamlError::Refused(m)) => m,
+            other => panic!("not refused: {other:?}"),
+        };
+        let long = hostile(1_500);
+        let mut far = cfg();
+        far.url = format!(
+            "https://{}",
+            "u".repeat(most - "https://".len() - "/api/saml/metadata".len())
+        );
+        far.entity_id = Some(ACS.replace("/acs", "/metadata"));
+        let addressed = SIGNED.replace(
+            &format!("Destination=\"{ACS}\""),
+            &format!("Destination=\"https://elsewhere.test/{long}\""),
+        );
+        let m = take(&far, &addressed);
+        println!(
+            "Destination, {} bytes of address: {} bytes",
+            far.acs_url().len(),
+            m.len()
+        );
+        bounded("Destination", &m, "addressed to");
+        let mut named = cfg();
+        named.entity_id = Some(format!("urn:{}", "e".repeat(most - 4)));
+        let m = take(&named, SIGNED);
+        println!("audience, {most} bytes of entity ID: {} bytes", m.len());
+        bounded("audience", &m, "another relying party");
+        let mut attribute = cfg();
+        attribute.sid_attribute = format!("urn:{}", "s".repeat(most - 4));
+        let m = take(&attribute, SIGNED);
+        println!("attribute, {most} bytes of name: {} bytes", m.len());
+        bounded("attribute", &m, "attribute once");
     }
 
     #[test]
