@@ -202,6 +202,9 @@ pub(crate) struct Tokenizer<'a> {
     max_namespace_bindings: usize,
     /// Namespace declarations on the open elements.
     namespace_bindings: usize,
+    max_namespace_uri_bytes: usize,
+    /// Enforced by [`build_document`], which holds what is retained.
+    max_retained_bytes: usize,
 }
 
 impl<'a> Tokenizer<'a> {
@@ -221,7 +224,19 @@ impl<'a> Tokenizer<'a> {
             max_attributes: usize::MAX,
             max_namespace_bindings: usize::MAX,
             namespace_bindings: 0,
+            max_namespace_uri_bytes: usize::MAX,
+            max_retained_bytes: usize::MAX,
         }
+    }
+
+    pub(crate) fn with_max_namespace_uri_bytes(mut self, max: usize) -> Self {
+        self.max_namespace_uri_bytes = max;
+        self
+    }
+
+    pub(crate) fn with_max_retained_bytes(mut self, max: usize) -> Self {
+        self.max_retained_bytes = max;
+        self
     }
 
     pub(crate) fn with_max_attributes(mut self, max: usize) -> Self {
@@ -646,6 +661,17 @@ impl<'a> Tokenizer<'a> {
                     format!(
                         "An element has more than {} attributes",
                         self.max_attributes
+                    ),
+                    self.cursor.line(),
+                    self.cursor.column(),
+                ));
+            }
+            let declares = &*attr_name == "xmlns" || attr_name.starts_with("xmlns:");
+            if declares && attr_value.len() > self.max_namespace_uri_bytes {
+                return Err(XmlError::parse(
+                    format!(
+                        "A namespace URI is longer than {} bytes",
+                        self.max_namespace_uri_bytes
                     ),
                     self.cursor.line(),
                     self.cursor.column(),
@@ -1121,6 +1147,25 @@ impl<'a> Iterator for PullParser<'a> {
 struct DomSink<'a> {
     doc: Document<'a>,
     stack: Vec<NodeId>,
+    /// Bytes of owned strings in `doc`; the rest of it borrows the input.
+    retained: usize,
+}
+
+/// The length of `s` when it is owned rather than a slice of the input.
+#[inline]
+fn owned_len(s: &Cow<'_, str>) -> usize {
+    match s {
+        Cow::Owned(o) => o.len(),
+        Cow::Borrowed(_) => 0,
+    }
+}
+
+/// Bytes of owned strings in a name.
+#[inline]
+fn qname_owned_len(name: &QName<'_>) -> usize {
+    name.namespace_uri.as_ref().map_or(0, owned_len)
+        + name.prefix.as_ref().map_or(0, owned_len)
+        + owned_len(&name.local_name)
 }
 
 impl<'a> DomSink<'a> {
@@ -1151,6 +1196,7 @@ impl<'a> DomSink<'a> {
         DomSink {
             doc,
             stack: vec![root],
+            retained: 0,
         }
     }
 
@@ -1171,7 +1217,7 @@ impl<'a> DomSink<'a> {
     }
 
     fn finish(self, input: &'a str) -> XmlResult<Document<'a>> {
-        let DomSink { mut doc, stack } = self;
+        let DomSink { mut doc, stack, .. } = self;
         if stack.len() != 1 {
             return Err(XmlError::UnexpectedEof);
         }
@@ -1200,6 +1246,7 @@ impl<'a> TokenSink<'a> for DomSink<'a> {
 
     #[inline]
     fn doctype(&mut self, raw: Cow<'a, str>) {
+        self.retained += owned_len(&raw);
         self.doc.doctype = Some(raw);
     }
 
@@ -1213,6 +1260,13 @@ impl<'a> TokenSink<'a> for DomSink<'a> {
         _byte_end: usize,
         _depth: u32,
     ) {
+        self.retained += qname_owned_len(&name);
+        for a in &attributes {
+            self.retained += qname_owned_len(&a.name) + owned_len(&a.value);
+        }
+        for (prefix, uri) in &namespace_declarations {
+            self.retained += owned_len(prefix) + owned_len(uri);
+        }
         let parent = self.parent();
         let id = self.doc.alloc_node(
             NodeKind::Element(Element {
@@ -1239,16 +1293,19 @@ impl<'a> TokenSink<'a> for DomSink<'a> {
 
     #[inline]
     fn text(&mut self, content: Cow<'a, str>, byte_start: usize, byte_end: usize) {
+        self.retained += owned_len(&content);
         self.append_leaf(NodeKind::Text(content), byte_start, byte_end);
     }
 
     #[inline]
     fn cdata(&mut self, content: Cow<'a, str>, byte_start: usize, byte_end: usize) {
+        self.retained += owned_len(&content);
         self.append_leaf(NodeKind::CData(content), byte_start, byte_end);
     }
 
     #[inline]
     fn comment(&mut self, content: Cow<'a, str>, byte_start: usize, byte_end: usize) {
+        self.retained += owned_len(&content);
         self.append_leaf(NodeKind::Comment(content), byte_start, byte_end);
     }
 
@@ -1259,6 +1316,7 @@ impl<'a> TokenSink<'a> for DomSink<'a> {
         byte_start: usize,
         byte_end: usize,
     ) {
+        self.retained += owned_len(&pi.target) + pi.data.as_ref().map_or(0, owned_len);
         self.append_leaf(NodeKind::ProcessingInstruction(pi), byte_start, byte_end);
     }
 }
@@ -1271,7 +1329,18 @@ pub(crate) fn build_document<'a>(
     mut tokenizer: Tokenizer<'a>,
 ) -> XmlResult<Document<'a>> {
     let mut sink = DomSink::new(input);
-    while tokenizer.step(&mut sink)? {}
+    while tokenizer.step(&mut sink)? {
+        if sink.retained > tokenizer.max_retained_bytes {
+            return Err(XmlError::parse(
+                format!(
+                    "The document holds more than {} bytes of decoded strings",
+                    tokenizer.max_retained_bytes
+                ),
+                tokenizer.cursor.line(),
+                tokenizer.cursor.column(),
+            ));
+        }
+    }
     sink.finish(input)
 }
 

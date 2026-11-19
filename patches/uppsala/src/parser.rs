@@ -69,6 +69,12 @@ pub struct Parser {
     /// Most namespace declarations in scope at once. Unlimited by default.
     /// See [`Parser::with_max_namespace_bindings`].
     max_namespace_bindings: usize,
+    /// Longest namespace URI a declaration may bind, in bytes. Unlimited by
+    /// default. See [`Parser::with_max_namespace_uri_bytes`].
+    max_namespace_uri_bytes: usize,
+    /// Most bytes of owned strings the document may hold. Unlimited by
+    /// default. See [`Parser::with_max_retained_bytes`].
+    max_retained_bytes: usize,
 }
 
 impl Parser {
@@ -83,6 +89,8 @@ impl Parser {
             forbid_entities: false,
             max_attributes: usize::MAX,
             max_namespace_bindings: usize::MAX,
+            max_namespace_uri_bytes: usize::MAX,
+            max_retained_bytes: usize::MAX,
         }
     }
 
@@ -97,6 +105,8 @@ impl Parser {
             forbid_entities: false,
             max_attributes: usize::MAX,
             max_namespace_bindings: usize::MAX,
+            max_namespace_uri_bytes: usize::MAX,
+            max_retained_bytes: usize::MAX,
         }
     }
 
@@ -114,6 +124,26 @@ impl Parser {
     /// without a limit each prefixed name costs their count.
     pub fn with_max_namespace_bindings(mut self, max: usize) -> Self {
         self.max_namespace_bindings = max;
+        self
+    }
+
+    /// Refuse a namespace declaration whose URI, after its character and
+    /// entity references are replaced, is longer than `max` bytes. Every
+    /// element and attribute in the declaration's scope carries the URI, and
+    /// one written with a reference is a copy of it, not a slice of the input.
+    pub fn with_max_namespace_uri_bytes(mut self, max: usize) -> Self {
+        self.max_namespace_uri_bytes = max;
+        self
+    }
+
+    /// Refuse a document that holds more than `max` bytes of owned strings:
+    /// text, values and names whose references were replaced, and the copies
+    /// of such a namespace URI on each element and attribute in its scope.
+    /// Everything else in the document is a slice of the input. Checked by
+    /// [`Parser::parse`] after each token, so the document never holds more
+    /// than `max` plus one start tag.
+    pub fn with_max_retained_bytes(mut self, max: usize) -> Self {
+        self.max_retained_bytes = max;
         self
     }
 
@@ -161,7 +191,9 @@ impl Parser {
             .with_forbid_dtd(self.forbid_dtd)
             .with_forbid_entities(self.forbid_entities)
             .with_max_attributes(self.max_attributes)
-            .with_max_namespace_bindings(self.max_namespace_bindings);
+            .with_max_namespace_bindings(self.max_namespace_bindings)
+            .with_max_namespace_uri_bytes(self.max_namespace_uri_bytes)
+            .with_max_retained_bytes(self.max_retained_bytes);
         crate::pull::build_document(input, tokenizer)
     }
 }
