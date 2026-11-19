@@ -1,5 +1,5 @@
 diff --git a/Cargo.lock b/Cargo.lock
-index 9cccb13..d234e4e 100644
+index 9cccb13..7f9330b 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
 @@ -193,15 +193,6 @@ version = "0.2.2"
@@ -26,7 +26,18 @@ index 9cccb13..d234e4e 100644
  ]
  
  [[package]]
-@@ -696,19 +688,6 @@ dependencies = [
+@@ -687,28 +679,15 @@ checksum = "613afe47fcd5fac7ccf1db93babcb082c5994d996f20b8b159f2ad1658eb5724"
+ 
+ [[package]]
+ name = "chacha20"
+-version = "0.10.1"
++version = "0.10.2"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "d524456ba66e72eb8b115ff89e01e497f8e6d11d78b70b1aa13c0fbd97540a81"
++checksum = "65c35e4b699c7e15ccbe7ee35c005e4fc0a278d22238a2857e6ce2dadeda1b06"
+ dependencies = [
+  "cfg-if",
+  "cpufeatures 0.3.0",
   "rand_core 0.10.1",
  ]
  
