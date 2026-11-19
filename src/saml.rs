@@ -95,6 +95,16 @@ const MAX_NAMESPACE_URI_BYTES: usize = 256;
 /// budget is 2.5 MiB.
 const C14N_BYTES_PER_BYTE: usize = 10;
 const C14N_BASE_BYTES: usize = 16 * 1024;
+/// Bytes of response for each node the parse admits: a response of `len` bytes may have at most
+/// `len / BYTES_PER_NODE + 1` elements, text runs and other nodes. uppsala keeps a node in 216
+/// bytes, and its densest form, `<a/>x`, is two nodes in five bytes, 86.4 bytes per byte of input;
+/// below 256 KiB it reserves room for one node per 40 bytes and doubles, so the arena could reach
+/// 172.8 per byte. With the cap it reserves the cap once and never grows: 216 / 6, 36 per byte.
+/// The densest form identity providers write is an empty value on a line of its own,
+/// `<AttributeValue/>` and a line break, two nodes in 18 bytes, one per 9; SimpleSAMLphp's null
+/// value, `<AttributeValue xsi:nil="true"/>`, is one per 16.5, and the fixtures are at most one per
+/// 38, SimpleSAMLphp's (`identity_providers_write_far_fewer_nodes_than_the_cap`).
+const BYTES_PER_NODE: usize = 6;
 /// Responses checked at once, each on a blocking thread, so senders cannot hold the runtime.
 pub const CHECKS_AT_ONCE: usize = 2;
 /// Responses that may wait for a check; more are turned away at once. Sign-ins come at the pace of
@@ -109,19 +119,30 @@ pub enum SamlError {
     /// What the user and the activity log are told.
     #[error("{0}")]
     Refused(String),
+    /// Refused for now, with nothing spent: the same response can pass when it comes again.
+    #[error("{0}")]
+    Busy(String),
 }
 
 /// Characters of untrusted text `quoted` keeps.
 const QUOTED_CHARS: usize = 100;
-/// The longest `quoted` returns: its quotes, `QUOTED_CHARS` characters each escaped to at most 8
-/// bytes (`\u{2069}`), and the note of the length cut off. The tests hold it to that.
+/// The longest `quoted` returns, 1,034 bytes: its opening and closing quotes, `QUOTED_CHARS`
+/// characters each escaped to at most 10 bytes (`\u{10ffff}`), and the note of the length cut
+/// off, `... (` and ` bytes)` around at most 20 digits. The tests hold it to that.
 #[cfg(test)]
-const QUOTED_MAX_BYTES: usize = 2 + QUOTED_CHARS * 8 + 32;
+const QUOTED_MAX_BYTES: usize = 2 + QUOTED_CHARS * 10 + 5 + 20 + 7;
 
-/// Text from outside, for an error or a log line: in quotes, its first `QUOTED_CHARS` characters
-/// with control, line-separator and bidirectional-override characters, quotes and backslashes
-/// escaped, then its length when longer. Refusals are kept in the audit log for 400 days, so text a
-/// sender wrote never goes there whole.
+/// Whether `quoted` writes `c` as it is: printable ASCII, less the quote and the backslash that
+/// would end or confuse the quote. Everything else, control, format, separator, bidirectional and
+/// tag characters and every letter outside ASCII, is written as `\u{..}`: a list of what passes
+/// cannot miss a character the way a list of what is escaped can.
+fn kept_as_is(c: char) -> bool {
+    matches!(c, ' '..='~') && c != '"' && c != '\\'
+}
+
+/// Text from outside, for an error or a log line: in quotes, its first `QUOTED_CHARS` characters,
+/// each written as it is or as `\u{..}` (see `kept_as_is`), then its length when longer. Refusals
+/// are kept in the audit log for 400 days, so text a sender wrote never goes there whole.
 pub fn quoted(text: &str) -> String {
     let mut out = String::from("\"");
     for (i, c) in text.chars().enumerate() {
@@ -129,14 +150,10 @@ pub fn quoted(text: &str) -> String {
             out.push_str(&format!("\"... ({} bytes)", text.len()));
             return out;
         }
-        let hidden = matches!(
-            c,
-            '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
-        );
-        if c.is_control() || hidden || c == '"' || c == '\\' {
-            out.extend(c.escape_default());
-        } else {
+        if kept_as_is(c) {
             out.push(c);
+        } else {
+            out.extend(c.escape_unicode());
         }
     }
     out.push('"');
@@ -196,9 +213,12 @@ fn c14n_budget(len: usize) -> usize {
 /// The XML parser for anything from outside: no DTD, bounded depth, and bounded attributes per
 /// element and namespaces in scope, so its scans cost at most a constant per byte. It keeps at most
 /// the input's length in strings it decoded or copied: a decoded value is never longer than what it
-/// was decoded from, so only copies of a namespace URI written with a reference can pass it.
+/// was decoded from, so only copies of a namespace URI written with a reference can pass it. It has
+/// at most one node per `BYTES_PER_NODE` bytes, so its arena is reserved once, in proportion to the
+/// input, whatever the input's shape.
 fn parse(xml: &str) -> Result<Document<'_>, String> {
     uppsala::Parser::new()
+        .with_max_nodes(xml.len() / BYTES_PER_NODE + 1)
         .with_forbid_dtd(true)
         .with_max_depth(MAX_DEPTH)
         .with_max_attributes(MAX_ATTRIBUTES)
@@ -761,7 +781,9 @@ impl ServiceProvider {
             return refuse("this sign-in was already used; start again");
         }
         if spent.len() + 2 > MAX_SPENT {
-            return refuse("too many sign-ins in the last few minutes; try again shortly");
+            return Err(SamlError::Busy(
+                "too many sign-ins in the last few minutes; try again shortly".into(),
+            ));
         }
         spent.insert(request_key, now + FLOW_SECS + self.skew);
         spent.insert(assertion_key, expires.max(now + FLOW_SECS) + self.skew);
@@ -1372,6 +1394,19 @@ mod tests {
         /// The flow cookie `start` would have set for request `id`.
         pub(crate) fn flow_for(&self, id: &str, expires: i64) -> String {
             format!("{id}.{expires}.{}", self.flow_mac(id, expires))
+        }
+
+        /// Fills the spent table with IDs current for an hour, all but one place, or empties it
+        /// of them again.
+        pub(crate) fn fill_spent(&self, full: bool) {
+            let mut spent = lock(&self.spent);
+            spent.retain(|k, _| !k.starts_with("x:"));
+            if full {
+                let until = at() + 3600;
+                for i in 0..MAX_SPENT - 1 {
+                    spent.insert(format!("x:{i}"), until);
+                }
+            }
         }
 
         /// The response, from the browser that started request `_req1`.
@@ -2164,8 +2199,9 @@ mod tests {
         assert!(longest <= MAX_NAMESPACE_URI_BYTES / 2, "{longest}");
     }
 
-    /// Every response and metadata fixture, by name.
-    fn fixtures() -> [(&'static str, &'static str); 17] {
+    /// Every response and metadata fixture, by name. `every_fixture_file_is_listed` holds it to
+    /// the files in tests/fixtures/saml.
+    fn fixtures() -> [(&'static str, &'static str); 19] {
         [
             ("SIGNED", SIGNED),
             ("BOTH", BOTH),
@@ -2176,15 +2212,36 @@ mod tests {
             ("ENTRA", ENTRA),
             ("FULL_SHAPE", FULL_SHAPE),
             ("KEYCLOAK", KEYCLOAK),
+            ("SIMPLESAMLPHP", SIMPLESAMLPHP),
             ("META", META),
             ("ROLLOVER", ROLLOVER),
             ("KEYCLOAK_META", KEYCLOAK_META),
             ("META_RSA_1024", META_RSA_1024),
+            ("META_RSA_2047", META_RSA_2047),
             ("META_RSA_2048", META_RSA_2048),
             ("META_RSA_8192", META_RSA_8192),
             ("META_RSA_8200", META_RSA_8200),
             ("META_EC_P256", META_EC_P256),
         ]
+    }
+
+    #[test]
+    fn every_fixture_file_is_listed() {
+        // A fixture added to the directory and not to the list would go unchecked by every test
+        // that walks the list; each file's text must be one of the list's, once.
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/saml");
+        let mut files = 0;
+        let mut missing = Vec::new();
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            let text = std::fs::read_to_string(&path).unwrap();
+            files += 1;
+            if fixtures().iter().filter(|(_, x)| *x == text).count() != 1 {
+                missing.push(path.display().to_string());
+            }
+        }
+        assert!(missing.is_empty(), "not listed in fixtures(): {missing:?}");
+        assert_eq!(files, fixtures().len());
     }
 
     /// The signatures of `xml` checked against `meta`'s certificates under a budget of `budget`
@@ -2546,22 +2603,245 @@ mod tests {
         );
     }
 
-    /// The most heap `accept` may hold at once per byte of response, and a fixed part for the
-    /// keys and the small responses. Measured by the counting allocator: 91.4 per byte for 256 KiB
-    /// of `<a/>` (the parse's DOM, a node per element), about 50 for the generated documents that
-    /// declare a prefix used by many children, 14.5 for the SimpleSAMLphp fixture and 6.4 for
-    /// documents mostly text. Without the parse's retained-bytes limit, a URI copied onto every
-    /// element held 153.8 per byte.
-    const HEAP_PER_BYTE: usize = 100;
+    /// The uppsala the heap bound below was derived from, as patched in patches/uppsala, whose
+    /// files and lines it cites. Its sizes and its parse are the bound's basis, so
+    /// `the_heap_bound_was_derived_for_this_uppsala` fails when Cargo.lock names another.
+    const DERIVED_FOR_UPPSALA: &str = "0.12.1";
+    /// Bytes of a node in uppsala's arena (`NodeData`, src/dom.rs:376; `uppsala::dom::NODE_BYTES`),
+    /// of an attribute (`Attribute`, src/dom.rs:184) and of a namespace declaration (a pair of
+    /// `Cow<str>`, src/dom.rs:290), on a 64-bit target.
+    const NODE: usize = 216;
+    const ATTRIBUTE: usize = 96;
+    const DECLARATION: usize = 48;
+    /// Bytes per entry of a hashbrown table at its largest: just after it doubles, 16/7 buckets an
+    /// entry, each its entry and a control byte, and while it doubles the old table too, half as
+    /// many again: 24/7 of (entry + 1), in thousandths.
+    const fn table_peak_milli(entry: usize) -> usize {
+        (entry + 1) * 24_000 / 7
+    }
+    /// Heap per node besides the arena, in thousandths: uppsala's `descendants` walk (src/dom.rs:1694),
+    /// its result and its stack each a `Vec<NodeId>` that doubles, 32; bergshamra's node set for a
+    /// reference (`FxHashSet<usize>`, bergshamra-xml src/nodeset.rs:25), built by inserting, 30.9;
+    /// the `children` vectors its `collect_subtree` (src/nodeset.rs:527) keeps for the open elements,
+    /// each node in one of them, doubling, 16; and a text node's decoded string, `String::new` grown
+    /// by pushes, whose first allocation is at least 8 bytes.
+    const PER_NODE_MILLI: usize = 32_000 + table_peak_milli(8) + 16_000 + 8_000;
+    /// The most heap `accept` holds at once per byte of response, and a fixed part. Derived from
+    /// uppsala 0.12.1 (`DERIVED_FOR_UPPSALA`), bergshamra 0.12.0 and `accept`, not fitted, in the
+    /// allocator's terms (bytes asked for; a reallocation counts as its change in size), which is
+    /// what the test measures. For a response of L bytes:
+    ///
+    /// - The arena: the parse admits L / `BYTES_PER_NODE` + 1 nodes, and uppsala reserves room for
+    ///   them and two more once and never grows it (`Parser::with_max_nodes`; patches/uppsala
+    ///   src/pull.rs, `DomSink::with_node_limit`): 216 / 6, 36 per byte. Without the cap uppsala
+    ///   reserves L/40 nodes below 256 KiB and L/14 from it (src/pull.rs:1217) and doubles, and its
+    ///   densest form, `<a/>x`, is two nodes in five bytes: 86.4 per byte when the reservation
+    ///   fits, 172.8 just after a doubling; the review measured 132.4 at the switch.
+    /// - Per node besides the arena (`PER_NODE_MILLI`): 86.9 bytes, 14.48 per byte.
+    /// - Per byte of markup, the most any markup costs: an attribute is at least 5 bytes (` a=""`)
+    ///   and 96 in its element's exactly sized vector (src/pull.rs:877); an ID attribute (`ID`,
+    ///   `Id`, `id`, `AssertionID`) is at least 6 and also an entry in bergshamra's ID map
+    ///   (`String` and `NodeId`, 32 bytes, 113.1 at the map's peak; bergshamra-dsig
+    ///   src/verify.rs:3808), (96 + 113.1) / 6, 34.86 per byte. Less than that: a decoded
+    ///   attribute value's string starts at 32 bytes and doubles (src/parser.rs:746), 21.3 per byte
+    ///   for a 6-byte attribute and 34.6 with an ID; a namespace declaration is at least 9 bytes
+    ///   (` xmlns=""`) in a vector grown by pushes from 4 (src/pull.rs:646), 21.3 per byte; decoded
+    ///   text doubles, 2 per byte; exclusive c14n copies a prefix at most 4 times for each open
+    ///   element (src/exclusive.rs:212-348), 4 per byte of prefix; its SignedInfo is canonicalized
+    ///   into a vector that doubles (src/verify.rs:421), at most 4 bytes for each byte of it (a
+    ///   `>` in text becomes `&gt;`), 8 per byte.
+    /// - The copies of a URI written with a reference, at most L (`with_max_retained_bytes`), and
+    ///   exactly sized: 1 per byte.
+    /// - The response, decoded, kept while it is parsed: 1 per byte. Before the parse `accept`
+    ///   holds the base64 with its whitespace removed, a `String` that doubles (2 * 4/3 per byte),
+    ///   and the decoded bytes (1), 3.7 per byte, less than it holds after.
+    ///
+    /// 36 + 14.48 + 34.86 + 1 + 1 = 87.33, rounded up: 88. Measured, the most from 64 KiB is 56.3
+    /// per byte, a declaration on each element inside the signed assertion.
+    ///
+    /// The fixed part, 982,488 bytes: the arena's room past L / 6, 3 nodes (648); one start tag's
+    /// URI copies past the retained limit, 65 names of 256 bytes (16,640); for each of 64 open
+    /// elements, c14n's attribute list (64 * 96), its prefix set (73 entries, 128 buckets of 25
+    /// bytes, 4,824 at its peak) and its namespace changes (64 * 48), 898,560; the 73 bindings c14n
+    /// renders, each URI and its entry kept 3 times (66,576); the walks' first nodes (64). With the
+    /// pinned keys loaded again (the whole of `SIGNED`'s check besides its arena is 24 KB): under
+    /// 1 MiB.
+    const HEAP_PER_BYTE: usize = (NODE * 1000 / BYTES_PER_NODE
+        + PER_NODE_MILLI / BYTES_PER_NODE
+        + (ATTRIBUTE * 1000 + table_peak_milli(32)) / 6
+        + 1000
+        + 1000)
+        .div_ceil(1000);
     const HEAP_BASE_BYTES: usize = 1 << 20;
 
     #[test]
+    fn the_heap_bound_was_derived_for_this_uppsala() {
+        // An uppsala upgrade forces the bound to be derived again, and so does a size it rests on.
+        let lock = include_str!("../Cargo.lock");
+        let version = lock
+            .split("[[package]]")
+            .find(|p| p.lines().any(|l| l == "name = \"uppsala\""))
+            .and_then(|p| p.lines().find_map(|l| l.strip_prefix("version = \"")))
+            .map(|v| v.trim_end_matches('"'));
+        assert_eq!(
+            version,
+            Some(DERIVED_FOR_UPPSALA),
+            "Cargo.lock's uppsala is not the one HEAP_PER_BYTE was derived from; derive it again"
+        );
+        assert_eq!(uppsala::dom::NODE_BYTES, NODE);
+        assert_eq!(std::mem::size_of::<uppsala::Attribute<'_>>(), ATTRIBUTE);
+        assert_eq!(
+            std::mem::size_of::<(std::borrow::Cow<'_, str>, std::borrow::Cow<'_, str>)>(),
+            DECLARATION
+        );
+        assert_eq!(std::mem::size_of::<(String, NodeId)>(), 32);
+        assert_eq!(HEAP_PER_BYTE, 88);
+    }
+
+    /// `unit` repeated inside `<r>`, the rest of `len` bytes text.
+    fn filled(unit: &dyn Fn(usize) -> String, len: usize) -> String {
+        let mut out = String::from("<r>");
+        for i in 0.. {
+            let u = unit(i);
+            if out.len() + u.len() + "</r>".len() > len {
+                break;
+            }
+            out.push_str(&u);
+        }
+        out.push_str(&"x".repeat(len - out.len() - "</r>".len()));
+        out.push_str("</r>");
+        out
+    }
+
+    /// The same, inside an AttributeValue of the signed response, `len` bytes in all, so the
+    /// signature checks run over it.
+    fn filled_signed(unit: &dyn Fn(usize) -> String, len: usize) -> String {
+        let wrap = |fill: &str| {
+            SIGNED.replacen(
+                "</saml:AttributeStatement>",
+                &format!(
+                    "<saml:Attribute Name=\"x\"><saml:AttributeValue>{fill}</saml:AttributeValue>\
+                     </saml:Attribute></saml:AttributeStatement>"
+                ),
+                1,
+            )
+        };
+        let inner = len - wrap("").len();
+        let xml = wrap(&filled(unit, inner));
+        assert_eq!(xml.len(), len);
+        xml
+    }
+
+    /// A name from `i`, distinct for each `i`.
+    fn name(i: usize) -> String {
+        let letters = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+        let mut n = String::new();
+        let mut i = i;
+        loop {
+            n.push(letters[i % letters.len()] as char);
+            i /= letters.len();
+            if i == 0 {
+                return n;
+            }
+        }
+    }
+
+    /// A repeated piece of a document, from its index.
+    type Unit = Box<dyn Fn(usize) -> String>;
+
+    /// The densest form of each kind of thing `accept` keeps per byte: nodes past the cap and at
+    /// it, attributes, ID attributes, namespace declarations, decoded values.
+    fn densest_forms() -> Vec<(&'static str, Unit)> {
+        vec![
+            ("two nodes in 5 bytes", Box::new(|_| "<a/>x".to_owned())),
+            (
+                "two nodes in 12 bytes",
+                Box::new(|_| "<a/>xxxxxxxx".to_owned()),
+            ),
+            (
+                "64 attributes an element",
+                Box::new(|_| {
+                    let attrs: String = (0..64).map(|i| format!(" {}=\"\"", name(i))).collect();
+                    format!("<a{attrs}/>")
+                }),
+            ),
+            (
+                "ID attributes",
+                Box::new(|i| {
+                    let k = name(i);
+                    format!("<a ID=\"{k}\" Id=\"{k}.\" id=\"{k}-\" AssertionID=\"{k}_\"/>")
+                }),
+            ),
+            (
+                "a declaration an element",
+                Box::new(|_| "<a xmlns=\"\"/>".to_owned()),
+            ),
+            (
+                "decoded values",
+                Box::new(|_| {
+                    let attrs: String = (0..64).map(|i| format!(" {}=\"&lt;\"", name(i))).collect();
+                    format!("<a{attrs}/>&lt;")
+                }),
+            ),
+        ]
+    }
+
+    #[test]
+    fn the_parse_reserves_its_node_arena_once() {
+        // At the cap a document parses into an arena of exactly the cap and its two spare nodes,
+        // at every size, either side of uppsala's 256 KiB switch; one node more is refused.
+        for len in [600, 128 * 1024, 262_143, 262_144] {
+            let cap = len / BYTES_PER_NODE + 1;
+            // The root, then `<a/>` up to the cap, padded to `len` by an attribute on the root.
+            let at = |nodes: usize| {
+                let children = "<a/>".repeat(nodes - 1);
+                let pad = len - "<r p=\"\"></r>".len() - children.len();
+                format!("<r p=\"{}\">{children}</r>", "x".repeat(pad))
+            };
+            let xml = at(cap);
+            assert_eq!(xml.len(), len);
+            let doc = parse(&xml).unwrap();
+            assert_eq!(doc.descendants(doc.root()).len(), cap);
+            assert_eq!(doc.node_capacity(), cap + 2, "{len}");
+            let e = parse(&at(cap + 1)).unwrap_err();
+            assert!(e.contains(&format!("more than {cap} nodes")), "{len}: {e}");
+            // The densest form of all is refused, and its arena never grew past the cap's.
+            let dense = filled(&|_| "<a/>x".to_owned(), len);
+            let e = parse(&dense).unwrap_err();
+            assert!(e.contains("nodes"), "{len}: {e}");
+        }
+    }
+
+    #[test]
+    fn identity_providers_write_far_fewer_nodes_than_the_cap() {
+        // Every fixture's nodes per byte, against the cap's one in BYTES_PER_NODE.
+        let mut densest = (usize::MAX, "");
+        for (name, xml) in fixtures() {
+            let doc = parse(xml).unwrap_or_else(|e| panic!("{name}: {e}"));
+            let bytes_per_node = xml.len() / doc.descendants(doc.root()).len();
+            eprintln!("{name}: {bytes_per_node} bytes a node");
+            densest = densest.min((bytes_per_node, name));
+        }
+        assert!(densest.0 >= 2 * BYTES_PER_NODE, "{densest:?}");
+    }
+
+    #[test]
     fn accept_holds_a_bounded_multiple_of_the_response_on_the_heap() {
-        // Measured by the allocator, not by the parser: the generated documents bare and inside
-        // a signed assertion, so that canonicalization runs on them too, the wide flat document,
-        // and the fixtures that canonicalize longest.
-        let mut rng = XorShift(0x4ea9_7e57_0bad_cafe);
+        // Measured by the allocator, not by the parser: the densest form of each kind of thing
+        // accept keeps, bare and inside a signed assertion so canonicalization runs on it too,
+        // either side of uppsala's 256 KiB switch and at the largest response the form limit
+        // admits, then generated documents and every fixture.
         let mut cases: Vec<(String, String)> = Vec::new();
+        for (what, unit) in densest_forms() {
+            for len in [64 * 1024, 262_143, MAX_RESPONSE_BYTES] {
+                cases.push((format!("{what}, {len}"), filled(&*unit, len)));
+                cases.push((format!("{what}, {len}, signed"), filled_signed(&*unit, len)));
+            }
+        }
+        // The form limit's largest response decodes to two bytes more than accept reads.
+        let over = filled(&|_| "<a/>xxxxxxxx".to_owned(), MAX_RESPONSE_BYTES + 2);
+        cases.push(("past the limit".into(), over));
+        let mut rng = XorShift(0x4ea9_7e57_0bad_cafe);
         for i in 0..24 {
             let g = generated(&mut rng);
             let signed = SIGNED.replacen(
@@ -2577,23 +2857,21 @@ mod tests {
             }
             cases.push((format!("generated {i}"), g));
         }
-        let flat = format!("<r>{}</r>", "<a/>".repeat((MAX_RESPONSE_BYTES - 7) / 4));
-        cases.push(("flat".into(), flat));
         // The review's form under the URI limit: a 240-byte URI written with a reference, which
-        // uppsala copies onto each of 50,000 elements: without the parse's retained-bytes limit
-        // accept held 31 MB at once for 200 KB.
+        // uppsala copies onto each of 50,000 elements.
         let copied = format!(
             "<r xmlns=\"urn:&#x61;{}\">{}</r>",
             "a".repeat(240),
             "<c/>".repeat(50_000)
         );
         cases.push(("copied URI".into(), copied));
-        cases.push(("SimpleSAMLphp".into(), SIMPLESAMLPHP.into()));
-        cases.push(("SIGNED".into(), SIGNED.into()));
+        for (name, xml) in fixtures() {
+            cases.push((name.into(), xml.into()));
+        }
         let mut worst = (0.0f64, String::new());
         for (what, xml) in &cases {
             let encoded = STANDARD.encode(xml);
-            let sp = sp();
+            let sp = sp_with(&cfg(), ROLLOVER);
             let flow = sp.flow_for("_req1", at() + FLOW_SECS);
             let (_, held) = crate::heap::peak(|| sp.accept(&encoded, Some(&flow), at()));
             let ratio = held as f64 / xml.len() as f64;
@@ -2601,7 +2879,7 @@ mod tests {
                 "{what}: {} bytes, peak {held}, {ratio:.1} per byte",
                 xml.len()
             );
-            if ratio > worst.0 {
+            if xml.len() >= 64 * 1024 && ratio > worst.0 {
                 worst = (ratio, what.clone());
             }
             assert!(
@@ -2610,7 +2888,7 @@ mod tests {
                 xml.len()
             );
         }
-        eprintln!("worst: {:.1} per byte, {}", worst.0, worst.1);
+        eprintln!("worst from 64 KiB: {:.1} per byte, {}", worst.0, worst.1);
     }
 
     #[test]
@@ -2666,6 +2944,21 @@ mod tests {
         let flow = sp.flow_for("_req1", at() + FLOW_SECS);
         sp.accept(&xml, Some(&flow), at()).unwrap();
         refused(sp.accept(&xml, Some(&flow), at()), "already used");
+    }
+
+    #[test]
+    fn a_full_spent_table_is_busy_and_spends_nothing() {
+        // The table full of IDs still current: a valid response is turned away as busy, not
+        // refused, and spends nothing, so once the table has room the same response signs in.
+        let sp = sp();
+        sp.fill_spent(true);
+        match sp.take(SIGNED) {
+            Err(SamlError::Busy(m)) => assert!(m.contains("too many sign-ins"), "{m}"),
+            other => panic!("not busy: {other:?}"),
+        }
+        assert_eq!(lock(&sp.spent).len(), MAX_SPENT - 1);
+        sp.fill_spent(false);
+        assert_eq!(sp.take(SIGNED).unwrap().sid, SID);
     }
 
     #[test]
@@ -2747,7 +3040,8 @@ mod tests {
     #[test]
     fn quoted_text_is_cut_and_escaped() {
         assert_eq!(quoted("jdoe@corp"), "\"jdoe@corp\"");
-        assert_eq!(quoted("a\"b\\c\nd"), "\"a\\\"b\\\\c\\nd\"");
+        assert_eq!(quoted("a\"b\\c\nd"), "\"a\\u{22}b\\u{5c}c\\u{a}d\"");
+        assert_eq!(quoted("Jos\u{e9}"), "\"Jos\\u{e9}\"");
         assert_eq!(
             quoted(&"x".repeat(QUOTED_CHARS)),
             format!("\"{}\"", "x".repeat(QUOTED_CHARS))
@@ -2755,14 +3049,47 @@ mod tests {
         let long = quoted(&"x".repeat(10_000));
         assert!(long.ends_with("\"... (10000 bytes)"), "{long}");
         assert_eq!(long.len(), QUOTED_CHARS + 19);
-        // The longest escape of each character, and the longest character kept as it is.
-        for c in ['\u{2069}', '\u{9f}', '\u{1f600}'] {
-            let q = quoted(&c.to_string().repeat(1_000_000));
-            assert!(q.len() <= QUOTED_MAX_BYTES, "{c:?}: {} bytes", q.len());
-        }
+        // The longest escape, 10 bytes, a hundred times, and the longest note the inputs here
+        // reach; QUOTED_MAX_BYTES allows a 20-digit length on top.
+        let q = quoted(&'\u{10ffff}'.to_string().repeat(1_000_000));
+        assert_eq!(q.len(), 2 + QUOTED_CHARS * 10 + "... (4000000 bytes)".len());
+        assert!(q.len() <= QUOTED_MAX_BYTES, "{} bytes", q.len());
+        assert_eq!(QUOTED_MAX_BYTES, 1034);
         let hidden = "\0\t\r\n\x1b\u{7f}\u{85}\u{2028}\u{2029}\u{202a}\u{202e}\u{2066}\u{2069}";
         let q = quoted(hidden);
         assert!(!q.chars().any(|c| hidden.contains(c)), "{q}");
+    }
+
+    #[test]
+    fn quoted_keeps_printable_ascii_and_escapes_every_other_character() {
+        // The characters the deny-list let through: marks, zero-width and joiners, the byte-order
+        // mark, word joiner, soft hyphen and tags.
+        for (c, written) in [
+            ('\u{200e}', "\\u{200e}"),
+            ('\u{200f}', "\\u{200f}"),
+            ('\u{61c}', "\\u{61c}"),
+            ('\u{200b}', "\\u{200b}"),
+            ('\u{feff}', "\\u{feff}"),
+            ('\u{2060}', "\\u{2060}"),
+            ('\u{ad}', "\\u{ad}"),
+            ('\u{e0000}', "\\u{e0000}"),
+            ('\u{e0041}', "\\u{e0041}"),
+            ('\u{e007f}', "\\u{e007f}"),
+        ] {
+            assert_eq!(quoted(&c.to_string()), format!("\"{written}\""), "{c:?}");
+        }
+        // Every character: kept only if printable ASCII other than the quote and the backslash,
+        // else written as its code point, so nothing but printable ASCII reaches the output.
+        for c in (0..=0x10ffff).filter_map(char::from_u32) {
+            let q = quoted(&c.to_string());
+            let kept = (' '..='~').contains(&c) && c != '"' && c != '\\';
+            if kept {
+                assert_eq!(q, format!("\"{c}\""));
+            } else {
+                assert_eq!(q, format!("\"\\u{{{:x}}}\"", c as u32), "{c:?}");
+            }
+            assert!(q.chars().all(|o| (' '..='~').contains(&o)), "{c:?}: {q}");
+        }
     }
 
     #[test]

@@ -402,6 +402,12 @@ impl<'a> NodeData<'a> {
     }
 }
 
+/// Bytes of one node in a document's arena. The arena is one `Vec` of these,
+/// one for each element, text, CDATA, comment and processing instruction and
+/// one for the document; an element's attributes and namespace declarations
+/// are vectors of their own.
+pub const NODE_BYTES: usize = std::mem::size_of::<NodeData<'static>>();
+
 /// An XML document represented as an arena-based tree.
 ///
 /// Nodes are stored in a flat `Vec` and referenced by [`NodeId`]. This provides
@@ -458,6 +464,12 @@ pub struct Document<'a> {
 }
 
 impl<'a> Document<'a> {
+    /// Nodes the arena has room for, the document node included: its heap is
+    /// this times [`NODE_BYTES`].
+    pub fn node_capacity(&self) -> usize {
+        self.nodes.capacity()
+    }
+
     /// Create a new empty document.
     pub fn new() -> Self {
         let root_node = NodeData {

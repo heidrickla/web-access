@@ -81,6 +81,8 @@ strip = true
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 
 [dev-dependencies]
+# The SAML body deadline is tested on a paused clock.
+tokio = { version = "1", features = ["test-util"] }
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 # The SAML tests count canonical bytes directly.
 bergshamra-c14n = "=0.12.0"

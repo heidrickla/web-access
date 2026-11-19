@@ -64,3 +64,8 @@ pub fn peak<T>(f: impl FnOnce() -> T) -> (T, usize) {
     let peak = PEAK.with(Cell::get) - base;
     (out, peak.max(0) as usize)
 }
+
+/// The heap this thread holds now: what a later reading, less this one, is held across them.
+pub fn live() -> isize {
+    LIVE.with(Cell::get)
+}

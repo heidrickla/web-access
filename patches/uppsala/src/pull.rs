@@ -205,6 +205,8 @@ pub(crate) struct Tokenizer<'a> {
     max_namespace_uri_bytes: usize,
     /// Enforced by [`build_document`], which holds what is retained.
     max_retained_bytes: usize,
+    /// Enforced by [`build_document`], which holds the nodes.
+    max_nodes: usize,
 }
 
 impl<'a> Tokenizer<'a> {
@@ -226,7 +228,13 @@ impl<'a> Tokenizer<'a> {
             namespace_bindings: 0,
             max_namespace_uri_bytes: usize::MAX,
             max_retained_bytes: usize::MAX,
+            max_nodes: usize::MAX,
         }
+    }
+
+    pub(crate) fn with_max_nodes(mut self, max: usize) -> Self {
+        self.max_nodes = max;
+        self
     }
 
     pub(crate) fn with_max_namespace_uri_bytes(mut self, max: usize) -> Self {
@@ -1169,6 +1177,29 @@ fn qname_owned_len(name: &QName<'_>) -> usize {
 }
 
 impl<'a> DomSink<'a> {
+    /// A sink whose arena holds the document node and at most `max_nodes`
+    /// more, reserved once: [`Tokenizer::step`] adds at most one node, and
+    /// [`build_document`] refuses the document after the step that passes
+    /// `max_nodes`, so the arena is exactly `max_nodes + 2` long and never
+    /// grows. Refused when the arena cannot be reserved.
+    fn with_node_limit(input: &'a str, max_nodes: usize) -> XmlResult<Self> {
+        let mut doc = Document::new();
+        doc.input = input;
+        if doc.nodes.try_reserve_exact(max_nodes.saturating_add(1)).is_err() {
+            return Err(XmlError::parse(
+                format!("Room for {max_nodes} nodes cannot be reserved"),
+                0,
+                0,
+            ));
+        }
+        let root = doc.root();
+        Ok(DomSink {
+            doc,
+            stack: vec![root],
+            retained: 0,
+        })
+    }
+
     fn new(input: &'a str) -> Self {
         let mut doc = Document::new();
         doc.input = input;
@@ -1328,8 +1359,23 @@ pub(crate) fn build_document<'a>(
     input: &'a str,
     mut tokenizer: Tokenizer<'a>,
 ) -> XmlResult<Document<'a>> {
-    let mut sink = DomSink::new(input);
+    let mut sink = if tokenizer.max_nodes == usize::MAX {
+        DomSink::new(input)
+    } else {
+        DomSink::with_node_limit(input, tokenizer.max_nodes)?
+    };
     while tokenizer.step(&mut sink)? {
+        // The document node is not counted.
+        if sink.doc.nodes.len() - 1 > tokenizer.max_nodes {
+            return Err(XmlError::parse(
+                format!(
+                    "The document has more than {} nodes",
+                    tokenizer.max_nodes
+                ),
+                tokenizer.cursor.line(),
+                tokenizer.cursor.column(),
+            ));
+        }
         if sink.retained > tokenizer.max_retained_bytes {
             return Err(XmlError::parse(
                 format!(

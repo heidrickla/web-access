@@ -75,6 +75,9 @@ pub struct Parser {
     /// Most bytes of owned strings the document may hold. Unlimited by
     /// default. See [`Parser::with_max_retained_bytes`].
     max_retained_bytes: usize,
+    /// Most nodes the document may have besides the document node.
+    /// Unlimited by default. See [`Parser::with_max_nodes`].
+    max_nodes: usize,
 }
 
 impl Parser {
@@ -91,6 +94,7 @@ impl Parser {
             max_namespace_bindings: usize::MAX,
             max_namespace_uri_bytes: usize::MAX,
             max_retained_bytes: usize::MAX,
+            max_nodes: usize::MAX,
         }
     }
 
@@ -107,6 +111,7 @@ impl Parser {
             max_namespace_bindings: usize::MAX,
             max_namespace_uri_bytes: usize::MAX,
             max_retained_bytes: usize::MAX,
+            max_nodes: usize::MAX,
         }
     }
 
@@ -144,6 +149,18 @@ impl Parser {
     /// than `max` plus one start tag.
     pub fn with_max_retained_bytes(mut self, max: usize) -> Self {
         self.max_retained_bytes = max;
+        self
+    }
+
+    /// Refuse a document with more than `max` nodes besides the document
+    /// node: elements, text, CDATA, comments and processing instructions.
+    /// When set, the node arena is reserved once for `max + 2` nodes (the
+    /// document node, `max`, and the one that is refused) and never grows, so
+    /// it holds exactly `(max + 2) * NODE_BYTES` bytes whatever the input's
+    /// shape. Unset, the arena is sized by an estimate from the input's length
+    /// and grows by doubling.
+    pub fn with_max_nodes(mut self, max: usize) -> Self {
+        self.max_nodes = max;
         self
     }
 
@@ -193,7 +210,8 @@ impl Parser {
             .with_max_attributes(self.max_attributes)
             .with_max_namespace_bindings(self.max_namespace_bindings)
             .with_max_namespace_uri_bytes(self.max_namespace_uri_bytes)
-            .with_max_retained_bytes(self.max_retained_bytes);
+            .with_max_retained_bytes(self.max_retained_bytes)
+            .with_max_nodes(self.max_nodes);
         crate::pull::build_document(input, tokenizer)
     }
 }
