@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Rebuilds the browser client (web/ironrdp_web.js, web/ironrdp_web_bg.wasm) from IronRDP at the
 # pinned commit with patches/ironrdp.patch applied (README.md), checks its wasm32 dependency graph
-# against deny-client.toml, and writes its licence page (web/notices-client.html). Linux, with
-# rustup, wasm-pack 0.13.1, cargo-deny 0.20.2 and cargo-about 0.9.2 on the PATH. The build is
+# against deny-client.toml, keeps that graph as deny-client-graph.json, and writes its licence
+# page (web/notices-client.html). Linux, with rustup, wasm-pack 0.13.1, cargo-deny 0.20.2 and
+# cargo-about 0.9.2 on the PATH. The build is
 # reproducible: the same inputs give the digests recorded in README.md, which a test checks against
 # the committed files.
 set -euo pipefail
@@ -25,6 +26,12 @@ cd "$work/ironrdp/crates/ironrdp-web"
 
 rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --target wasm32-unknown-unknown
 cargo deny --locked --manifest-path Cargo.toml --config "$repo/deny-client.toml" check
+# cargo deny checks advisories against crates.io packages only, so the patched picky, sspi and
+# winscard are checked again as their crates.io releases (tools/deny-patched). It reads the wasm32
+# graph kept as deny-client-graph.json, with machine paths replaced, which CI checks on every push.
+cargo metadata --locked --format-version 1 --filter-platform wasm32-unknown-unknown \
+    | sed -e "s|$work/ironrdp|/ironrdp|g" -e "s|${CARGO_HOME:-$HOME/.cargo}|/cargo|g" > "$repo/deny-client-graph.json"
+(cd "$repo" && cargo run -q --offline --locked -p deny-patched -- --metadata deny-client-graph.json --config deny-client.toml)
 wasm-pack build --target web --release -- --locked
 
 cp pkg/ironrdp_web.js pkg/ironrdp_web_bg.wasm pkg/ironrdp_web.d.ts "$repo/web/"

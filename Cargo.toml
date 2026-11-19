@@ -73,6 +73,12 @@ windows-service = "0.8"
 # DPAPI for the local wrap of the master key, and console echo control for passphrase prompts.
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_System_Console", "Win32_System_Antimalware", "Win32_System_Registry"] }
 
+# tools/deny-patched runs the advisory check with the patched crates as their crates.io releases.
+# patches/ holds patched dependencies and tests/client-rsa is built inside an IronRDP clone: neither is a member.
+[workspace]
+members = ["tools/deny-patched"]
+exclude = ["patches", "tests/client-rsa"]
+
 [profile.release]
 strip = true
 

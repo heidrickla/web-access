@@ -80,11 +80,11 @@ jobs:
 
       - name: lint
         timeout-minutes: 15
-        run: cargo clippy --offline --locked --all-targets -- -D warnings
+        run: cargo clippy --offline --locked --workspace --all-targets -- -D warnings
 
       - name: test
         timeout-minutes: 15
-        run: cargo nextest run --offline --locked
+        run: cargo nextest run --offline --locked --workspace
 
       - name: page scripts
         timeout-minutes: 15
@@ -93,3 +93,12 @@ jobs:
       - name: dependencies
         timeout-minutes: 15
         run: cargo deny check
+
+      # cargo deny skips path and git crates: this checks the proxy's graph and the browser client's
+      # (deny-client-graph.json, written by scripts/build-client.sh) again, with patches/ crates and
+      # the IronRDP git crates as their crates.io releases.
+      - name: patched dependencies
+        timeout-minutes: 15
+        run: |
+          cargo run --offline --locked -q -p deny-patched -- --config deny.toml -- --offline --locked
+          cargo run --offline --locked -q -p deny-patched -- --metadata deny-client-graph.json --config deny-client.toml

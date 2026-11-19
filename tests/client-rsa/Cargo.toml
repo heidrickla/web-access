@@ -13,7 +13,7 @@ license = "MIT OR Apache-2.0"
 # The certificate parse ironrdp-web does (session.rs), with its features.
 x509-cert = { version = "0.3", default-features = false, features = ["std"] }
 # As ironrdp-connector takes them.
-picky = "=7.0.0-rc.25"
+picky = { version = "=7.0.0-rc.25", features = ["ssh"] }
 picky-asn1-der = "0.5"
 picky-asn1-x509 = "0.15"
 # Either side of the change; the lock decides which.

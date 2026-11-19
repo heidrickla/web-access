@@ -4,10 +4,13 @@
 //! cert: the parse ironrdp-web does on the RDCleanPath certificate (x509-cert, then the
 //! subjectPublicKey BIT STRING it hands to CredSSP), the same certificate through picky, and every
 //! truncation and single-byte corruption of it.
-//! rsa: the RSA operations the linked crates can perform (picky's PKCS#1 v1.5 signing and
-//! verification, certificate building and chain verification, PKCS#1 v1.5 and OAEP encryption and
-//! decryption, and the raw private operation winscard's emulated card signs with), on fixed keys,
-//! fixed messages and a seeded generator.
+//! rsa: picky's PKCS#1 v1.5 signing and verification, certificate building and chain verification,
+//! rsa's PKCS#1 v1.5 and OAEP encryption and decryption, and the raw private operation winscard's
+//! emulated card signs with (called here through rsa's hazmat API, as winscard calls it), on fixed
+//! keys, fixed messages and a seeded generator.
+//! picky: the two code paths patches/picky edits, key generation and the SSH private-key encoder.
+//! unbalanced: a private key whose primes are 768 and 1280 bits, imported as winscard imports a
+//! card key; rsa 0.10.0 refuses it, rsa 0.10.0-rc.18 took it.
 #![allow(deprecated)] // RsaPrivateKey and RsaPublicKey are the names both rsa versions accept.
 
 use std::fmt::Write as _;
@@ -17,6 +20,7 @@ use picky::hash::HashAlgorithm;
 use picky::key::{PrivateKey, PublicKey};
 use picky::pem::Pem;
 use picky::signature::SignatureAlgorithm;
+use picky::ssh::private_key::SshPrivateKey;
 use picky::x509::Cert;
 use picky::x509::certificate::CertificateBuilder;
 use picky::x509::date::UtcDate;
@@ -343,6 +347,111 @@ fn crypt_section(name: &str, key: &PrivateKey, public: &PublicKey, wrong: &RsaPr
     }
 }
 
+/// The OpenSSH encoding of a key, on one line, and whether it decodes back to the same key.
+fn ssh_view(key: &PrivateKey) -> String {
+    result(SshPrivateKey::try_from(key.clone()), |k| {
+        result(k.to_string(), |text| {
+            let back = SshPrivateKey::from_pem_str(&text, None).is_ok_and(|b| b == k);
+            format!("roundtrip={back} {}", text.replace(['\r', '\n'], "|"))
+        })
+    })
+}
+
+/// picky's edits for rsa 0.10.0: PrivateKey::generate_rsa (src/key/mod.rs, the primes copied out
+/// of `Odd<BoxedUint>`) and the RSA arm of the SSH private-key encoder (src/ssh/encode.rs). The
+/// generated keys are random, so their lines record properties, not bytes.
+fn picky_edit_section(keys: &[(&'static str, PrivateKey)]) {
+    for (name, key) in keys {
+        println!("picky ssh-encode {name} {}", ssh_view(key));
+    }
+    for i in 0..3u32 {
+        let line = result(PrivateKey::generate_rsa(2048), |key| {
+            let public = key.to_public_key().unwrap();
+            let bits = result(RsaPrivateKey::try_from(&key), |k| k.size().to_string());
+            let algo = SignatureAlgorithm::RsaPkcs1v15(HashAlgorithm::SHA2_256);
+            let verify = result(algo.sign(b"generated", &key), |sig| {
+                result(algo.verify(&public, b"generated", &sig), |()| String::new())
+            });
+            // The encoding itself is random with the key; keep its status and the round trip.
+            let ssh = ssh_view(&key);
+            let ssh = ssh.split(' ').take(3).collect::<Vec<_>>().join(" ");
+            format!("bytes=[{bits}] sign-verify=[{verify}] ssh=[{ssh}]")
+        });
+        println!("picky generate-rsa 2048 {i} {line}");
+    }
+}
+
+fn big(hex: &str) -> BoxedUint {
+    let bytes: Vec<u8> = (0..hex.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+        .collect();
+    BoxedUint::from_be_slice_vartime(&bytes)
+}
+
+// A 2048-bit key with 768- and 1280-bit primes, made once from a fixed seed (e = 65537).
+const UNBALANCED_N: &str = "b5a3a07f449481cfb04927d6e776812a72496635e597c2edf548641b3c768efec57318c72a4f340188b9f5eb5beb1166aa206c9dd2a453089f07a10236415cb24fc1e0b9e8328c15bb69c0388ce426482bc15fafd0a2fbd6200931b7bc4d3d1a4fbf03d64adc2904e284c4aa078e656cca70ea3bc0d092c7b412d6c8fe1e5b0b528aadd16c813aa3cb4760fa40ce537c1697f4aa5d170cbcbdfcadc1ba52c0e99a7e62a8f81eb31f086a176539228ada58b55980c938cead68b012d5da221f9068210afb5ba4f141e66d71e4377dfefdf6c694d5fee3c1fb0ab7b0dc8997384850652f9982ba80359dfddf84ee72d2bf0837541d8dfe193259d93fdbae8a7c01";
+const UNBALANCED_D: &str = "1d6de3ccdb0008c1980eb24817d1292a5c6c0205ccd6383cb5176e88c47f72645afa19534e4a98e2d569492becafa5c3c6e00c03ccce2d048ce7aa86f6381987167468d9c0d7a26a1efc5faadf40fe918642b02331f59b975cdcc07e6ecc40e5ad2f324d9e7da5031a388cd94d0ea318b367c5786c2d6be4ac52be145ec4d91861e4a453bd80dc7c40044d4f44d7c1fbb4159ff4e51fef77d7d11d931869081858dcbdf414759751a974aab85ee5106407c31b8bf6dab209e463f11384372943b5651bb19e1b25605325e2ca0a5e539d791b06e8098cb8e12983ec917fa7b36d3bd440d0e5b1a8f9980ed74ac9f9cce5958608454fcece05c9014e0eb75867d5";
+const UNBALANCED_P: &str = "c4e5ae72db9ae66aaac728a120abaa009c142f1e485efbd67111d24f746a5ba563f13b14a23d0cc00cf3c3a2539f2ee8f1bafd9cc3de5f9fb00390734f03ee8e343f4ccb5c761ef7367d51554904c097dc113c08ad3e7d507fb073c52cdcd6f7";
+const UNBALANCED_Q: &str = "ec29762cf43cb6b2fae8d3f3f98eec4283e2d37c5592921a4df3eff3d494c477e926ce1d8029d7632d5db442dfe2daf5a32cb98faa29d10a433738fd9768f64949d751f2462adfbea8663ab9ac6fba20f9d8fec0db741e07c3168fdfa06c6fbb4ff76f3ce3315eb6b34e283009959e17a783720db7ebb6ad7e36e6b30bc227868cd8d346797674678cc9e7433b8727d791d5b3e63b90b0396883a5bac6f92ec7";
+
+/// The one behavior change for smart-card keys: rsa 0.10.0's from_components wants each of two
+/// primes to fit in half the modulus, so a card key with unbalanced primes no longer imports, and
+/// every operation on it (picky signing, winscard's raw private operation) fails at the import.
+fn unbalanced_section() {
+    let name = "rsa unbalanced-768-1280";
+    let (n, e, d) = (
+        big(UNBALANCED_N),
+        BoxedUint::from(65537u32),
+        big(UNBALANCED_D),
+    );
+    let primes = vec![big(UNBALANCED_P), big(UNBALANCED_Q)];
+    let key = match PrivateKey::from_rsa_components(&n, &e, &d, &primes) {
+        Ok(k) => k,
+        Err(e) => return println!("{name} picky-key err {e}"),
+    };
+    println!(
+        "{name} picky-key {}",
+        result(key.to_pem_str(), |p| p.replace('\n', "|"))
+    );
+    println!(
+        "{name} from-components {}",
+        result(RsaPrivateKey::from_components(n, e, d, primes), |k| k
+            .size()
+            .to_string())
+    );
+    // winscard: RsaPrivateKey::try_from(&auth_pk), then rsa_decrypt_and_check on the padded digest.
+    let import = RsaPrivateKey::try_from(&key);
+    println!(
+        "{name} import {}",
+        result(import.as_ref().map_err(ToString::to_string), |k| k
+            .size()
+            .to_string())
+    );
+    if let Ok(private) = &import {
+        let mut rng = Seeded::new("unbalanced raw");
+        let mut input = vec![0u8; private.size()];
+        rng.try_fill_bytes(&mut input[1..]).unwrap();
+        let c = BoxedUint::from_be_slice_vartime(&input);
+        let out = rsa::hazmat::rsa_decrypt_and_check(private, None::<&mut Seeded>, &c);
+        println!(
+            "{name} raw {}",
+            result(out, |m| hex(&m.to_be_bytes_trimmed_vartime()))
+        );
+    }
+    let public = key.to_public_key().unwrap();
+    let algo = SignatureAlgorithm::RsaPkcs1v15(HashAlgorithm::SHA2_256);
+    println!(
+        "{name} sign {}",
+        result(algo.sign(b"card", &key), |sig| format!(
+            "{} verify=[{}]",
+            hex(&sig),
+            result(algo.verify(&public, b"card", &sig), |()| String::new())
+        ))
+    );
+    println!("{name} ssh-encode {}", ssh_view(&key));
+}
+
 fn main() {
     let dir = std::env::args()
         .nth(1)
@@ -363,4 +472,6 @@ fn main() {
         certificate_section(name, key);
         crypt_section(name, key, &public, &wrong);
     }
+    picky_edit_section(&keys);
+    unbalanced_section();
 }
