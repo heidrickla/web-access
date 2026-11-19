@@ -815,7 +815,7 @@ mod tests {
         parse_instant, CHECKS_AT_ONCE, CHECKS_WAITING, FLOW_COOKIE, FLOW_SECS, MAX_RESPONSE_BYTES,
         QUOTED_MAX_BYTES, REFUSAL_MAX_BYTES,
     };
-    use crate::web::tests::{test_app, test_app_sso, test_app_sso_directory};
+    use crate::web::tests::{test_app, test_app_local, test_app_sso, test_app_sso_directory};
     use crate::web::{router, Shared, REQUEST_DEADLINE};
     use axum::body::Body;
     use axum::http::{header, HeaderMap, Request, StatusCode};
@@ -1636,8 +1636,10 @@ mod tests {
     #[test]
     fn the_address_budget_is_the_password_one() {
         // Without a directory section the default applies, so refusals are counted all the same.
+        let local = test_app_local(true, false);
+        assert!(local.cfg.directory.is_none());
         assert_eq!(
-            test_app().saml_throttle.limit(),
+            local.saml_throttle.limit(),
             crate::config::DEFAULT_FAILED_SIGNINS_PER_ADDRESS
         );
         assert_eq!(crate::config::DEFAULT_FAILED_SIGNINS_PER_ADDRESS, 30);
@@ -1655,7 +1657,12 @@ mod tests {
 
     /// A form POST of `body`, its chunks copied out as they are read, as a connection's are.
     fn chunked(body: &str, length: Option<usize>) -> (HeaderMap, Request<Body>) {
-        let body: Arc<[u8]> = body.as_bytes().into();
+        chunked_from(body.as_bytes().into(), length)
+    }
+
+    /// As `chunked`, from bytes the caller may keep: a body freed while the heap is measured would
+    /// hide as much allocated after it.
+    fn chunked_from(body: Arc<[u8]>, length: Option<usize>) -> (HeaderMap, Request<Body>) {
         let len = body.len();
         let chunks = futures_util::stream::iter((0..len).step_by(CHUNK)).map(move |i| {
             Ok::<_, std::io::Error>(axum::body::Bytes::copy_from_slice(
@@ -1715,8 +1722,10 @@ mod tests {
             let body = format!("{name}{value}");
             assert_eq!(body.len(), ACS_BODY_LIMIT, "{what}");
             let decoded = value.replace("%41", "A").replace('+', " ");
+            let sent: Arc<[u8]> = body.as_bytes().into();
             for length in [None, Some(ACS_BODY_LIMIT)] {
-                let (headers, request) = chunked(&body, length);
+                // The test keeps `sent`, so the request's copy is not freed inside the measure.
+                let (headers, request) = chunked_from(Arc::clone(&sent), length);
                 let runtime = runtime();
                 let (read, held) =
                     crate::heap::peak(|| runtime.block_on(super::read_form(&headers, request)));
