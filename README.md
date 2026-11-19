@@ -4,6 +4,8 @@ Browser-based RDP with no third party in the session. Users sign in with their A
 
 Design record: `docs/architecture.md`.
 
+Availability under a flood is not yet bounded. What an unauthenticated sender can make the proxy hold is bounded (`docs/bounds.md`), but enough senders can still keep other users from being served, so put the proxy on an internal network or behind an authenticating front end until that work on the roadmap is done.
+
 ## Shape
 
     browser (ironrdp-web, WASM)  ──HTTPS / WebSocket──>  proxy  ──TCP 3389──>  Windows servers
@@ -243,6 +245,7 @@ Future additions. RDP comes first. Design for each is in `docs/architecture.md`.
 | Telnet | the same raw-forward mode; xterm.js plus option negotiation |
 | Kerberos for RDP | a KDC proxy endpoint; `ironrdp-web` already takes the URL |
 | HTTP(S) web interfaces | a reverse proxy: a new component, not a relay mode |
+| Availability under a flood | a ledger of every resource each entry point holds, inside hyper, tokio, rustls and ldap3 as well as this code, each with its bound, and adversarial tests over live sockets in CI |
 
 ## Windows installer
 
