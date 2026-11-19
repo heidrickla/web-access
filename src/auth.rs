@@ -121,6 +121,8 @@ pub struct Throttle {
     failures: Mutex<HashMap<String, Vec<Instant>>>,
     /// Failures allowed within the window; 0 for no limit.
     limit: usize,
+    /// When each key was last reported as over its budget, so a report goes out once a window.
+    reported: Mutex<HashMap<String, Instant>>,
 }
 
 impl Default for Throttle {
@@ -134,7 +136,29 @@ impl Throttle {
         Self {
             failures: Mutex::default(),
             limit,
+            reported: Mutex::default(),
         }
+    }
+
+    /// Failures allowed within the window; 0 for no limit.
+    pub fn limit(&self) -> usize {
+        self.limit
+    }
+
+    /// True the first time in a window that `key` is turned away for its budget: an attempt over
+    /// the budget is answered without a record, and the budget being spent is recorded once.
+    pub fn first_report(&self, key: &str) -> bool {
+        self.first_report_at(key, Instant::now())
+    }
+
+    fn first_report_at(&self, key: &str, at: Instant) -> bool {
+        let mut reported = self.reported.lock().unwrap_or_else(|p| p.into_inner());
+        reported.retain(|_, t| at.saturating_duration_since(*t) < THROTTLE_WINDOW);
+        if reported.contains_key(key) {
+            return false;
+        }
+        reported.insert(key.to_owned(), at);
+        true
     }
 
     pub fn blocked(&self, key: &str) -> bool {
@@ -262,6 +286,16 @@ mod tests {
             assert!(unlimited.take_at("192.0.2.1", start));
         }
         assert!(!unlimited.blocked_at("192.0.2.1", start));
+    }
+
+    #[test]
+    fn a_spent_budget_is_reported_once_a_window() {
+        let t = Throttle::new(2);
+        let start = Instant::now();
+        assert!(t.first_report_at("192.0.2.1", start));
+        assert!(!t.first_report_at("192.0.2.1", start + THROTTLE_WINDOW / 2));
+        assert!(t.first_report_at("192.0.2.2", start));
+        assert!(t.first_report_at("192.0.2.1", start + THROTTLE_WINDOW));
     }
 
     #[test]

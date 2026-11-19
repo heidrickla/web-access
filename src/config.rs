@@ -348,8 +348,11 @@ fn default_clock_skew() -> u64 {
     180
 }
 
+/// Seconds each directory step (connect, bind, search) may take when `timeout_secs` is not set.
+pub const DEFAULT_DIRECTORY_TIMEOUT_SECS: u64 = 10;
+
 fn default_timeout() -> u64 {
-    10
+    DEFAULT_DIRECTORY_TIMEOUT_SECS
 }
 
 fn default_max_connections() -> usize {
@@ -360,8 +363,12 @@ fn default_check_interval() -> u64 {
     600
 }
 
+/// Wrong passwords, and refused single sign-on responses, one client address may send in
+/// `auth::THROTTLE_WINDOW` when `failed_signins_per_address` is not set.
+pub const DEFAULT_FAILED_SIGNINS_PER_ADDRESS: usize = 30;
+
 fn default_failed_signins_per_address() -> usize {
-    30
+    DEFAULT_FAILED_SIGNINS_PER_ADDRESS
 }
 
 fn default_audit_days() -> u32 {

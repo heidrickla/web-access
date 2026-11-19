@@ -15,7 +15,7 @@ use crate::store::{now, StoreError, StoredCredential, User};
 use crate::vault::{credential_aad, Vault, VaultError};
 
 use axum::body::Body;
-use axum::extract::{DefaultBodyLimit, FromRequestParts, Path, Query, Request, State};
+use axum::extract::{FromRequestParts, Path, Query, Request, State};
 use axum::http::request::Parts;
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode, Uri};
 use axum::middleware::{self, Next};
@@ -380,10 +380,7 @@ pub fn router(app: Shared) -> Router {
         .route("/api/login", post(login))
         .route("/api/sign-in-methods", get(crate::sso::methods))
         .route("/api/saml/start", get(crate::sso::start))
-        .route(
-            SSO_POST,
-            post(crate::sso::acs).layer(DefaultBodyLimit::max(crate::sso::ACS_BODY_LIMIT)),
-        )
+        .route(SSO_POST, post(crate::sso::acs))
         .route("/api/saml/metadata", get(crate::sso::metadata))
         .route("/api/logout", post(logout))
         .route("/api/me", get(me))
@@ -879,7 +876,7 @@ const THROTTLED_ADDRESS: &str =
 
 /// What a client's failed sign-ins are counted against: its IPv4 address, or its IPv6 /64, since
 /// one host can hold a whole /64.
-fn client_key(peer: Option<SocketAddr>) -> String {
+pub(crate) fn client_key(peer: Option<SocketAddr>) -> String {
     match peer.map(|p| p.ip().to_canonical()) {
         Some(std::net::IpAddr::V4(v4)) => v4.to_string(),
         Some(std::net::IpAddr::V6(v6)) => {
@@ -1482,12 +1479,22 @@ pub mod tests {
     /// A proxy offering single sign-on against the identity provider of the SAML fixtures, its
     /// clock at `now`.
     pub fn test_app_sso(now: Option<i64>) -> Shared {
+        test_app_sso_directory(
+            now,
+            "[directory]\ndomain = \"corp.example.com\"\nurls = [\"ldaps://dc.corp.example.com\"]\n",
+        )
+    }
+
+    /// The same, with `directory` as its directory section, which `service_account` is added to.
+    pub fn test_app_sso_directory(now: Option<i64>, directory: &str) -> Shared {
         let mut app = build_app(
             [9; 32],
             "testhost",
             "",
-            true,
-            "service_account = \"svc\"\n[saml]\nurl = \"https://access.example.test\"\nidp_metadata = \"unused\"\n",
+            false,
+            &format!(
+                "{directory}service_account = \"svc\"\n[saml]\nurl = \"https://access.example.test\"\nidp_metadata = \"unused\"\n"
+            ),
         );
         let cfg = app.cfg.saml.clone().unwrap();
         let idp =

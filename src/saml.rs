@@ -7,9 +7,9 @@
 //! | a Response to a request this proxy issued to the same browser, used once | IdP-initiated responses, replays |
 //! | one Assertion, signed by a certificate in the IdP metadata | EncryptedAssertion, an unsigned Assertion |
 //! | exclusive c14n, RSA-SHA256/384/512, SHA-256/384/512 digests | other algorithms and transforms, comments, DTDs |
-//! | RSA signing keys of 2048 to 8192 bits | smaller RSA keys and other key types, at start |
+//! | RSA signing keys of `MIN_RSA_BITS` to `MAX_RSA_BITS` (2048 to 8192) bits | smaller RSA keys and other key types, at start |
 //! | one signature each on the Response and the Assertion, of one exact shape | anything else in or beside a signature |
-//! | responses up to 256 KiB, 64 attributes an element, 64 namespaces in scope | larger, before a signature is read |
+//! | responses up to `MAX_RESPONSE_BYTES` (256 KiB), `MAX_ATTRIBUTES` (64) attributes an element, `MAX_NAMESPACES_IN_SCOPE` (64) namespaces in scope | larger, before a signature is read |
 //!
 //! The account is the directory account whose objectSid the assertion's SID attribute names, read
 //! with the service account. A name is never matched: the site's domains share short names.
@@ -82,17 +82,21 @@ const MAX_NAMESPACE_URI_BYTES: usize = 256;
 ///   Assertion's; each SignedInfo is a few hundred bytes, inside the base.
 /// - In one canonicalization an element comes out at most as long as it went in, plus the end tag
 ///   of a self-closed element, plus a declaration of each namespace it uses that no rendered
-///   ancestor declared. Escaping adds at most 4 per byte, a `>` in text becoming `&gt;`; the 6 of a
-///   `"` in a single-quoted attribute value is a form no identity provider writes.
+///   ancestor declared. Escaping adds at most 4 per byte, a `>` in text becoming `&gt;`, in any
+///   form identity providers write; the most, 6, is a `"` in a single-quoted attribute value
+///   becoming `&quot;` (`C14N_MAX_GROWTH` in the tests), and a response made of that is refused
+///   at the budget.
 /// - The shortest element identity providers write that needs a declaration again is a null value
 ///   in SimpleSAMLphp's form, xsi declared on the Assertion: `<AttributeValue xsi:nil="true"/>`,
 ///   32 bytes unprefixed, comes out as 102 with xsi's 54-byte declaration and its end tag. That is
 ///   3.2 per byte, 6.4 under two signatures, and a response of nothing but `>` text is 8.
 ///
 /// 10 is over all of these. Measured: a both-signed response of nothing but such null values,
-/// 6.2; the SimpleSAMLphp fixture, 2,500 typed and 1,500 null values in 249 KB with xs in the
-/// PrefixList, 4.0; every other fixture, Keycloak's capture included, at most 1.3. At 256 KiB the
-/// budget is 2.5 MiB.
+/// 6.2 (`the_worst_form_identity_providers_write_fits_the_budget`); the SimpleSAMLphp fixture,
+/// 2,500 typed and 1,500 null values in 249 KB with xs in the PrefixList, 4.0; every other
+/// fixture, Keycloak's capture included, at most 1.3
+/// (`identity_providers_responses_canonicalize_well_inside_the_budget`). At `MAX_RESPONSE_BYTES`
+/// the budget is 2,637,824 bytes.
 const C14N_BYTES_PER_BYTE: usize = 10;
 const C14N_BASE_BYTES: usize = 16 * 1024;
 /// Bytes of response for each node the parse admits: a response of `len` bytes may have at most
@@ -107,9 +111,10 @@ const C14N_BASE_BYTES: usize = 16 * 1024;
 const BYTES_PER_NODE: usize = 6;
 /// Responses checked at once, each on a blocking thread, so senders cannot hold the runtime.
 pub const CHECKS_AT_ONCE: usize = 2;
-/// Responses that may wait for a check; more are turned away at once. Sign-ins come at the pace of
-/// people, and a check is a few milliseconds even at the limits (canonicalizing to the whole budget
-/// of a 220 KB response took 1.9 ms in a release build), so a full queue clears in tens of them.
+/// Responses that may wait for a check; more are turned away at once, so the bound holds whatever
+/// a check takes. Sign-ins come at the pace of people. In a release build on buildbox (4 vCPU,
+/// 2026-11-18) a check took 12.3 ms for the SimpleSAMLphp fixture and 23.75 ms for the c14n
+/// amplification form (`how_long_a_check_takes`), so a full queue clears in about 190 ms.
 pub const CHECKS_WAITING: usize = 16;
 
 #[derive(Debug, thiserror::Error)]
@@ -124,13 +129,19 @@ pub enum SamlError {
     Busy(String),
 }
 
+/// Why a response that passed was not spent: its request's deadline had passed first.
+pub const LATE: &str = "the sign-in took too long to check; try again";
+
 /// Characters of untrusted text `quoted` keeps.
 const QUOTED_CHARS: usize = 100;
 /// The longest `quoted` returns, 1,034 bytes: its opening and closing quotes, `QUOTED_CHARS`
 /// characters each escaped to at most 10 bytes (`\u{10ffff}`), and the note of the length cut
 /// off, `... (` and ` bytes)` around at most 20 digits. The tests hold it to that.
-#[cfg(test)]
-const QUOTED_MAX_BYTES: usize = 2 + QUOTED_CHARS * 10 + 5 + 20 + 7;
+pub const QUOTED_MAX_BYTES: usize = 2 + QUOTED_CHARS * 10 + 5 + 20 + 7;
+
+/// The longest refusal `accept` gives, 3,358 bytes: its own words, at most 256 bytes, and at most
+/// three pieces of quoted input. The tests hold every refusal that quotes input to it.
+pub const REFUSAL_MAX_BYTES: usize = 3 * QUOTED_MAX_BYTES + 256;
 
 /// Whether `quoted` writes `c` as it is: printable ASCII, less the quote and the backslash that
 /// would end or confuse the quote. Everything else, control, format, separator, bidirectional and
@@ -683,11 +694,25 @@ impl ServiceProvider {
     }
 
     /// Checks a SAMLResponse from the POST binding against the flow cookie it arrived with.
+    #[cfg(test)]
     pub fn accept(
         &self,
         saml_response: &str,
         flow: Option<&str>,
         now: i64,
+    ) -> Result<Verified, SamlError> {
+        self.accept_if(saml_response, flow, now, &|| true)
+    }
+
+    /// As `accept`, with `spend` asked, as the last step and under the spent table's lock, whether
+    /// the response may still be spent. When it says no, as once the request's deadline has passed,
+    /// nothing is spent and the response is `Busy`: the answer already given said to try again.
+    pub fn accept_if(
+        &self,
+        saml_response: &str,
+        flow: Option<&str>,
+        now: i64,
+        spend: &dyn Fn() -> bool,
     ) -> Result<Verified, SamlError> {
         let request_id = self.flow_request(flow, now)?;
         let compact: String = saml_response
@@ -784,6 +809,9 @@ impl ServiceProvider {
             return Err(SamlError::Busy(
                 "too many sign-ins in the last few minutes; try again shortly".into(),
             ));
+        }
+        if !spend() {
+            return Err(SamlError::Busy(LATE.into()));
         }
         spent.insert(request_key, now + FLOW_SECS + self.skew);
         spent.insert(assertion_key, expires.max(now + FLOW_SECS) + self.skew);
@@ -1945,12 +1973,22 @@ mod tests {
             FULL_SHAPE.replace(" PrefixList=\"xs\"", &format!(" PrefixList=\"{list}\""))
         };
         // The lists are signed, so a changed one no longer verifies, but it passes the shape.
-        for list in ["xs a b c d e f g", "#default xs"] {
-            refused(sp().take(&with(list)), "did not verify");
+        let prefixes = |n: usize| {
+            let mut list = vec!["xs".to_owned()];
+            list.extend((1..n).map(|i| format!("p{i}")));
+            list.join(" ")
+        };
+        let longest = format!("xs {}", "p".repeat(MAX_PREFIX_BYTES));
+        for list in [
+            prefixes(MAX_INCLUSIVE_PREFIXES),
+            "#default xs".into(),
+            longest,
+        ] {
+            refused(sp().take(&with(&list)), "did not verify");
         }
         let mut cases = Vec::new();
         for list in [
-            "xs a b c d e f g h".to_owned(),
+            prefixes(MAX_INCLUSIVE_PREFIXES + 1),
             "xs xs".to_owned(),
             format!("xs {}", "p".repeat(MAX_PREFIX_BYTES + 1)),
             "xs 1p".to_owned(),
@@ -1965,20 +2003,76 @@ mod tests {
     }
 
     #[test]
+    fn the_stated_figures_are_their_constants() {
+        // docs/architecture.md and the comments give each bound by its constant's name and this
+        // figure; the tests beside these hold each at its limit.
+        assert_eq!(MAX_RESPONSE_BYTES, 256 * 1024);
+        assert_eq!(
+            (MAX_DEPTH, MAX_ATTRIBUTES, MAX_NAMESPACES_IN_SCOPE),
+            (64, 64, 64)
+        );
+        assert_eq!((MAX_INCLUSIVE_PREFIXES, MAX_PREFIX_BYTES), (8, 64));
+        assert_eq!(MAX_NAMESPACE_URI_BYTES, 256);
+        assert_eq!(BYTES_PER_NODE, 6);
+        assert_eq!((C14N_BYTES_PER_BYTE, C14N_BASE_BYTES), (10, 16 * 1024));
+        assert_eq!(c14n_budget(MAX_RESPONSE_BYTES), 2_637_824);
+        assert_eq!((CHECKS_AT_ONCE, CHECKS_WAITING), (2, 16));
+        assert_eq!(FLOW_SECS, 300);
+        assert_eq!(MAX_SPENT, 100_000);
+        assert_eq!((MIN_RSA_BITS, MAX_RSA_BITS), (2048, 8192));
+        assert_eq!(
+            (QUOTED_CHARS, QUOTED_MAX_BYTES, REFUSAL_MAX_BYTES),
+            (100, 1034, 3358)
+        );
+    }
+
+    #[test]
+    fn elements_nest_to_the_depth_limit_and_no_deeper() {
+        let nested = |n: usize| format!("{}{}", "<a>".repeat(n), "</a>".repeat(n));
+        let deepest = (1..=2 * MAX_DEPTH as usize)
+            .take_while(|&n| parse(&nested(n)).is_ok())
+            .last()
+            .unwrap();
+        assert_eq!(deepest, MAX_DEPTH as usize);
+    }
+
+    #[test]
+    fn a_namespace_uri_of_the_limit_is_read_and_a_longer_one_is_not() {
+        let declared = |n: usize| format!("<a xmlns=\"urn:{}\"/>", "u".repeat(n - 4));
+        parse(&declared(MAX_NAMESPACE_URI_BYTES)).unwrap();
+        let e = parse(&declared(MAX_NAMESPACE_URI_BYTES + 1)).unwrap_err();
+        assert!(
+            e.contains(&format!("longer than {MAX_NAMESPACE_URI_BYTES} bytes")),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn a_flow_lasts_its_seconds_and_no_longer() {
+        let sp = sp();
+        let (_, flow) = sp.start(at());
+        assert!(sp.flow_request(Some(&flow), at() + FLOW_SECS - 1).is_ok());
+        match sp.flow_request(Some(&flow), at() + FLOW_SECS) {
+            Err(SamlError::Refused(m)) => assert!(m.contains("did not start"), "{m}"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
     fn a_response_of_256_kib_is_read_and_a_larger_one_is_not() {
         // Whitespace after the signed assertion leaves its signature whole.
         let padded = |len: usize| {
             let fill = " ".repeat(len - SIGNED.len());
             SIGNED.replacen("</samlp:Response>", &format!("{fill}</samlp:Response>"), 1)
         };
-        let at_limit = padded(256 * 1024);
-        assert_eq!(at_limit.len(), 256 * 1024);
+        let at_limit = padded(MAX_RESPONSE_BYTES);
+        assert_eq!(at_limit.len(), MAX_RESPONSE_BYTES);
         assert_eq!(sp().take(&at_limit).unwrap().sid, SID);
-        refused(sp().take(&padded(256 * 1024 + 1)), "too large");
+        refused(sp().take(&padded(MAX_RESPONSE_BYTES + 1)), "too large");
         // Measured before it is decoded: this is not base64, and is refused for its size.
         let sp = sp();
         let flow = sp.flow_for("_req1", at() + FLOW_SECS);
-        let long = "!".repeat((256 * 1024usize).div_ceil(3) * 4 + 1);
+        let long = "!".repeat(MAX_RESPONSE_BYTES.div_ceil(3) * 4 + 1);
         refused(sp.accept(&long, Some(&flow), at()), "too large");
     }
 
@@ -1996,57 +2090,71 @@ mod tests {
                 .map(|i| format!(" xmlns:{p}{i}=\"urn:{p}{i}\""))
                 .collect::<String>()
         };
+        let (a, half) = (MAX_ATTRIBUTES, MAX_NAMESPACES_IN_SCOPE / 2);
+        let too_many_attributes = format!("more than {a} attributes");
+        let too_many_attributes = Some(too_many_attributes.as_str());
+        let too_many_declarations =
+            format!("More than {MAX_NAMESPACES_IN_SCOPE} namespace declarations");
+        let too_many_declarations = Some(too_many_declarations.as_str());
         let mut wrong = Vec::new();
         for (what, xml, refusal) in [
-            ("64 attributes", format!("<r{}/>", attrs(64)), None),
+            ("the most attributes", format!("<r{}/>", attrs(a)), None),
             (
-                "65 attributes",
-                format!("<r{}/>", attrs(65)),
-                Some("more than 64 attributes"),
+                "one attribute more",
+                format!("<r{}/>", attrs(a + 1)),
+                too_many_attributes,
             ),
             (
                 "declarations are attributes",
-                format!("<r{}{}/>", attrs(60), decls("p", 5)),
-                Some("more than 64 attributes"),
+                format!("<r{}{}/>", attrs(a - 4), decls("p", 5)),
+                too_many_attributes,
             ),
             (
                 // Each sibling's declarations leave scope with it, closed by a tag or by `/>`.
-                "32 and 32 in scope, three times over",
+                "half and half in scope, three times over",
                 format!(
                     "<p0:r{}><q0:c{}/><q0:c{}></q0:c><q0:c{}/></p0:r>",
-                    decls("p", 32),
-                    decls("q", 32),
-                    decls("q", 32),
-                    decls("q", 32)
+                    decls("p", half),
+                    decls("q", half),
+                    decls("q", half),
+                    decls("q", half)
                 ),
                 None,
             ),
             (
-                "32 and 33 in scope",
-                format!("<p0:r{}><q0:c{}/></p0:r>", decls("p", 32), decls("q", 33)),
-                Some("More than 64 namespace declarations"),
+                "half and one more in scope",
+                format!(
+                    "<p0:r{}><q0:c{}/></p0:r>",
+                    decls("p", half),
+                    decls("q", half + 1)
+                ),
+                too_many_declarations,
             ),
             (
-                "a 65th attribute that repeats the first",
-                format!("<r{} a0=\"\"/>", attrs(64)),
-                Some("more than 64 attributes"),
+                "one attribute more that repeats the first",
+                format!("<r{} a0=\"\"/>", attrs(a)),
+                too_many_attributes,
             ),
             (
-                "32 and 33 in scope on an element of an undeclared prefix",
-                format!("<p0:r{}><u:c{}/></p0:r>", decls("p", 32), decls("q", 33)),
-                Some("More than 64 namespace declarations"),
+                "one more in scope on an element of an undeclared prefix",
+                format!(
+                    "<p0:r{}><u:c{}/></p0:r>",
+                    decls("p", half),
+                    decls("q", half + 1)
+                ),
+                too_many_declarations,
             ),
             // The review's forms, within the size limit: a start tag of 20,000 attributes or of
             // 10,000 declarations, and declarations spread over nesting before prefixed names.
             (
                 "a start tag of 20,000 attributes",
                 format!("<r{}/>", attrs(20_000)),
-                Some("more than 64 attributes"),
+                too_many_attributes,
             ),
             (
                 "a start tag of 10,000 declarations",
                 format!("<p0:r{}/>", decls("p", 10_000)),
-                Some("more than 64 attributes"),
+                too_many_attributes,
             ),
             (
                 "8 declarations at each of 16 levels",
@@ -2058,7 +2166,7 @@ mod tests {
                     "<p0_0:x/>".repeat(1000),
                     "</c>".repeat(16)
                 ),
-                Some("More than 64 namespace declarations"),
+                too_many_declarations,
             ),
         ] {
             match (parse(&xml), refusal) {
@@ -2071,7 +2179,7 @@ mod tests {
         // Through the sign-in: refused at the parse, before any signature is read.
         refused(
             sp().take(&format!("<samlp:Response{}/>", attrs(20_000))),
-            "more than 64 attributes",
+            &format!("more than {a} attributes"),
         );
     }
 
@@ -2314,7 +2422,7 @@ mod tests {
     fn identity_providers_responses_canonicalize_well_inside_the_budget() {
         // The budget's basis: the canonical bytes each response fixture's signatures produce, per
         // byte of the response, the Keycloak capture's Response and Assertion signatures included.
-        let mut worst = 0.0f64;
+        let (mut worst, mut others) = (0.0f64, 0.0f64);
         for (name, meta, xml) in [
             ("assertion signed", META, SIGNED),
             ("both signed", META, BOTH),
@@ -2337,8 +2445,14 @@ mod tests {
                 xml.len()
             );
             worst = worst.max(ratio);
+            if name != "SimpleSAMLphp" {
+                others = others.max(ratio);
+            }
         }
         // SimpleSAMLphp's typed and null values are the most, 4.0; the budget is over twice that.
+        // The figures C14N_BYTES_PER_BYTE's comment gives.
+        assert!((3.95..4.05).contains(&worst), "{worst}");
+        assert!(others <= 1.3, "{others}");
         assert!(2.0 * worst < C14N_BYTES_PER_BYTE as f64, "{worst}");
     }
 
@@ -2374,7 +2488,10 @@ mod tests {
         assert!(r.is_ok(), "{r:?}");
         let ratio = used as f64 / xml.len() as f64;
         eprintln!("{} bytes, {used} canonical, {ratio:.3} per byte", xml.len());
-        assert!(ratio > 4.0, "{ratio}");
+        assert!(
+            (6.15..6.25).contains(&ratio),
+            "{ratio}: the 6.2 C14N_BYTES_PER_BYTE gives"
+        );
         assert!(used < c14n_budget(xml.len()), "{used}");
     }
 
@@ -2400,12 +2517,9 @@ mod tests {
         assert_eq!(used, 0);
     }
 
-    #[test]
-    fn canonical_bytes_over_the_budget_are_refused_before_the_signature_is_checked() {
-        // The review's form: a prefix declared on the assertion with a long URI and used by
-        // thousands of its children, each of which exclusive c14n gives the declaration again.
-        // With the URI limit the review's 2.45 GB is about 45 bytes out per byte in; the budget
-        // stops it at its limit.
+    /// The review's c14n amplification form: a prefix declared on the assertion with a long URI and
+    /// used by thousands of its children, each of which exclusive c14n gives the declaration again.
+    fn c14n_amplified() -> String {
         let uri = format!("urn:{}", "p".repeat(240));
         let children = "<p:c/>".repeat(30_000);
         let a = signed_assertion();
@@ -2417,7 +2531,14 @@ mod tests {
             &a[open_end..close],
             &a[close..]
         );
-        let xml = SIGNED.replace(a, &amplified);
+        SIGNED.replace(a, &amplified)
+    }
+
+    #[test]
+    fn canonical_bytes_over_the_budget_are_refused_before_the_signature_is_checked() {
+        // With the URI limit the review's 2.45 GB is about 45 bytes out per byte in; the budget
+        // stops it at its limit.
+        let xml = c14n_amplified();
         assert!(xml.len() <= MAX_RESPONSE_BYTES, "{}", xml.len());
         let budget = c14n_budget(xml.len());
         // Unbounded it is read through, and the digest of the changed assertion differs.
@@ -2647,9 +2768,12 @@ mod tests {
     ///   for a 6-byte attribute and 34.6 with an ID; a namespace declaration is at least 9 bytes
     ///   (` xmlns=""`) in a vector grown by pushes from 4 (src/pull.rs:646), 21.3 per byte; decoded
     ///   text doubles, 2 per byte; exclusive c14n copies a prefix at most 4 times for each open
-    ///   element (src/exclusive.rs:212-348), 4 per byte of prefix; its SignedInfo is canonicalized
-    ///   into a vector that doubles (src/verify.rs:421), at most 4 bytes for each byte of it (a
-    ///   `>` in text becomes `&gt;`), 8 per byte.
+    ///   element (src/exclusive.rs:212-348), 4 per byte of prefix; a SignedInfo is canonicalized
+    ///   into a vector that doubles (src/verify.rs:421), at most `C14N_MAX_GROWTH` bytes for each
+    ///   byte of it (a `"` in a single-quoted attribute value, its Id, becomes `&quot;`), 12 per
+    ///   byte. That is under an ID attribute's 34.86 even where the two meet: the shape check
+    ///   admits a fixed set of elements and attributes in a SignedInfo, so past their fixed cost
+    ///   its bytes are attribute values and text, which add no node, attribute or map entry.
     /// - The copies of a URI written with a reference, at most L (`with_max_retained_bytes`), and
     ///   exactly sized: 1 per byte. Without that limit only the node cap would bound them, a
     ///   256-byte URI on each 6-byte element, 42.7 per byte and 95 in all; the most measured that
@@ -2659,8 +2783,10 @@ mod tests {
     ///   holds the base64 with its whitespace removed, a `String` that doubles (2 * 4/3 per byte),
     ///   and the decoded bytes (1), 3.7 per byte, less than it holds after.
     ///
-    /// 36 + 14.48 + 34.86 + 1 + 1 = 87.33, rounded up: 88. Measured, the most from 64 KiB is 56.3
-    /// per byte, a declaration on each element inside the signed assertion.
+    /// 36 + 14.48 + 34.86 + 1 + 1 = 87.33, rounded up: 88, and 24,117,248 bytes at
+    /// `MAX_RESPONSE_BYTES`. Measured, the most from 64 KiB is 56.3 per byte, a declaration on each
+    /// element inside the signed assertion
+    /// (`accept_holds_a_bounded_multiple_of_the_response_on_the_heap`).
     ///
     /// The fixed part, 982,488 bytes: the arena's room past L / 6, 3 nodes (648); one start tag's
     /// URI copies past the retained limit, 65 names of 256 bytes (16,640); for each of 64 open
@@ -2676,6 +2802,31 @@ mod tests {
         + 1000)
         .div_ceil(1000);
     const HEAP_BASE_BYTES: usize = 1 << 20;
+
+    /// The most exclusive c14n writes for one byte of input: a `"` in a single-quoted attribute
+    /// value becomes `&quot;`. Every other escape is shorter (`&amp;`, `&lt;`, `&gt;`, `&#xD;`).
+    const C14N_MAX_GROWTH: usize = 6;
+
+    #[test]
+    fn a_quote_in_a_single_quoted_value_is_the_most_a_byte_grows_in_c14n() {
+        let canonical = |xml: &str| {
+            let doc = parse(xml).unwrap();
+            bergshamra_c14n::canonicalize_doc(
+                &doc,
+                bergshamra_c14n::C14nMode::Exclusive,
+                None,
+                &[] as &[&str],
+            )
+            .unwrap()
+        };
+        // n raw bytes c14n escapes: a quote in a single-quoted value, and the next most, a `>`
+        // in text.
+        let n = 1000;
+        let quotes = canonical(&format!("<a Id='{}'/>", "\"".repeat(n))).len();
+        assert_eq!(quotes - canonical("<a Id=''/>").len(), C14N_MAX_GROWTH * n);
+        let gts = canonical(&format!("<a>{}</a>", ">".repeat(n))).len();
+        assert_eq!(gts - canonical("<a></a>").len(), 4 * n);
+    }
 
     #[test]
     fn the_heap_bound_was_derived_for_this_uppsala() {
@@ -2699,6 +2850,11 @@ mod tests {
         );
         assert_eq!(std::mem::size_of::<(String, NodeId)>(), 32);
         assert_eq!(HEAP_PER_BYTE, 88);
+        assert_eq!(HEAP_BASE_BYTES, 1 << 20);
+        assert_eq!(
+            HEAP_PER_BYTE * MAX_RESPONSE_BYTES + HEAP_BASE_BYTES,
+            24_117_248
+        );
     }
 
     /// `unit` repeated inside `<r>`, the rest of `len` bytes text.
@@ -2835,6 +2991,8 @@ mod tests {
             densest = densest.min((bytes_per_node, name));
         }
         assert!(densest.0 >= 2 * BYTES_PER_NODE, "{densest:?}");
+        // The figure BYTES_PER_NODE's comment gives.
+        assert_eq!(densest, (38, "SIMPLESAMLPHP"));
     }
 
     #[test]
@@ -2877,6 +3035,15 @@ mod tests {
             "<c/>".repeat(50_000)
         );
         cases.push(("copied URI".into(), copied));
+        // A SignedInfo whose Id is quotes, single-quoted, to the response limit: its canonical
+        // form is C14N_MAX_GROWTH times as long, in a vector that doubles.
+        let room = MAX_RESPONSE_BYTES - SIGNED.len() - " Id=''".len();
+        let quoted_id = SIGNED.replacen(
+            "<ds:SignedInfo>",
+            &format!("<ds:SignedInfo Id='{}'>", "\"".repeat(room)),
+            1,
+        );
+        cases.push(("a SignedInfo Id of quotes".into(), quoted_id));
         for (name, xml) in fixtures() {
             cases.push((name.into(), xml.into()));
         }
@@ -2901,6 +3068,46 @@ mod tests {
             );
         }
         eprintln!("worst from 64 KiB: {:.1} per byte, {}", worst.0, worst.1);
+        // The figure HEAP_PER_BYTE's comment gives.
+        assert!((56.25..56.35).contains(&worst.0), "{worst:?}");
+    }
+
+    /// How long one check takes, the SimpleSAMLphp fixture's and the c14n amplification form's,
+    /// the slowest of 20 each: the figures `CHECKS_WAITING` quotes. A measurement, not a bound, so
+    /// it runs only when asked: `cargo test --release -- --ignored how_long_a_check_takes`.
+    #[test]
+    #[ignore = "a timing, run in a release build on purpose"]
+    fn how_long_a_check_takes() {
+        for (what, xml) in [
+            ("SimpleSAMLphp", SIMPLESAMLPHP.to_owned()),
+            ("c14n amplification", c14n_amplified()),
+        ] {
+            let slowest = (0..20)
+                .map(|_| {
+                    let sp = sp();
+                    let started = std::time::Instant::now();
+                    let _ = sp.take(&xml);
+                    started.elapsed()
+                })
+                .max()
+                .unwrap();
+            eprintln!("{what}: {} bytes, slowest check {slowest:?}", xml.len());
+        }
+    }
+
+    #[test]
+    fn a_response_whose_deadline_passed_first_is_not_spent() {
+        // The request's deadline wins the race to spend: the response is Busy, nothing is spent,
+        // and the same response passes after.
+        let sp = sp();
+        let flow = sp.flow_for("_req1", at() + FLOW_SECS);
+        let encoded = STANDARD.encode(SIGNED);
+        match sp.accept_if(&encoded, Some(&flow), at(), &|| false) {
+            Err(SamlError::Busy(m)) => assert_eq!(m, LATE),
+            other => panic!("spent past its deadline: {other:?}"),
+        }
+        assert!(lock(&sp.spent).is_empty());
+        sp.accept(&encoded, Some(&flow), at()).unwrap();
     }
 
     #[test]
@@ -3025,9 +3232,6 @@ mod tests {
             "not addressed to this proxy",
         );
     }
-
-    /// The longest refusal: its own words and at most three pieces of quoted input.
-    const REFUSAL_MAX_BYTES: usize = 3 * QUOTED_MAX_BYTES + 256;
 
     /// Text a sender chose: long, with line breaks, an escape, a bidirectional override and a
     /// quote, as XML character references where it goes into the response.

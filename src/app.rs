@@ -60,6 +60,10 @@ pub struct App {
     pub throttle: crate::auth::Throttle,
     /// Failed directory sign-ins, per client address.
     pub address_throttle: crate::auth::Throttle,
+    /// Single sign-on responses refused, per client address, against the same budget.
+    pub saml_throttle: crate::auth::Throttle,
+    /// Single sign-on refusals on their way to the activity log, written off the response path.
+    pub refusals: crate::sso::RefusalLog,
     /// How the directory account checks last went, for the Migration tab.
     pub revocation: Mutex<RevocationHealth>,
     /// Files on the clipboard channel are scanned before they are passed on; none when off.
@@ -168,6 +172,14 @@ impl App {
             .directory
             .as_ref()
             .map_or(0, |d| d.failed_signins_per_address);
+        // Single sign-on refusals are counted whether or not a directory is configured: without
+        // one nothing can sign in, but a sender can still be refused.
+        let saml_per_address = cfg
+            .directory
+            .as_ref()
+            .map_or(crate::config::DEFAULT_FAILED_SIGNINS_PER_ADDRESS, |d| {
+                d.failed_signins_per_address
+            });
         Self {
             secure_cookies,
             host_name,
@@ -189,6 +201,8 @@ impl App {
             packaged: tokio::sync::Notify::new(),
             throttle: crate::auth::Throttle::default(),
             address_throttle: crate::auth::Throttle::new(per_address),
+            saml_throttle: crate::auth::Throttle::new(saml_per_address),
+            refusals: crate::sso::RefusalLog::new(),
             revocation: Mutex::new(RevocationHealth::default()),
             scan,
             notices: crate::scan::Notices::default(),
