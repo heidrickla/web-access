@@ -96,9 +96,9 @@ jobs:
 
       # cargo deny skips path and git crates: this checks the proxy's graph and the browser client's
       # (deny-client-graph.json, written by scripts/build-client.sh) again, with patches/ crates and
-      # the IronRDP git crates as their crates.io releases.
+      # IronRDP's crates as their crates.io releases.
       - name: patched dependencies
         timeout-minutes: 15
         run: |
           cargo run --offline --locked -q -p deny-patched -- --config deny.toml -- --offline --locked
-          cargo run --offline --locked -q -p deny-patched -- --metadata deny-client-graph.json --config deny-client.toml
+          cargo run --offline --locked -q -p deny-patched -- --metadata deny-client-graph.json --foreign-workspace --config deny-client.toml

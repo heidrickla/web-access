@@ -27,7 +27,7 @@ Notable changes, newest first. Versions follow semantic versioning; the MSI and 
 - The Migration tab shows how the directory account checks last went; the Activity tab records when they start failing and when they recover.
 - Cancel on an uploaded import releases it on the proxy.
 - Third-party licence pages for the proxy and the browser client, at `/notices` and `/notices-client`, linked from every page and installed beside the binary with `LICENSE.txt`.
-- `scripts/build-client.sh` rebuilds the browser client from a pinned IronRDP commit and checks its wasm32 dependencies against `deny-client.toml`; the build is reproducible and a test checks the committed files against the recorded digests. The build keeps the client's graph as `deny-client-graph.json`, and CI checks it and the proxy's graph for advisories on every push with each patched or git crate as its crates.io release (`tools/deny-patched`), which plain `cargo deny` skips.
+- `scripts/build-client.sh` rebuilds the browser client from a pinned IronRDP commit and checks its wasm32 dependencies against `deny-client.toml`; the build is reproducible and a test checks the committed files against the recorded digests. The build keeps the client's graph as `deny-client-graph.json`, and CI checks it and the proxy's graph for advisories on every push with each patched or git crate, and IronRDP's own crates, as its crates.io release (`tools/deny-patched`), which plain `cargo deny` skips; a test fails when the graph was resolved from other inputs than the committed ones.
 - The Activity tab has a filter over who, what and detail.
 - CI runs the page scripts, and a Windows job on GitHub; the forge runs the Linux job from `.gitea/workflows`.
 
