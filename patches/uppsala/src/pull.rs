@@ -180,6 +180,8 @@ enum Phase {
 struct OpenElement<'a> {
     raw_name: Cow<'a, str>,
     pushed_ns_scope: bool,
+    /// Namespace declarations on this element, counted in `namespace_bindings`.
+    declared: usize,
 }
 
 /// Shared XML tokenizer: one syntactic unit per [`Tokenizer::step`], reported
@@ -196,6 +198,10 @@ pub(crate) struct Tokenizer<'a> {
     entity_budget: usize,
     stack: Vec<OpenElement<'a>>,
     phase: Phase,
+    max_attributes: usize,
+    max_namespace_bindings: usize,
+    /// Namespace declarations on the open elements.
+    namespace_bindings: usize,
 }
 
 impl<'a> Tokenizer<'a> {
@@ -212,7 +218,20 @@ impl<'a> Tokenizer<'a> {
             entity_budget: DEFAULT_MAX_ENTITY_EXPANSION,
             stack: Vec::new(),
             phase: Phase::Start,
+            max_attributes: usize::MAX,
+            max_namespace_bindings: usize::MAX,
+            namespace_bindings: 0,
         }
+    }
+
+    pub(crate) fn with_max_attributes(mut self, max: usize) -> Self {
+        self.max_attributes = max;
+        self
+    }
+
+    pub(crate) fn with_max_namespace_bindings(mut self, max: usize) -> Self {
+        self.max_namespace_bindings = max;
+        self
     }
 
     pub(crate) fn with_max_depth(mut self, max_depth: u32) -> Self {
@@ -621,6 +640,17 @@ impl<'a> Tokenizer<'a> {
                 &mut self.entity_cache,
                 &mut self.entity_budget,
             )?;
+            // Before the duplicate scans below, which cover every earlier attribute.
+            if raw_attrs.len() + ns_decls.len() >= self.max_attributes {
+                return Err(XmlError::parse(
+                    format!(
+                        "An element has more than {} attributes",
+                        self.max_attributes
+                    ),
+                    self.cursor.line(),
+                    self.cursor.column(),
+                ));
+            }
 
             if &*attr_name == "xmlns" {
                 if ns_decls.iter().any(|(p, _)| p.is_empty()) {
@@ -710,6 +740,20 @@ impl<'a> Tokenizer<'a> {
             }
         }
 
+        // Before the scope is pushed: every prefixed name is resolved by a scan of it.
+        let declared = ns_decls.len();
+        if declared > self.max_namespace_bindings - self.namespace_bindings {
+            return Err(XmlError::parse(
+                format!(
+                    "More than {} namespace declarations are in scope",
+                    self.max_namespace_bindings
+                ),
+                self.cursor.line(),
+                self.cursor.column(),
+            ));
+        }
+        self.namespace_bindings += declared;
+
         let pushed_ns_scope = self.ns_resolver.is_some() && !ns_decls.is_empty();
         if let Some(resolver) = self.ns_resolver.as_mut() {
             if pushed_ns_scope {
@@ -731,6 +775,7 @@ impl<'a> Tokenizer<'a> {
             match self.resolve_and_close_start_tag(&tag_name, raw_attrs) {
                 Ok(parts) => parts,
                 Err(err) => {
+                    self.namespace_bindings -= declared;
                     if pushed_ns_scope {
                         if let Some(resolver) = self.ns_resolver.as_mut() {
                             resolver.pop_scope();
@@ -744,6 +789,7 @@ impl<'a> Tokenizer<'a> {
 
         if self_closing {
             sink.end_element(start_pos, byte_end, depth);
+            self.namespace_bindings -= declared;
             if pushed_ns_scope {
                 if let Some(resolver) = self.ns_resolver.as_mut() {
                     resolver.pop_scope();
@@ -753,6 +799,7 @@ impl<'a> Tokenizer<'a> {
             self.stack.push(OpenElement {
                 raw_name: tag_name,
                 pushed_ns_scope,
+                declared,
             });
         }
         Ok(())
@@ -868,6 +915,7 @@ impl<'a> Tokenizer<'a> {
 
         // After the pop, the stack length equals this element's depth.
         sink.end_element(start, self.cursor.pos, self.stack.len() as u32);
+        self.namespace_bindings -= open.declared;
         if open.pushed_ns_scope {
             if let Some(resolver) = self.ns_resolver.as_mut() {
                 resolver.pop_scope();

@@ -63,6 +63,12 @@ pub struct Parser {
     /// DTD are rejected while the rest of the DTD is still parsed. Off by
     /// default. See [`Parser::with_forbid_entities`].
     forbid_entities: bool,
+    /// Most attributes, namespace declarations included, on one element.
+    /// Unlimited by default. See [`Parser::with_max_attributes`].
+    max_attributes: usize,
+    /// Most namespace declarations in scope at once. Unlimited by default.
+    /// See [`Parser::with_max_namespace_bindings`].
+    max_namespace_bindings: usize,
 }
 
 impl Parser {
@@ -75,6 +81,8 @@ impl Parser {
             max_entity_expansion: DEFAULT_MAX_ENTITY_EXPANSION,
             forbid_dtd: false,
             forbid_entities: false,
+            max_attributes: usize::MAX,
+            max_namespace_bindings: usize::MAX,
         }
     }
 
@@ -87,7 +95,26 @@ impl Parser {
             max_entity_expansion: DEFAULT_MAX_ENTITY_EXPANSION,
             forbid_dtd: false,
             forbid_entities: false,
+            max_attributes: usize::MAX,
+            max_namespace_bindings: usize::MAX,
         }
+    }
+
+    /// Refuse an element with more than `max` attributes, namespace
+    /// declarations included. Each attribute is checked against the element's
+    /// earlier ones by a scan, so without a limit one start tag costs the square
+    /// of its attribute count.
+    pub fn with_max_attributes(mut self, max: usize) -> Self {
+        self.max_attributes = max;
+        self
+    }
+
+    /// Refuse a document with more than `max` namespace declarations in scope
+    /// at once. A prefix is resolved by a scan of the declarations in scope, so
+    /// without a limit each prefixed name costs their count.
+    pub fn with_max_namespace_bindings(mut self, max: usize) -> Self {
+        self.max_namespace_bindings = max;
+        self
     }
 
     /// Override the maximum element-nesting depth. Returns `self` so it can
@@ -132,7 +159,9 @@ impl Parser {
             .with_max_depth(self.max_depth)
             .with_max_entity_expansion(self.max_entity_expansion)
             .with_forbid_dtd(self.forbid_dtd)
-            .with_forbid_entities(self.forbid_entities);
+            .with_forbid_entities(self.forbid_entities)
+            .with_max_attributes(self.max_attributes)
+            .with_max_namespace_bindings(self.max_namespace_bindings);
         crate::pull::build_document(input, tokenizer)
     }
 }
