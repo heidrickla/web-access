@@ -1834,7 +1834,7 @@ mod tests {
         };
         assert_eq!(bits(META_RSA_2048), MIN_RSA_BITS);
         assert_eq!(bits(META_RSA_8192), MAX_RSA_BITS);
-        assert!(MAX_RSA_BITS < 8200 && 8200 - MAX_RSA_BITS <= 8);
+        const { assert!(MAX_RSA_BITS < 8200 && 8200 - MAX_RSA_BITS <= 8) };
         let mut wrong = Vec::new();
         for (what, meta, says) in [
             (
