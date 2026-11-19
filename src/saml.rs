@@ -2651,7 +2651,10 @@ mod tests {
     ///   into a vector that doubles (src/verify.rs:421), at most 4 bytes for each byte of it (a
     ///   `>` in text becomes `&gt;`), 8 per byte.
     /// - The copies of a URI written with a reference, at most L (`with_max_retained_bytes`), and
-    ///   exactly sized: 1 per byte.
+    ///   exactly sized: 1 per byte. Without that limit only the node cap would bound them, a
+    ///   256-byte URI on each 6-byte element, 42.7 per byte and 95 in all; the most measured that
+    ///   way is 84.6 ("copied URIs", signed), under the bound, so the limit has its own test
+    ///   (`a_namespace_uri_written_with_a_reference_is_not_copied_past_the_input`).
     /// - The response, decoded, kept while it is parsed: 1 per byte. Before the parse `accept`
     ///   holds the base64 with its whitespace removed, a `String` that doubles (2 * 4/3 per byte),
     ///   and the decoded bytes (1), 3.7 per byte, less than it holds after.
@@ -2781,6 +2784,15 @@ mod tests {
                 Box::new(|_| {
                     let attrs: String = (0..64).map(|i| format!(" {}=\"&lt;\"", name(i))).collect();
                     format!("<a{attrs}/>&lt;")
+                }),
+            ),
+            (
+                // A URI of the longest length, written with a reference, over elements as short as
+                // the node cap admits: uppsala copies it onto each, 42.7 bytes for each byte.
+                "copied URIs",
+                Box::new(|_| {
+                    let uri = format!("urn:&#x61;{}", "a".repeat(MAX_NAMESPACE_URI_BYTES - 5));
+                    format!("<d xmlns=\"{uri}\">{}</d>", "<ccc/>".repeat(1000))
                 }),
             ),
         ]
