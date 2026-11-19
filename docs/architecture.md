@@ -171,6 +171,8 @@ SQLite in WAL mode, one connection behind a mutex for requests. A reader and the
 
 ### Connections
 
+[bounds.md](bounds.md) lists every piece of state, file and config value with what bounds it, against an unauthenticated sender on the open internet.
+
 The listener closes connections beyond `max_connections` on accept, and a TLS handshake not finished within 10 seconds. A WebSocket keeps its connection's place under the limit until its RDP session is established or it ends. Headers must arrive within 30 seconds and a request complete within 2 minutes; exports, import uploads and import confirmations get 30 minutes. Both legs of a relay use TCP keepalive (60 seconds idle, then every 10) and no-delay; each write to the target is flushed.
 
 At most four password hashes run at once (64 MiB each). A local account that fails five sign-ins within five minutes is refused without its password being checked until the oldest failure is five minutes old. Sessions are purged and orphaned connections closed every 30 seconds, independently of the directory check.
