@@ -55,7 +55,7 @@ pub const ACS_BODY_DEADLINE: Duration =
 
 /// The longest the assertion consumer works on one POST, 110 seconds. It holds the body
 /// (`ACS_BODY_DEADLINE`, 67 s), a wait behind `CHECKS_WAITING` others and the check (16 checks two
-/// at a time at the measured 23.75 ms, under a second), and one directory lookup after the
+/// at a time at the most measured, 23.75 ms, under a second), and one directory lookup after the
 /// response is spent (connect, bind and search, each `DEFAULT_DIRECTORY_TIMEOUT_SECS`, 30 s): 98
 /// seconds, under this. It is under `web::REQUEST_DEADLINE`, 120 s, so the outer deadline never
 /// answers this route: nothing `acs` does once its own deadline passes waits, and a tokio timeout
@@ -1591,6 +1591,8 @@ mod tests {
         assert!(ACS_BODY_DEADLINE + lookup + Duration::from_secs(1) <= ACS_DEADLINE);
         assert!(ACS_DEADLINE < REQUEST_DEADLINE);
         assert_eq!(ACS_DEADLINE.as_secs(), 110);
+        assert_eq!(REQUEST_DEADLINE.as_secs(), 120);
+        assert_eq!(crate::config::DEFAULT_DIRECTORY_TIMEOUT_SECS, 10);
     }
 
     // ---- the per-address budget --------------------------------------------------------------

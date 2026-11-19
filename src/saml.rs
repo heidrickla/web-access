@@ -113,8 +113,9 @@ const BYTES_PER_NODE: usize = 6;
 pub const CHECKS_AT_ONCE: usize = 2;
 /// Responses that may wait for a check; more are turned away at once, so the bound holds whatever
 /// a check takes. Sign-ins come at the pace of people. In a release build on buildbox (4 vCPU,
-/// 2026-11-18) a check took 12.3 ms for the SimpleSAMLphp fixture and 23.75 ms for the c14n
-/// amplification form (`how_long_a_check_takes`), so a full queue clears in about 190 ms.
+/// 2026-11-18) the slowest of 20 checks took 12.3 to 14.6 ms for the SimpleSAMLphp fixture and
+/// 22.8 to 23.75 ms for the c14n amplification form over two runs (`how_long_a_check_takes`), so a
+/// full queue clears in about 190 ms.
 pub const CHECKS_WAITING: usize = 16;
 
 #[derive(Debug, thiserror::Error)]
@@ -153,7 +154,7 @@ fn kept_as_is(c: char) -> bool {
 
 /// Text from outside, for an error or a log line: in quotes, its first `QUOTED_CHARS` characters,
 /// each written as it is or as `\u{..}` (see `kept_as_is`), then its length when longer. Refusals
-/// are kept in the audit log for 400 days, so text a sender wrote never goes there whole.
+/// are kept in the audit log for `audit_days`, so text a sender wrote never goes there whole.
 pub fn quoted(text: &str) -> String {
     let mut out = String::from("\"");
     for (i, c) in text.chars().enumerate() {
@@ -1096,7 +1097,7 @@ const SHAPE: &str = "a signature has a form this proxy does not accept";
 /// | Reference | URI = `#id`, Id? | Transforms, DigestMethod, DigestValue |
 /// | Transforms | none | Transform enveloped-signature, Transform exclusive c14n |
 /// | Transform (exclusive) | Algorithm | ec:InclusiveNamespaces? |
-/// | ec:InclusiveNamespaces | PrefixList? of at most 8 distinct short prefixes | nothing |
+/// | ec:InclusiveNamespaces | PrefixList? of at most `MAX_INCLUSIVE_PREFIXES` distinct prefixes of at most `MAX_PREFIX_BYTES` | nothing |
 /// | DigestMethod | Algorithm = SHA-2 | nothing |
 /// | KeyInfo | Id? | KeyName?, X509Data?, KeyValue?, in any order |
 /// | X509Data | none | X509Certificate, X509SubjectName, X509SKI, X509IssuerSerial, one or more, in any order |
@@ -1825,15 +1826,36 @@ mod tests {
 
     #[test]
     fn signing_keys_are_rsa_of_2048_bits_or_more() {
+        // The fixtures sit at the bounds: MIN_RSA_BITS and MAX_RSA_BITS are read, one bit under
+        // MIN_RSA_BITS is refused, and so is the next size past MAX_RSA_BITS a key generator wrote.
+        let bits = |meta| {
+            let b64: String = cert_of(meta).split_ascii_whitespace().collect();
+            signing_key_bits(&STANDARD.decode(b64).unwrap()).unwrap()
+        };
+        assert_eq!(bits(META_RSA_2048), MIN_RSA_BITS);
+        assert_eq!(bits(META_RSA_8192), MAX_RSA_BITS);
+        assert!(MAX_RSA_BITS < 8200 && 8200 - MAX_RSA_BITS <= 8);
         let mut wrong = Vec::new();
         for (what, meta, says) in [
-            ("RSA 1024", META_RSA_1024, "1024-bit RSA; at least 2048"),
-            ("RSA 2047", META_RSA_2047, "2047-bit RSA; at least 2048"),
-            ("RSA 8200", META_RSA_8200, "8200-bit RSA, too large"),
-            ("EC P-256", META_EC_P256, "key is EC, not RSA"),
+            (
+                "RSA 1024",
+                META_RSA_1024,
+                format!("1024-bit RSA; at least {MIN_RSA_BITS}"),
+            ),
+            (
+                "RSA 2047",
+                META_RSA_2047,
+                format!("{}-bit RSA; at least {MIN_RSA_BITS}", MIN_RSA_BITS - 1),
+            ),
+            (
+                "RSA 8200",
+                META_RSA_8200,
+                "8200-bit RSA, too large".to_owned(),
+            ),
+            ("EC P-256", META_EC_P256, "key is EC, not RSA".to_owned()),
         ] {
             match parse_metadata(meta) {
-                Err(SamlError::Metadata(m)) if m.contains(says) => {}
+                Err(SamlError::Metadata(m)) if m.contains(&says) => {}
                 other => wrong.push(format!("{what} -> {other:?}")),
             }
         }
@@ -2290,8 +2312,8 @@ mod tests {
 
     #[test]
     fn identity_providers_write_short_namespaces_and_no_references_in_them() {
-        // Every fixture holds no more decoded bytes than its own length, and its longest
-        // namespace URI is far under the limit.
+        // Every fixture holds no more decoded bytes than its own length, and the longest
+        // namespace URI in them is 41 bytes, far under the limit.
         let mut longest = 0;
         for (name, xml) in fixtures() {
             let doc = parse(xml).unwrap_or_else(|e| panic!("{name}: {e}"));
@@ -2304,6 +2326,7 @@ mod tests {
                 }
             }
         }
+        assert_eq!(longest, 41);
         assert!(longest <= MAX_NAMESPACE_URI_BYTES / 2, "{longest}");
     }
 
