@@ -8,19 +8,22 @@
 //! everything it holds goes with it. A connection with nothing waiting to be written is not
 //! measured, so an idle keep-alive connection or a quiet desktop is never cut by it.
 //!
-//! What the client took is the kernel's count of bytes it acknowledged, where the platform gives
-//! one (Linux, Windows), and otherwise the bytes the socket accepted. The kernel wakes a blocked
-//! writer only once a good part of its buffer is free, so accepted bytes arrive in steps far
-//! larger than the floor; acknowledged bytes follow the client's reading as it happens.
+//! What the client took is the kernel's count of bytes it acknowledged, on Linux and Windows. Only
+//! on a platform whose kernel gives no such count is it the bytes the socket accepted, which run
+//! ahead of the client by up to a send buffer.
 //!
 //! Shutdown has a terminal deadline: from the first `poll_shutdown`, the close has `teardown` to
 //! finish whatever the client does. Above TLS the same type, built with `Paced::closing`, holds the
 //! close_notify to that deadline.
+//!
+//! When the guard is dropped it hands the TCP stream back, and `settle` holds the connection until
+//! the kernel's queue for it is empty: the client must keep taking the floor while it drains, or
+//! the socket is closed abortively, which frees the queue at once. Every cut is abortive too.
 
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -97,24 +100,46 @@ impl Cut {
     }
 }
 
-/// The bytes the peer has acknowledged, by the kernel's count; None where it cannot be read.
+/// The bytes the peer has acknowledged, by the kernel's count; None where it cannot be read. And
+/// the socket's close made abortive, so the kernel drops what it still holds for the peer.
 pub trait Delivered {
     fn delivered(&self) -> Option<u64> {
         None
     }
+
+    fn abort(&self) {}
 }
 
 impl Delivered for tokio::net::TcpStream {
     fn delivered(&self) -> Option<u64> {
-        acknowledged(self)
+        counters(self).map(|c| c.acknowledged)
     }
+
+    fn abort(&self) {
+        abort(self);
+    }
+}
+
+/// SO_LINGER of zero: the close sends a reset and frees the socket's queue.
+fn abort(stream: &tokio::net::TcpStream) {
+    if let Err(e) = socket2::SockRef::from(stream).set_linger(Some(Duration::ZERO)) {
+        tracing::debug!(error = %e, "could not make the close abortive");
+    }
+}
+
+/// The kernel's view of a connection: bytes the peer acknowledged since it opened, and whether the
+/// connection is already closed, a reset received.
+#[derive(Debug, Clone, Copy)]
+struct Counters {
+    acknowledged: u64,
+    closed: bool,
 }
 
 /// Above TLS nothing is measured, only the close's deadline.
 impl<S> Delivered for tokio_rustls::server::TlsStream<S> {}
 
 #[cfg(target_os = "linux")]
-fn acknowledged(stream: &tokio::net::TcpStream) -> Option<u64> {
+fn counters(stream: &tokio::net::TcpStream) -> Option<Counters> {
     use std::os::fd::AsRawFd;
     // SAFETY: tcp_info is plain data, for which all zeroes is a valid value.
     let mut info: libc::tcp_info = unsafe { std::mem::zeroed() };
@@ -131,13 +156,19 @@ fn acknowledged(stream: &tokio::net::TcpStream) -> Option<u64> {
     };
     // A kernel older than the field (4.1) returns a shorter struct.
     let needed = std::mem::offset_of!(libc::tcp_info, tcpi_bytes_acked) + 8;
-    (rc == 0 && len as usize >= needed).then_some(info.tcpi_bytes_acked)
+    // TCP_CLOSE in the kernel's state numbering.
+    (rc == 0 && len as usize >= needed).then_some(Counters {
+        acknowledged: info.tcpi_bytes_acked,
+        closed: info.tcpi_state == 7,
+    })
 }
 
 #[cfg(windows)]
-fn acknowledged(stream: &tokio::net::TcpStream) -> Option<u64> {
+fn counters(stream: &tokio::net::TcpStream) -> Option<Counters> {
     use std::os::windows::io::AsRawSocket;
-    use windows_sys::Win32::Networking::WinSock::{TCP_INFO_v0, WSAIoctl, SIO_TCP_INFO};
+    use windows_sys::Win32::Networking::WinSock::{
+        TCP_INFO_v0, WSAIoctl, SIO_TCP_INFO, TCPSTATE_CLOSED,
+    };
     let version: u32 = 0;
     let mut info = TCP_INFO_v0::default();
     let mut returned = 0u32;
@@ -156,17 +187,96 @@ fn acknowledged(stream: &tokio::net::TcpStream) -> Option<u64> {
             None,
         )
     };
-    // Sent, less what was sent again and what is still unacknowledged. Counting a resend as
-    // progress would let a client that never acknowledges look as if it were reading.
-    (rc == 0).then(|| {
-        info.BytesOut
-            .saturating_sub(u64::from(info.BytesRetrans) + u64::from(info.BytesInFlight))
+    // BytesOut counts every transmission, a resend included, so what the peer acknowledged is it
+    // less what was sent again and what is still in flight.
+    (rc == 0).then(|| Counters {
+        acknowledged: info
+            .BytesOut
+            .saturating_sub(u64::from(info.BytesRetrans) + u64::from(info.BytesInFlight)),
+        closed: info.State == TCPSTATE_CLOSED,
     })
 }
 
 #[cfg(not(any(target_os = "linux", windows)))]
-fn acknowledged(_: &tokio::net::TcpStream) -> Option<u64> {
+fn counters(_: &tokio::net::TcpStream) -> Option<Counters> {
     None
+}
+
+/// What one connection's guard has handed to the kernel, and whether a guard on it cut it, kept
+/// past the guard itself for `settle`.
+#[derive(Debug, Default)]
+pub struct Ledger {
+    written: AtomicU64,
+    cut: AtomicBool,
+}
+
+impl Ledger {
+    fn was_cut(&self) -> bool {
+        self.cut.load(Ordering::SeqCst)
+    }
+}
+
+/// How a connection's socket was closed once its guard let it go.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Settled {
+    /// The kernel's queue drained, then a graceful close.
+    Drained,
+    /// Closed with a reset, the queue dropped: the connection had been cut, or its client fell
+    /// under the floor while the queue drained.
+    Aborted,
+    /// No count to drain by on this platform: closed at once.
+    Unmeasured,
+}
+
+/// After the last write: holds the connection until the kernel has delivered what it queued, the
+/// client taking `pace.floor_bytes` in every `pace.window` or the whole remainder; otherwise, or
+/// if the connection was cut, the close is abortive. Bounded by the queue at the floor's pace.
+pub async fn settle(
+    stream: tokio::net::TcpStream,
+    ledger: &Ledger,
+    pace: Pace,
+    watch: Option<&Watch>,
+) -> Settled {
+    if ledger.was_cut() {
+        abort(&stream);
+        return Settled::Aborted;
+    }
+    let written = ledger.written.load(Ordering::SeqCst);
+    // The FIN takes a sequence number on some kernels' count: a single byte is drained.
+    let queued = |c: Counters| match c.closed {
+        true => 0,
+        false => written.saturating_sub(c.acknowledged),
+    };
+    let Some(first) = counters(&stream) else {
+        return Settled::Unmeasured;
+    };
+    let step = (pace.window / 20).clamp(Duration::from_millis(5), Duration::from_millis(250));
+    let mut at_start = queued(first);
+    let mut window_ends = Instant::now() + pace.window;
+    loop {
+        let Some(now) = counters(&stream).map(queued) else {
+            return Settled::Unmeasured;
+        };
+        if now <= 1 {
+            // The FIN first, as a shutdown would have sent it: a close with request bytes still
+            // unread sends a reset, which must not overtake the end of the answer.
+            let _ = socket2::SockRef::from(&stream).shutdown(std::net::Shutdown::Write);
+            return Settled::Drained;
+        }
+        if Instant::now() >= window_ends {
+            let floor = (pace.floor_bytes as u64).min(at_start);
+            if at_start - now.min(at_start) < floor {
+                abort(&stream);
+                if let Some(w) = watch {
+                    w.add(&w.cut, true);
+                }
+                return Settled::Aborted;
+            }
+            at_start = now;
+            window_ends = Instant::now() + pace.window;
+        }
+        tokio::time::sleep(step).await;
+    }
 }
 
 /// What tests watch: streams waiting on a full socket now, streams cut, connections ended, and the
@@ -241,7 +351,11 @@ impl Watch {
 
 /// A stream whose writes are held to a floor while they wait, and whose close has a deadline.
 pub struct Paced<S> {
-    io: S,
+    /// Always present until the guard is dropped and hands it back.
+    io: Option<S>,
+    ledger: Arc<Ledger>,
+    /// Takes the stream when the guard is dropped.
+    hand_back: Option<Box<dyn FnOnce(S) + Send>>,
     pace: Pace,
     /// False for the layer above TLS, which keeps only the close's deadline.
     measured: bool,
@@ -252,7 +366,8 @@ pub struct Paced<S> {
     since: Option<Instant>,
     /// When the last wait ended: a wait after a whole window without one starts a fresh window.
     last_wait: Option<Instant>,
-    /// Bytes the socket accepted in this window while it was in backpressure.
+    /// Bytes the socket accepted in this window while it was in backpressure: what the client took
+    /// only where the kernel gives no acknowledged count.
     accepted: u64,
     /// The kernel's acknowledged count when this window began.
     delivered_at_start: Option<u64>,
@@ -263,17 +378,36 @@ pub struct Paced<S> {
 impl<S: Delivered> Paced<S> {
     /// The guard on a TCP stream: the floor and the close's deadline.
     pub fn new(io: S, pace: Pace, watch: Option<Arc<Watch>>) -> Self {
-        Self::build(io, pace, true, watch)
+        Self::build(io, pace, true, watch, Arc::default())
     }
 
-    /// The layer above TLS: the close's deadline only, since the floor is measured below it.
-    pub fn closing(io: S, pace: Pace) -> Self {
-        Self::build(io, pace, false, None)
+    /// The layer above TLS: the close's deadline only, since the floor is measured below it. A
+    /// cut here is recorded in the ledger of the guard below.
+    pub fn closing(io: S, pace: Pace, ledger: Arc<Ledger>) -> Self {
+        Self::build(io, pace, false, None, ledger)
     }
 
-    fn build(io: S, pace: Pace, measured: bool, watch: Option<Arc<Watch>>) -> Self {
+    /// The stream goes to `to` when the guard is dropped, instead of being closed.
+    pub fn handing_back(mut self, to: impl FnOnce(S) + Send + 'static) -> Self {
+        self.hand_back = Some(Box::new(to));
+        self
+    }
+
+    pub fn ledger(&self) -> Arc<Ledger> {
+        Arc::clone(&self.ledger)
+    }
+
+    fn build(
+        io: S,
+        pace: Pace,
+        measured: bool,
+        watch: Option<Arc<Watch>>,
+        ledger: Arc<Ledger>,
+    ) -> Self {
         Self {
-            io,
+            io: Some(io),
+            ledger,
+            hand_back: None,
             pace,
             measured,
             watch,
@@ -299,23 +433,35 @@ impl<S: Delivered> Paced<S> {
         if !self.banked.is_zero() {
             self.accepted += n as u64;
         }
+        if self.measured {
+            self.ledger.written.fetch_add(n as u64, Ordering::SeqCst);
+        }
+    }
+
+    fn io(&mut self) -> &mut S {
+        self.io
+            .as_mut()
+            .expect("the stream is held until the guard is dropped")
+    }
+
+    fn delivered(&self) -> Option<u64> {
+        self.io.as_ref().and_then(Delivered::delivered)
     }
 
     /// A window begins: what was taken is counted from here.
     fn start_window(&mut self) {
         self.banked = Duration::ZERO;
         self.accepted = 0;
-        self.delivered_at_start = self.io.delivered();
+        self.delivered_at_start = self.delivered();
     }
 
-    /// What the client took in this window: the kernel's acknowledged bytes where it counts them,
-    /// and never less than what the socket accepted.
+    /// What the client took in this window: the kernel's acknowledged bytes, or, only where the
+    /// kernel gives no such count, what the socket accepted.
     fn taken(&self) -> u64 {
-        let acknowledged = match (self.delivered_at_start, self.io.delivered()) {
+        match (self.delivered_at_start, self.delivered()) {
             (Some(start), Some(now)) => now.saturating_sub(start),
-            _ => 0,
-        };
-        acknowledged.max(self.accepted)
+            _ => self.accepted,
+        }
     }
 
     /// A write, flush or shutdown is waiting on the socket. Pending, with the timer set to wake the
@@ -383,6 +529,10 @@ impl<S: Delivered> Paced<S> {
     }
 
     fn cut(&mut self, why: Cut) -> Poll<io::Result<()>> {
+        self.ledger.cut.store(true, Ordering::SeqCst);
+        if let Some(io) = &self.io {
+            io.abort();
+        }
         if let Some(w) = &self.watch {
             if self.since.take().is_some() {
                 w.add(&w.stalled, false);
@@ -429,6 +579,9 @@ impl<S> Drop for Paced<S> {
         if let (Some(w), Some(_)) = (&self.watch, self.since) {
             w.add(&w.stalled, false);
         }
+        if let (Some(to), Some(io)) = (self.hand_back.take(), self.io.take()) {
+            to(io);
+        }
     }
 }
 
@@ -438,7 +591,8 @@ impl<S: AsyncRead + Unpin> AsyncRead for Paced<S> {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().io).poll_read(cx, buf)
+        let io = self.get_mut().io.as_mut();
+        Pin::new(io.expect("the stream is held until the guard is dropped")).poll_read(cx, buf)
     }
 }
 
@@ -456,7 +610,7 @@ impl<S: AsyncWrite + Delivered + Unpin> AsyncWrite for Paced<S> {
             true => &buf[..buf.len().min(WRITE_CHUNK_BYTES)],
             false => buf,
         };
-        let polled = Pin::new(&mut this.io).poll_write(cx, buf);
+        let polled = Pin::new(this.io()).poll_write(cx, buf);
         this.paced(cx, polled, |n| *n)
     }
 
@@ -470,7 +624,7 @@ impl<S: AsyncWrite + Delivered + Unpin> AsyncWrite for Paced<S> {
             return Poll::Ready(Err(e));
         }
         if !this.measured {
-            let polled = Pin::new(&mut this.io).poll_write_vectored(cx, bufs);
+            let polled = Pin::new(this.io()).poll_write_vectored(cx, bufs);
             return this.paced(cx, polled, |n| *n);
         }
         // The leading slices, the last one cut, up to one chunk.
@@ -485,12 +639,12 @@ impl<S: AsyncWrite + Delivered + Unpin> AsyncWrite for Paced<S> {
             used += 1;
             room -= take;
         }
-        let polled = Pin::new(&mut this.io).poll_write_vectored(cx, &chunk[..used]);
+        let polled = Pin::new(this.io()).poll_write_vectored(cx, &chunk[..used]);
         this.paced(cx, polled, |n| *n)
     }
 
     fn is_write_vectored(&self) -> bool {
-        self.io.is_write_vectored()
+        self.io.as_ref().is_some_and(AsyncWrite::is_write_vectored)
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -498,19 +652,24 @@ impl<S: AsyncWrite + Delivered + Unpin> AsyncWrite for Paced<S> {
         if let Some(e) = this.past_close() {
             return Poll::Ready(Err(e));
         }
-        let polled = Pin::new(&mut this.io).poll_flush(cx);
+        let polled = Pin::new(this.io()).poll_flush(cx);
         this.paced(cx, polled, |()| 0)
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
+        // A stream handed back is closed by `settle` once its queue has drained, or abortively:
+        // a FIN sent now could no longer be turned into a reset on Windows.
+        if this.measured && this.hand_back.is_some() {
+            return Poll::Ready(Ok(()));
+        }
         let teardown = this.pace.teardown;
         this.close_by
             .get_or_insert_with(|| Instant::now() + teardown);
         if let Some(e) = this.past_close() {
             return Poll::Ready(Err(e));
         }
-        let polled = Pin::new(&mut this.io).poll_shutdown(cx);
+        let polled = Pin::new(this.io()).poll_shutdown(cx);
         this.paced(cx, polled, |()| 0)
     }
 }

@@ -52,18 +52,31 @@ impl ConnectionPermit {
     }
 }
 
-/// Whether a request on the connection has shown a live sign-in. `CurrentUser` sets it; from then
-/// the accept loop's lease on anonymous connections no longer applies to the connection.
-#[derive(Clone, Default)]
-pub struct SignedIn(Arc<std::sync::atomic::AtomicBool>);
+/// The connection's lease, as the accept loop keeps it: when the connection is closed, or none.
+/// A request that shows a live sign-in lifts it (`CurrentUser` marks it); the next request that
+/// does not starts it again from that request.
+#[derive(Clone)]
+pub struct SignedIn(Arc<tokio::sync::watch::Sender<Option<tokio::time::Instant>>>);
 
 impl SignedIn {
-    pub fn mark(&self) {
-        self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+    pub fn new(lease: Arc<tokio::sync::watch::Sender<Option<tokio::time::Instant>>>) -> Self {
+        Self(lease)
     }
 
-    pub fn is_set(&self) -> bool {
-        self.0.load(std::sync::atomic::Ordering::Relaxed)
+    /// A request began: a lifted lease runs again from now, `lease` long.
+    pub fn request_began(&self, lease: std::time::Duration) {
+        self.0.send_if_modified(|until| {
+            let lifted = until.is_none();
+            if lifted {
+                *until = Some(tokio::time::Instant::now() + lease);
+            }
+            lifted
+        });
+    }
+
+    /// This request showed a live sign-in.
+    pub fn mark(&self) {
+        self.0.send_replace(None);
     }
 }
 
