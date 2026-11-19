@@ -12,7 +12,6 @@ use crate::app::App;
 use crate::auth;
 use crate::saml::{
     SamlError, CHECKS_AT_ONCE, CHECKS_WAITING, FLOW_COOKIE, FLOW_SECS, LATE, MAX_RESPONSE_BYTES,
-    QUOTED_MAX_BYTES, REFUSAL_MAX_BYTES,
 };
 use crate::store::now;
 use crate::web::{self, ApiError, ApiResult, Peer, Shared};
@@ -23,9 +22,9 @@ use axum::{Extension, Json};
 use futures_util::StreamExt;
 use serde_json::json;
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::sync::{mpsc, Semaphore};
+use tokio::sync::Semaphore;
 
 /// The activity log's name for a sign-in whose account is not known yet.
 const WHO: &str = "(single sign-on)";
@@ -73,30 +72,6 @@ pub const ACS_DEADLINE: Duration = Duration::from_secs(110);
 pub const fn acs_read_held(chunk: usize) -> usize {
     ACS_BODY_LIMIT + chunk
 }
-
-/// Refusal rows waiting for the activity log, each at most `REFUSAL_ROW_MAX_BYTES`, so the queue
-/// holds at most `REFUSALS_HELD_MAX_BYTES`. The queue fills only while its writer waits for the
-/// gate (an import holds it) and refusals keep coming. A sender is refused at most
-/// `failed_signins_per_address` times in `auth::THROTTLE_WINDOW`
-/// (`DEFAULT_FAILED_SIGNINS_PER_ADDRESS`, 30 in five minutes, by default) and is then answered
-/// without a row, so it is that budget that keeps one sender from filling the queue: filling it in
-/// one window takes 34 addresses, at 31 rows each. A refusal past a full queue is answered all the
-/// same and counted, and the count is written as a row of its own once the writer gets the gate.
-pub const REFUSALS_WAITING: usize = 1024;
-
-/// The most the refusal queue holds, 4,579,328 bytes: `REFUSALS_WAITING` rows of
-/// `REFUSAL_ROW_MAX_BYTES`.
-pub const REFUSALS_HELD_MAX_BYTES: usize = REFUSALS_WAITING * REFUSAL_ROW_MAX_BYTES;
-
-/// The most a queued refusal row holds, 4,472 bytes: the actor, quoted, at most
-/// `QUOTED_MAX_BYTES`; `single sign-on: ` and the refusal, at most `REFUSAL_MAX_BYTES`; and
-/// `ROW_FIXED_BYTES`. Every row is checked against it as it is queued, in debug builds.
-pub const REFUSAL_ROW_MAX_BYTES: usize =
-    QUOTED_MAX_BYTES + "single sign-on: ".len() + REFUSAL_MAX_BYTES + ROW_FIXED_BYTES;
-
-/// A row's own bytes besides its text: its slot in the queue, two boxed strings, 32, and its
-/// share of the header of the queue's block of 32 slots, at most 32 more.
-const ROW_FIXED_BYTES: usize = 64;
 
 /// Admission to the SAML checks: `CHECKS_AT_ONCE` run, each on a blocking thread, and at most
 /// `CHECKS_WAITING` more wait for a turn. Anyone can get a flow cookie, so a check is work any
@@ -191,144 +166,6 @@ impl Default for CheckQueue {
     fn default() -> Self {
         Self::new()
     }
-}
-
-/// A refusal on its way to the activity log, each text exactly sized.
-struct Row {
-    who: Box<str>,
-    detail: Box<str>,
-}
-
-/// Refusals that found the queue full, written as one row once the writer gets to them.
-#[derive(Default)]
-struct Lost {
-    count: u64,
-    first: i64,
-    last: i64,
-}
-
-/// Single sign-on refusals go to the activity log through a queue of `REFUSALS_WAITING` drained by
-/// one writer task, so a refusal is answered at once, whatever holds the gate the log is written
-/// under. The writer starts with the first POST and ends when the app is dropped.
-pub struct RefusalLog {
-    queue: mpsc::Sender<Row>,
-    unstarted: Mutex<Option<mpsc::Receiver<Row>>>,
-    lost: Mutex<Lost>,
-}
-
-impl RefusalLog {
-    pub fn new() -> Self {
-        let (queue, rows) = mpsc::channel(REFUSALS_WAITING);
-        Self {
-            queue,
-            unstarted: Mutex::new(Some(rows)),
-            lost: Mutex::default(),
-        }
-    }
-
-    /// Starts the writer, once. It holds the app weakly, so the app's queue ending ends it.
-    pub fn start(&self, app: &Shared) {
-        if let Some(rows) = lock(&self.unstarted).take() {
-            tokio::spawn(write_refusals(Arc::downgrade(app), rows));
-        }
-    }
-
-    /// Queues a row without waiting; with the queue full the row is counted instead.
-    fn record(&self, who: &str, detail: String) {
-        debug_assert!(
-            who.len() + detail.len() + ROW_FIXED_BYTES <= REFUSAL_ROW_MAX_BYTES,
-            "a refusal row of {} bytes",
-            who.len() + detail.len()
-        );
-        let row = Row {
-            who: who.into(),
-            detail: detail.into_boxed_str(),
-        };
-        if self.queue.try_send(row).is_err() {
-            let mut lost = lock(&self.lost);
-            let at = now();
-            if lost.count == 0 {
-                lost.first = at;
-                tracing::error!(
-                    queue = REFUSALS_WAITING,
-                    "single sign-on refusals are not being recorded: the queue to the activity \
-                     log is full; the count is recorded when it drains"
-                );
-            }
-            lost.count += 1;
-            lost.last = at;
-        }
-    }
-
-    /// The refusal's error, its row queued: `single sign-on: ` and why, as it always was.
-    fn refuse(&self, who: &str, status: StatusCode, why: String) -> ApiError {
-        self.record(who, format!("single sign-on: {why}"));
-        ApiError::new(status, why)
-    }
-
-    /// The count of rows the full queue turned away, taken.
-    fn take_lost(&self) -> Option<Lost> {
-        let mut lost = lock(&self.lost);
-        (lost.count > 0).then(|| std::mem::take(&mut *lost))
-    }
-
-    /// Fills the queue, as a writer held at the gate would find it, with rows of `who` and
-    /// `detail` bytes.
-    #[cfg(test)]
-    pub fn fill(&self, who: usize, detail: usize) {
-        while self.queue.capacity() > 0 {
-            self.record(&"w".repeat(who), "d".repeat(detail));
-        }
-    }
-
-    /// Refusals turned away by a full queue and not yet written.
-    #[cfg(test)]
-    pub fn lost(&self) -> u64 {
-        lock(&self.lost).count
-    }
-}
-
-impl Default for RefusalLog {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-/// The writer: each row under a shared hold of the gate, as any request writes, and after it the
-/// count of rows a full queue turned away. A row is turned away only while the queue is full, and
-/// the rows in it come out after, so the count is written after the next of them.
-async fn write_refusals(app: Weak<App>, mut rows: mpsc::Receiver<Row>) {
-    while let Some(row) = rows.recv().await {
-        let Some(app) = app.upgrade() else {
-            return;
-        };
-        let _shared = app.gate.read().await;
-        app.store.audit(&row.who, "signin.refused", &row.detail);
-        if let Some(lost) = app.refusals.take_lost() {
-            tracing::error!(
-                lost = lost.count,
-                "single sign-on refusals were not recorded while the activity log's queue was full"
-            );
-            app.store.audit(
-                WHO,
-                "signin.refused",
-                &format!(
-                    "single sign-on: {} refusals not recorded between {} and {}: the queue of {} \
-                     to the activity log was full",
-                    lost.count,
-                    utc(lost.first),
-                    utc(lost.last),
-                    REFUSALS_WAITING
-                ),
-            );
-        }
-    }
-}
-
-/// `2026-11-18 12:00:00 UTC` from unix seconds.
-fn utc(secs: i64) -> String {
-    let (y, m, d, h, mi, s) = crate::migrate::utc_parts(secs);
-    format!("{y:04}-{m:02}-{d:02} {h:02}:{mi:02}:{s:02} UTC")
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -806,13 +643,10 @@ async fn sign_in(
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        acs_read_held, ACS_BODY_DEADLINE, ACS_BODY_LIMIT, ACS_DEADLINE, REFUSALS_HELD_MAX_BYTES,
-        REFUSALS_WAITING,
-    };
+    use super::{acs_read_held, ACS_BODY_DEADLINE, ACS_BODY_LIMIT, ACS_DEADLINE};
+    use crate::refusals::{written, REFUSALS_WAITING};
     use crate::saml::{
         parse_instant, CHECKS_AT_ONCE, CHECKS_WAITING, FLOW_COOKIE, FLOW_SECS, MAX_RESPONSE_BYTES,
-        QUOTED_MAX_BYTES, REFUSAL_MAX_BYTES,
     };
     use crate::web::tests::{test_app, test_app_local, test_app_sso, test_app_sso_directory};
     use crate::web::{router, Shared, REQUEST_DEADLINE};
@@ -963,6 +797,7 @@ mod tests {
             a.cookies
         );
         assert!(!a.cookies.iter().any(|c| c.starts_with("wa_session=")));
+        written(&app).await;
         let logged = app.store.audit_list(10, None).unwrap();
         assert!(logged.iter().any(|r| r.action == "signin.refused"
             && r.actor == "(single sign-on)"
@@ -1190,9 +1025,9 @@ mod tests {
     #[tokio::test]
     async fn a_waiting_request_holds_no_more_than_the_form_limit() {
         // A body of the limit, all of it the SAMLResponse, waits for a permit: what the request
-        // holds then, measured by the allocator on this thread, is the value once. Plain, the
-        // value is a slice of the body; with one escape it is decoded into a string that grew by
-        // doubling, whose spare room is given back.
+        // holds then, measured by the allocator on this thread, is the value once. Plain or with
+        // an escape, the form is read into one buffer and the value decoded where it lies, and
+        // that buffer, cut to the value, is what waits.
         let name = "SAMLResponse=";
         for (what, escape) in [("plain", ""), ("escaped", "%41")] {
             let app = test_app_sso(Some(at()));
@@ -1444,7 +1279,8 @@ mod tests {
         );
         assert!(refusal_rows(&app).is_empty());
         drop(import);
-        until("the refusal is recorded", || refusal_rows(&app).len() == 1).await;
+        written(&app).await;
+        assert_eq!(refusal_rows(&app).len(), 1);
     }
 
     /// A POST answered within twice the outer deadline, and how long it took.
@@ -1475,10 +1311,8 @@ mod tests {
         let (a, took) = timed(&app, idp_post(SIGNED, Some(&flow))).await;
         timed_out_at_the_acs_deadline(&a, took);
         drop(import);
-        until("the timeout is recorded", || {
-            refusal_rows(&app).iter().any(|d| d.contains("timed out"))
-        })
-        .await;
+        written(&app).await;
+        assert!(refusal_rows(&app).iter().any(|d| d.contains("timed out")));
         let again = send(&app, idp_post(SIGNED, Some(&flow))).await;
         assert!(again.body.contains("already used"), "{}", again.body);
     }
@@ -1501,12 +1335,10 @@ mod tests {
         let flow = started_flow(&app);
         let (a, took) = timed(&app, idp_post(SIGNED, Some(&flow))).await;
         timed_out_at_the_acs_deadline(&a, took);
-        until("the timeout is recorded", || {
-            refusal_rows(&app)
-                .iter()
-                .any(|d| d.contains("timed out") && d.contains("after the identity provider"))
-        })
-        .await;
+        written(&app).await;
+        assert!(refusal_rows(&app)
+            .iter()
+            .any(|d| d.contains("timed out") && d.contains("after the identity provider")));
         drop(silent);
     }
 
@@ -1539,37 +1371,13 @@ mod tests {
         assert!(clears_flow(&a), "{:?}", a.cookies);
         assert_eq!(app.refusals.lost(), 1);
         drop(import);
-        until("the count is recorded", || {
-            refusal_rows(&app).iter().any(|d| {
-                d.starts_with("single sign-on: 1 refusals not recorded between ")
-                    && d.ends_with(&format!(
-                        "the queue of {REFUSALS_WAITING} to the activity log was full"
-                    ))
-            })
-        })
-        .await;
+        written(&app).await;
+        assert!(refusal_rows(&app).iter().any(|d| {
+            d.starts_with("1 refusals not recorded between ")
+                && d.ends_with(&format!("or with its queue of {REFUSALS_WAITING} full"))
+        }));
         assert_eq!(app.refusals.lost(), 0);
         assert_eq!(refusal_rows(&app).len(), REFUSALS_WAITING + 2);
-    }
-
-    #[test]
-    fn the_refusal_queue_holds_at_most_its_derived_bytes() {
-        // Filled with rows of the longest actor and refusal: what it holds, by the allocator.
-        let log = super::RefusalLog::new();
-        let base = crate::heap::live();
-        log.fill(
-            QUOTED_MAX_BYTES,
-            "single sign-on: ".len() + REFUSAL_MAX_BYTES,
-        );
-        let held = (crate::heap::live() - base) as usize;
-        eprintln!("{held} bytes held by a full queue of the longest rows");
-        assert!(held <= REFUSALS_HELD_MAX_BYTES, "{held}");
-        assert!(
-            held > REFUSALS_HELD_MAX_BYTES * 9 / 10,
-            "{held}: not the rows"
-        );
-        assert_eq!(super::REFUSAL_ROW_MAX_BYTES, 4_472);
-        assert_eq!(REFUSALS_HELD_MAX_BYTES, 4_579_328);
     }
 
     #[tokio::test]
@@ -1622,12 +1430,10 @@ mod tests {
             assert_eq!(a.status, StatusCode::TOO_MANY_REQUESTS, "{}", a.body);
             assert!(!clears_flow(&a), "{:?}", a.cookies);
         }
-        until("the budget is recorded", || {
-            refusal_rows(&app)
-                .iter()
-                .any(|d| d.contains("unknown was refused 2 times in 5 minutes"))
-        })
-        .await;
+        written(&app).await;
+        assert!(refusal_rows(&app)
+            .iter()
+            .any(|d| d.contains("unknown was refused 2 times in 5 minutes")));
         assert_eq!(refusal_rows(&app).len(), 3, "{:?}", refusal_rows(&app));
         assert_eq!(app.saml_throttle.failures("unknown"), 2);
     }

@@ -654,8 +654,10 @@ fn me_of(app: &App, user: &User, expires: Option<i64>) -> ApiResult<Me> {
 
 const REFUSED: &str = "the username or password is not correct, or the account cannot sign in";
 
+/// The refusal's row goes to the activity log through `refusals`, within its hour's budget: the
+/// sender is not authenticated, so the row is not written on the request's path.
 fn refused(app: &App, username: &str, why: &str) -> ApiError {
-    app.store.audit(username, "signin.refused", why);
+    app.refusals.record(username, why.to_owned());
     ApiError::new(StatusCode::UNAUTHORIZED, REFUSED)
 }
 
@@ -687,6 +689,7 @@ async fn login(
     peer: Option<axum::Extension<Peer>>,
     Json(req): Json<LoginRequest>,
 ) -> ApiResult<Response> {
+    app.refusals.start(&app);
     let username = normalize_username(&req.username)
         .ok_or_else(|| ApiError::bad_request("enter your username"))?;
     if req.password.len() > 1024 {
@@ -728,11 +731,8 @@ async fn login(
     let user = match checked {
         Checked::Refused(why) => return Err(refused(&app, &username, why)),
         Checked::Told(r) => {
-            app.store.audit(
-                &username,
-                "signin.refused",
-                &format!("directory: {r} (data {})", r.code()),
-            );
+            app.refusals
+                .record(&username, format!("directory: {r} (data {})", r.code()));
             return Err(ApiError::new(StatusCode::UNAUTHORIZED, told(r)));
         }
         Checked::Local {
@@ -2067,6 +2067,47 @@ pub mod tests {
         }
     }
 
+    /// A flood of refused sign-ins writes at most the hour's budget of rows to the activity log,
+    /// and one row counting the rest; each is answered all the same.
+    #[tokio::test(start_paused = true)]
+    async fn refused_sign_ins_past_the_hours_budget_are_counted_not_written() {
+        let app = test_app_local(true, false);
+        let cost = |a: &crate::store::AuditRow| {
+            a.actor.len() + a.detail.len() + crate::refusals::ROW_STORED_BYTES
+        };
+        let mut sent = 0;
+        let mut spent = 0;
+        while spent <= 2 * crate::refusals::REFUSAL_BYTES_PER_HOUR {
+            let (status, _) = login_as(&app, "nobody", "a password").await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED);
+            sent += 1;
+            spent += "nobody".len()
+                + "no directory is configured".len()
+                + crate::refusals::ROW_STORED_BYTES;
+        }
+        crate::refusals::written(&app).await;
+        let rows = app.store.audit_list(100_000, None).unwrap();
+        let refusals: Vec<_> = rows.iter().filter(|r| r.actor == "nobody").collect();
+        let bytes: usize = refusals.iter().map(|r| cost(r)).sum();
+        eprintln!(
+            "{sent} refused, {} rows of {bytes} bytes written",
+            refusals.len()
+        );
+        assert!(bytes <= crate::refusals::REFUSAL_BYTES_PER_HOUR, "{bytes}");
+        assert!(
+            bytes > crate::refusals::REFUSAL_BYTES_PER_HOUR - 128,
+            "{bytes}"
+        );
+        // The first refusal turned away is counted at once, the rest a minute later.
+        let counts: Vec<usize> = rows
+            .iter()
+            .filter(|r| r.actor == "(refusals)")
+            .map(|r| r.detail.split(' ').next().unwrap().parse().unwrap())
+            .collect();
+        assert_eq!(counts.len(), 2, "{counts:?}");
+        assert_eq!(counts.iter().sum::<usize>(), sent - refusals.len());
+    }
+
     /// Once a client address has spent its budget, a directory sign-in is refused without a bind.
     /// This directory is never contacted, so asking it would answer unreachable, not 401.
     #[tokio::test]
@@ -2075,6 +2116,7 @@ pub mod tests {
         while app.address_throttle.take("unknown") {}
         let (status, _) = login_as(&app, "jdoe", "a password").await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
+        crate::refusals::written(&app).await;
         assert_eq!(
             last_audit(&app),
             ("signin.refused".into(), THROTTLED_ADDRESS.into())
@@ -2101,9 +2143,11 @@ pub mod tests {
         assert_eq!(app.address_throttle.failures("unknown"), 1);
         let (status, _) = login_as(&app, "a\u{1}\\jdoe", "a password").await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
+        crate::refusals::written(&app).await;
         assert_ne!(last_audit(&app).1, THROTTLED_ADDRESS);
         let (status, _) = login_as(&app, "jdoe", "a password").await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
+        crate::refusals::written(&app).await;
         assert_eq!(last_audit(&app).1, THROTTLED_ADDRESS);
     }
 

@@ -62,8 +62,8 @@ pub struct App {
     pub address_throttle: crate::auth::Throttle,
     /// Single sign-on responses refused, per client address, against the same budget.
     pub saml_throttle: crate::auth::Throttle,
-    /// Single sign-on refusals on their way to the activity log, written off the response path.
-    pub refusals: crate::sso::RefusalLog,
+    /// Refused sign-ins on their way to the activity log, written off the response path.
+    pub refusals: crate::refusals::RefusalLog,
     /// How the directory account checks last went, for the Migration tab.
     pub revocation: Mutex<RevocationHealth>,
     /// Files on the clipboard channel are scanned before they are passed on; none when off.
@@ -202,7 +202,7 @@ impl App {
             throttle: crate::auth::Throttle::default(),
             address_throttle: crate::auth::Throttle::new("directory sign-ins", per_address),
             saml_throttle: crate::auth::Throttle::new("single sign-on", saml_per_address),
-            refusals: crate::sso::RefusalLog::new(),
+            refusals: crate::refusals::RefusalLog::new(),
             revocation: Mutex::new(RevocationHealth::default()),
             scan,
             notices: crate::scan::Notices::default(),

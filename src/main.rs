@@ -29,6 +29,7 @@ mod logfile;
 mod migrate;
 mod policy;
 mod proxy;
+mod refusals;
 mod resolve;
 mod saml;
 mod scan;

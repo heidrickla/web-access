@@ -116,9 +116,9 @@ pub const THROTTLE_FAILURES: usize = 5;
 pub const THROTTLE_WINDOW: Duration = Duration::from_secs(5 * 60);
 
 /// The most a throttle holds, the refusal queue's own figure,
-/// `sso::REFUSALS_HELD_MAX_BYTES`: a throttle's keys are the senders whose refusals that queue
+/// `refusals::REFUSALS_HELD_MAX_BYTES`: a throttle's keys are the senders whose refusals that queue
 /// carries, so the two are sized alike.
-pub const THROTTLE_HELD_MAX_BYTES: usize = crate::sso::REFUSALS_HELD_MAX_BYTES;
+pub const THROTTLE_HELD_MAX_BYTES: usize = crate::refusals::REFUSALS_HELD_MAX_BYTES;
 
 /// A key's bytes besides its times, 448: its share of the table and of the touch queue, both
 /// reserved at start. The table is reserved for twice the capacity: removals leave tombstones that
@@ -326,6 +326,7 @@ impl Throttle {
     }
 
     /// Keys forgotten to make room since start.
+    #[cfg(test)]
     pub fn evicted(&self) -> u64 {
         self.table().evicted
     }
@@ -668,9 +669,12 @@ mod tests {
                 "limit {limit}: {held}, not the table"
             );
         }
-        assert_eq!(THROTTLE_HELD_MAX_BYTES, crate::sso::REFUSALS_HELD_MAX_BYTES);
+        assert_eq!(
+            THROTTLE_HELD_MAX_BYTES,
+            crate::refusals::REFUSALS_HELD_MAX_BYTES
+        );
         assert!(
-            throttle_capacity(MAX_FAILED_SIGNINS_PER_ADDRESS) >= crate::sso::REFUSALS_WAITING,
+            throttle_capacity(MAX_FAILED_SIGNINS_PER_ADDRESS) >= crate::refusals::REFUSALS_WAITING,
             "fewer keys than the refusal queue has rows"
         );
     }
