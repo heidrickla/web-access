@@ -68,16 +68,24 @@ jobs:
         run: cargo fmt --check
 
       - name: lint
-        run: cargo clippy --offline --locked --all-targets -- -D warnings
+        run: cargo clippy --offline --locked --workspace --all-targets -- -D warnings
 
       - name: test
-        run: cargo nextest run --offline --locked
+        run: cargo nextest run --offline --locked --workspace
 
       - name: page scripts
         run: bash tests/js/run.sh
 
       - name: dependencies
         run: cargo deny check
+
+      # cargo deny skips path and git crates: this checks the proxy's graph and the browser client's
+      # (deny-client-graph.json, written by scripts/build-client.sh) again, with patches/ crates and
+      # IronRDP's crates as their crates.io releases.
+      - name: patched dependencies
+        run: |
+          cargo run --offline --locked -q -p deny-patched -- --config deny.toml -- --offline --locked
+          cargo run --offline --locked -q -p deny-patched -- --metadata deny-client-graph.json --foreign-workspace --config deny-client.toml
 
   windows:
     runs-on: windows-latest
@@ -106,7 +114,7 @@ jobs:
           key: ${{ runner.os }}-target-1.98.1-${{ hashFiles('Cargo.lock') }}
 
       - name: lint
-        run: cargo clippy --offline --locked --all-targets -- -D warnings
+        run: cargo clippy --offline --locked --workspace --all-targets -- -D warnings
 
       - name: test
         run: cargo test --offline --locked

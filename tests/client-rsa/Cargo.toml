@@ -1,0 +1,23 @@
+[package]
+name = "client-rsa-diff"
+version = "0.0.0"
+edition = "2024"
+publish = false
+license = "MIT OR Apache-2.0"
+
+# Its own workspace: run.sh builds it inside an IronRDP clone, once on IronRDP's lock and once on
+# the patched one, so every crate it shares with the browser client is at the client's version.
+[workspace]
+
+[dependencies]
+# The certificate parse ironrdp-web does (session.rs), with its features.
+x509-cert = { version = "0.3", default-features = false, features = ["std"] }
+# As ironrdp-connector takes them.
+picky = { version = "=7.0.0-rc.25", features = ["ssh"] }
+picky-asn1-der = "0.5"
+picky-asn1-x509 = "0.15"
+# Either side of the change; the lock decides which.
+rsa = { version = ">=0.10.0-rc.18, <0.11", features = ["hazmat"] }
+sha1 = "0.11"
+sha2 = "0.11"
+picky-test-data = "0.1"

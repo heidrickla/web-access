@@ -7,11 +7,6 @@ targets = ["wasm32-unknown-unknown"]
 exclude-dev = true
 
 [advisories]
-ignore = [
-    # Marvin: timing of RSA decryption with a private key. The client holds no RSA private key for
-    # a password sign-in, and rsa has no fixed release. It enters through picky and sspi.
-    { id = "RUSTSEC-2023-0071", reason = "no RSA private-key operation in the browser client; no fixed release" },
-]
 
 [licenses]
 allow = [
