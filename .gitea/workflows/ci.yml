@@ -86,6 +86,12 @@ jobs:
         timeout-minutes: 15
         run: cargo nextest run --offline --locked
 
+      # nextest gives each test a process of its own, which hides a test that races the refusal
+      # writer of another; these modules also run together in one process, where such a race shows.
+      - name: sign-in modules in one process
+        timeout-minutes: 15
+        run: cargo test --offline --locked -- sso:: saml:: refusals:: auth::
+
       - name: page scripts
         timeout-minutes: 15
         run: bash tests/js/run.sh
