@@ -15,6 +15,7 @@ use futures_util::{SinkExt, StreamExt};
 use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -501,10 +502,10 @@ async fn relay_proxy() -> Proxy {
 }
 
 /// A signed-in browser's WebSocket through the proxy to `server`, past the RDCleanPath exchange.
-async fn relay(p: &Proxy, server: &FakeServer) -> WebSocketStream<TcpStream> {
+async fn relay(p: &Proxy, port: u16) -> WebSocketStream<TcpStream> {
     let (uid, cookie) = signed_in(&p.app, "jdoe");
     let spec = crate::store::ServerSpec {
-        port: server.port,
+        port,
         ..crate::store::ServerSpec::new("rdp-01", "127.0.0.1")
     };
     let id = p.app.store.server_create(&spec).unwrap();
@@ -563,7 +564,7 @@ async fn a_relay_whose_browser_stops_reading_is_ended() {
     watchdog(async {
         let p = relay_proxy().await;
         let server = fake_server().await;
-        let ws = relay(&p, &server).await;
+        let ws = relay(&p, server.port).await;
         assert_eq!(p.app.live.count(), 1);
         assert!(
             p.watch
@@ -599,7 +600,7 @@ async fn a_relay_whose_browser_reads_above_the_floor_is_kept() {
     watchdog(async {
         let p = relay_proxy().await;
         let mut server = fake_server().await;
-        let mut ws = relay(&p, &server).await;
+        let mut ws = relay(&p, server.port).await;
         assert!(
             p.watch
                 .until(Duration::from_secs(20), |w| w.stalled() >= 1)
@@ -623,6 +624,171 @@ async fn a_relay_whose_browser_reads_above_the_floor_is_kept() {
             server.closed.try_recv().is_err(),
             "the server's side closed"
         );
+    })
+    .await;
+}
+
+/// The RDP server's side of a relay that takes what the browser sends: `read` bytes every `every`,
+/// or, given none, nothing until `drain` fires, then everything to the end. Its receive buffer is
+/// small, as the browser's is, so a slow read is seen in the acknowledgements at once.
+struct SinkServer {
+    port: u16,
+    drain: tokio::sync::oneshot::Sender<()>,
+    /// Bytes read before the relay's side closed, once it has.
+    closed: tokio::sync::oneshot::Receiver<usize>,
+}
+
+async fn sink_server(pace: Option<(usize, Duration)>) -> SinkServer {
+    let socket = TcpSocket::new_v4().unwrap();
+    socket.set_recv_buffer_size(CLIENT_RCVBUF).unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let listener = socket.listen(1).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (drain, drained) = tokio::sync::oneshot::channel();
+    let (done, closed) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let (mut s, _) = listener.accept().await.unwrap();
+        let mut request = [0u8; REQUEST.len()];
+        s.read_exact(&mut request).await.unwrap();
+        s.write_all(&CONFIRM).await.unwrap();
+        let mut tls = test_acceptor().accept(s).await.unwrap();
+        let mut buf = vec![0u8; 64 * 1024];
+        let mut got = 0usize;
+        let mut tick = match pace {
+            Some((_, every)) => tokio::time::interval(every),
+            None => {
+                let _ = drained.await;
+                tokio::time::interval(Duration::from_millis(1))
+            }
+        };
+        let read = pace.map_or(buf.len(), |(read, _)| read);
+        loop {
+            tick.tick().await;
+            match tls.read(&mut buf[..read]).await {
+                Ok(0) | Err(_) => break,
+                Ok(k) => got += k,
+            }
+        }
+        let _ = done.send(got);
+    });
+    SinkServer {
+        port,
+        drain,
+        closed,
+    }
+}
+
+/// A browser sending 16 KiB messages without pause on `tx`, counting what was sent.
+fn sending(
+    mut tx: futures_util::stream::SplitSink<WebSocketStream<TcpStream>, Message>,
+) -> (Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+    let sent = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&sent);
+    let task = tokio::spawn(async move {
+        let chunk = vec![3u8; 16 * 1024];
+        while tx.send(Message::binary(chunk.clone())).await.is_ok() {
+            counter.fetch_add(chunk.len(), Ordering::SeqCst);
+        }
+    });
+    (sent, task)
+}
+
+/// An established relay whose RDP server stops reading while the browser keeps sending: the guard
+/// on the leg to the server cuts it within a window, the session ends, and both sockets close.
+#[tokio::test]
+async fn a_relay_whose_server_stops_reading_is_ended() {
+    watchdog(async {
+        let p = relay_proxy().await;
+        let server = sink_server(None).await;
+        let ws = relay(&p, server.port).await;
+        let (tx, mut rx) = ws.split();
+        let (sent, sender) = sending(tx);
+        // Backpressure on the server's leg: its guard waiting, or, without one, the browser's
+        // sends standing still for half a second.
+        let (begun, mut last) = (Instant::now(), (0, Instant::now()));
+        loop {
+            assert!(
+                begun.elapsed() < Duration::from_secs(20),
+                "the relay never filled the server's socket"
+            );
+            let now = sent.load(Ordering::SeqCst);
+            if p.watch.stalled() >= 1 || p.watch.cut() >= 1 || sender.is_finished() {
+                break;
+            }
+            if now != last.0 {
+                last = (now, Instant::now());
+            } else if now > 0 && last.1.elapsed() >= Duration::from_millis(500) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let stalled = Instant::now();
+        let ended = tokio::time::timeout(PACE.window + SLACK, async {
+            while let Some(Ok(_)) = rx.next().await {}
+        })
+        .await;
+        println!(
+            "relay ended {:?} after backpressure began, the browser having sent {} bytes",
+            stalled.elapsed(),
+            sent.load(Ordering::SeqCst)
+        );
+        assert!(
+            ended.is_ok(),
+            "the relay outlived its server's backpressure"
+        );
+        assert_eq!(p.watch.cut(), 1, "the relay did not end at the guard's cut");
+        let gone = tokio::time::timeout(SLACK, async {
+            while p.app.live.count() != 0 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        assert!(gone.is_ok(), "the session's entry was not removed");
+        server.drain.send(()).unwrap();
+        let read = tokio::time::timeout(SLACK, server.closed)
+            .await
+            .expect("the proxy kept the server's connection open")
+            .unwrap();
+        println!("the server read {read} bytes, then the close");
+        assert_eq!(p.watch.slots(), Some((1, 1)));
+        assert!(served(&p).await);
+        sender.abort();
+    })
+    .await;
+}
+
+/// The success control: a server reading the relay above the floor keeps it through three
+/// windows while the browser sends without pause.
+#[tokio::test]
+async fn a_relay_whose_server_reads_above_the_floor_is_kept() {
+    watchdog(async {
+        let p = relay_proxy().await;
+        // 4 KiB every 125 ms: 32 KiB/s, four times the floor.
+        let mut server = sink_server(Some((4096, Duration::from_millis(125)))).await;
+        let ws = relay(&p, server.port).await;
+        let (tx, mut rx) = ws.split();
+        let (sent, sender) = sending(tx);
+        assert!(
+            p.watch
+                .until(Duration::from_secs(20), |w| w.stalled() >= 1)
+                .await,
+            "the relay never filled the server's socket"
+        );
+        let (started, before) = (Instant::now(), sent.load(Ordering::SeqCst));
+        let early = tokio::time::timeout(PACE.window * 3, rx.next()).await;
+        println!(
+            "the browser sent {} bytes in {:?} of backpressure",
+            sent.load(Ordering::SeqCst) - before,
+            started.elapsed()
+        );
+        assert!(early.is_err(), "the relay ended: {early:?}");
+        assert_eq!(p.watch.cut(), 0);
+        assert_eq!(p.app.live.count(), 1);
+        assert!(
+            server.closed.try_recv().is_err(),
+            "the server's side closed"
+        );
+        sender.abort();
     })
     .await;
 }

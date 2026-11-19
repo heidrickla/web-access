@@ -3,7 +3,7 @@
 
 use crate::app::App;
 use crate::config::Config;
-use crate::pace::{Pace, Paced, Watch};
+use crate::pace::{Pace, Paced, Pacing, Watch};
 use crate::store::now;
 use crate::web::{ConnectionPermit, Peer, SignedIn};
 
@@ -346,10 +346,15 @@ where
     } = accepted;
     let signed_in = SignedIn::default();
     let marker = signed_in.clone();
+    let pacing = Pacing {
+        pace: limits.pace,
+        watch: limits.watch.clone(),
+    };
     let svc = hyper::service::service_fn(move |mut req: hyper::Request<hyper::body::Incoming>| {
         req.extensions_mut().insert(Peer(peer));
         req.extensions_mut().insert(slot.clone());
         req.extensions_mut().insert(marker.clone());
+        req.extensions_mut().insert(pacing.clone());
         router.clone().oneshot(req.map(axum::body::Body::new))
     });
     let connection = hyper::server::conn::http1::Builder::new()

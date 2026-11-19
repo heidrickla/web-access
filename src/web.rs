@@ -1426,6 +1426,11 @@ async fn ws_upgrade(
         .get::<Peer>()
         .map(|p| p.0)
         .unwrap_or_else(|| SocketAddr::from(([0, 0, 0, 0], 0)));
+    let pacing = req
+        .extensions()
+        .get::<crate::pace::Pacing>()
+        .cloned()
+        .unwrap_or_default();
     let on_upgrade = hyper::upgrade::on(&mut req);
     // The connection keeps its place under max_connections until its session is established.
     let permit = req
@@ -1466,6 +1471,7 @@ async fn ws_upgrade(
             peer,
             live_id,
             setup_permit: std::sync::Mutex::new(permit),
+            pacing,
         };
         if let Err(e) = session.run(ws, ended).await {
             tracing::warn!(%peer, user = %user.username, error = %e, "session ended");

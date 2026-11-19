@@ -11,7 +11,7 @@
 
 use crate::app::App;
 use crate::config::{Tls, VerifyMode};
-use crate::pace::{Pace, Paced};
+use crate::pace::{Paced, Pacing};
 use crate::policy::{resolve, Denied, PolicyError};
 use crate::resolve::resolve_one;
 use crate::store::{now, Server, User};
@@ -111,6 +111,8 @@ pub struct Session<'a> {
     /// The connection's place under `max_connections`, kept while it sets up and released once the
     /// session is established, when established sessions stop counting.
     pub setup_permit: std::sync::Mutex<Option<tokio::sync::OwnedSemaphorePermit>>,
+    /// The browser connection's pace, which the leg to the server is held to as well.
+    pub pacing: Pacing,
 }
 
 pub struct TlsSetup {
@@ -568,7 +570,7 @@ impl Session<'_> {
         };
         tune(&tcp);
         // The same write guard as the browser's leg: a server that stops reading ends the relay.
-        let mut tcp = Paced::new(tcp, Pace::STANDARD, None);
+        let mut tcp = Paced::new(tcp, self.pacing.pace, self.pacing.watch.clone());
         let confirm = match timeout(SERVER_HANDSHAKE, async {
             tcp.write_all(x224).await?;
             read_tpkt(&mut tcp).await
@@ -1101,6 +1103,7 @@ mod tests {
                 peer: "127.0.0.1:1".parse().unwrap(),
                 live_id: 0,
                 setup_permit: Default::default(),
+                pacing: Pacing::default(),
             };
             let mut ends = Ends {
                 browser,
@@ -1219,6 +1222,7 @@ mod tests {
             peer: "127.0.0.1:1".parse().unwrap(),
             live_id,
             setup_permit: Default::default(),
+            pacing: Pacing::default(),
         };
         let ticket = app.tickets.issue(uid, s);
         assert_eq!(session.admit(&s.to_string(), &ticket).await.unwrap().id, s);
@@ -1244,6 +1248,7 @@ mod tests {
             peer: "127.0.0.1:1".parse().unwrap(),
             live_id,
             setup_permit: Default::default(),
+            pacing: Pacing::default(),
         };
         let ticket = app.tickets.issue(uid, s);
         app.store.sessions_delete_user(uid).unwrap();
@@ -1272,6 +1277,7 @@ mod tests {
             peer: "127.0.0.1:1".parse().unwrap(),
             live_id,
             setup_permit: Default::default(),
+            pacing: Pacing::default(),
         };
         let theirs = app.tickets.issue(other, s);
         assert_eq!(
@@ -1305,6 +1311,7 @@ mod tests {
             peer: "127.0.0.1:1".parse().unwrap(),
             live_id,
             setup_permit: Default::default(),
+            pacing: Pacing::default(),
         };
         app.bump_generation();
         let ticket = app.tickets.issue(uid, s);
@@ -1412,6 +1419,7 @@ mod tests {
             peer: "127.0.0.1:1".parse().unwrap(),
             live_id,
             setup_permit: Default::default(),
+            pacing: Pacing::default(),
         };
         let addr: SocketAddr = "127.0.0.1:3389".parse().unwrap();
         let opened = |app: &App| {
@@ -1457,6 +1465,7 @@ mod tests {
             peer: "127.0.0.1:1".parse().unwrap(),
             live_id,
             setup_permit: std::sync::Mutex::new(Some(permit)),
+            pacing: Pacing::default(),
         };
         let app2 = Arc::clone(&app);
         let permits2 = Arc::clone(&permits);
@@ -1501,6 +1510,7 @@ mod tests {
             peer: "127.0.0.1:1".parse().unwrap(),
             live_id,
             setup_permit: Default::default(),
+            pacing: Pacing::default(),
         };
         let app2 = Arc::clone(&app);
         tokio::spawn(async move {

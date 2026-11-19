@@ -53,6 +53,23 @@ impl Pace {
     };
 }
 
+/// The pace a connection was accepted with and its watch, handed to the relay's leg to the RDP
+/// server so both legs are held to the same floor.
+#[derive(Debug, Clone)]
+pub struct Pacing {
+    pub pace: Pace,
+    pub watch: Option<Arc<Watch>>,
+}
+
+impl Default for Pacing {
+    fn default() -> Self {
+        Self {
+            pace: Pace::STANDARD,
+            watch: None,
+        }
+    }
+}
+
 /// Why a connection's writes were cut. Carried inside the `io::Error` (kind `TimedOut`).
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum Cut {
