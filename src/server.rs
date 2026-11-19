@@ -3,7 +3,8 @@
 
 use crate::app::App;
 use crate::config::Config;
-use crate::pace::{settle, Pace, Paced, Pacing, Watch};
+use crate::monitor::{Holders, Lease, Monitor, Watched};
+use crate::pace::{Ledger, Pace, Paced, Pacing, Watch};
 use crate::store::now;
 use crate::web::{ConnectionPermit, Peer, SignedIn};
 
@@ -153,7 +154,8 @@ pub const HEAD_DEADLINE: Duration = Duration::from_secs(10);
 
 /// The longest a connection is served without a live sign-in: a handshake, a head, one request's
 /// own deadline and one write window, 150 s, from accept. A request that shows a sign-in lifts it;
-/// a request that does not, after one that did, starts it again. Progress does not renew it.
+/// a request that does not, after one that did, starts it again. Progress does not renew it, and at
+/// its end the connection is aborted, whatever it still has to send.
 pub const ANONYMOUS_LEASE: Duration = Duration::from_secs(
     TLS_HANDSHAKE.as_secs()
         + HEAD_DEADLINE.as_secs()
@@ -161,16 +163,16 @@ pub const ANONYMOUS_LEASE: Duration = Duration::from_secs(
         + crate::pace::WRITE_WINDOW.as_secs(),
 );
 
-/// Each accepted socket's kernel send buffer, set rather than left to autotuning: the most the
-/// kernel queues for a client that does not read (Linux reserves twice the figure set), and about
-/// 20 Mbit/s to a client 100 ms away.
+/// Each accepted socket's kernel send buffer as the kernel reports it, set rather than left to
+/// autotuning: the most the kernel queues for a client that does not read, and about 20 Mbit/s to
+/// a client 100 ms away. Linux doubles what is set, so it is given half.
 pub const SOCKET_SEND_BUFFER_BYTES: usize = 256 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct Limits {
-    /// Connections served at once, each from accept until its request cycle ends and the kernel has
-    /// delivered or dropped what it queued for the client or, for a WebSocket, until its RDP session
-    /// is established. A connection over the limit is closed on accept.
+    /// Connections served at once, each from accept until its monitor has seen the socket closed
+    /// with nothing queued, or has aborted it, or, for a WebSocket, until its RDP session is
+    /// established. A connection over the limit is closed on accept.
     pub max_connections: usize,
     pub tls_handshake: Duration,
     /// `HEAD_DEADLINE`.
@@ -248,78 +250,102 @@ pub async fn accept_loop(
                     continue;
                 };
                 tune_accepted(&stream, limits.send_buffer);
-                let leased_until = tokio::time::Instant::now() + limits.anonymous_lease;
+                // The monitor gives the slot back, once the socket is closed; an established
+                // WebSocket session gives it back earlier.
+                let slot = ConnectionPermit::new(permit);
+                let (monitor, watched) = match Monitor::new(
+                    &stream,
+                    slot.clone(),
+                    Some(tokio::time::Instant::now() + limits.anonymous_lease),
+                    limits.pace,
+                    limits.watch.clone(),
+                    peer,
+                ) {
+                    Ok(m) => m,
+                    Err(e) => {
+                        warn!(%peer, error = %e, "could not watch the connection; closing it");
+                        continue;
+                    }
+                };
+                let Watched {
+                    lease,
+                    holders,
+                    ledger,
+                    hold,
+                } = watched;
+                let stream = Paced::monitored(
+                    stream,
+                    limits.pace,
+                    limits.watch.clone(),
+                    Arc::clone(&ledger),
+                    hold,
+                );
                 let accepted = Accepted {
                     peer,
-                    // Held for the HTTP cycle; a WebSocket upgrade takes it over.
-                    slot: ConnectionPermit::new(permit),
+                    slot,
                     router: router.clone(),
                     limits: limits.clone(),
-                    leased_until,
+                    lease,
+                    holders: holders.clone(),
+                    ledger,
                 };
                 let acceptor = acceptor.clone();
                 let failures = Arc::clone(&failures);
-                tokio::spawn(async move {
-                    let slot = accepted.slot.clone();
-                    let watch = accepted.limits.watch.clone();
+                let task = tokio::spawn(async move {
                     connection(stream, acceptor, accepted, &failures).await;
-                    // Given back here at the latest, before the end is counted.
-                    drop(slot.take());
-                    if let Some(w) = watch {
-                        w.connection_ended();
-                    }
                 });
+                holders.add(task.abort_handle());
+                tokio::spawn(monitor.run());
             }
         }
     }
 }
 
 /// The socket options every accepted connection gets: no-delay and keepalive as both relay legs
-/// have, and a send buffer of `send_buffer` bytes.
+/// have, and a send buffer the kernel reports as `send_buffer` bytes, or less where Linux's
+/// `net.core.wmem_max` caps it.
 pub fn tune_accepted(stream: &tokio::net::TcpStream, send_buffer: usize) {
     crate::proxy::tune(stream);
-    if let Err(e) = socket2::SockRef::from(stream).set_send_buffer_size(send_buffer) {
+    // Linux reserves twice what is set, for its own bookkeeping, and reports that.
+    let set = match cfg!(target_os = "linux") {
+        true => send_buffer / 2,
+        false => send_buffer,
+    };
+    if let Err(e) = socket2::SockRef::from(stream).set_send_buffer_size(set) {
         debug!(error = %e, "could not set the send buffer");
     }
 }
 
-/// One accepted connection's place, router, limits and lease.
+/// One accepted connection's place, router, limits, lease, the tasks holding its stream and its
+/// stream's ledger, all shared with its monitor.
 struct Accepted {
     peer: SocketAddr,
     slot: ConnectionPermit,
     router: Router,
     limits: Limits,
-    /// When an anonymous connection is closed, whatever it is doing.
-    leased_until: tokio::time::Instant,
+    /// When the monitor closes the connection, whatever it is doing; none while lifted.
+    lease: Arc<Lease>,
+    holders: Holders,
+    ledger: Arc<Ledger>,
 }
 
-/// The lease of one connection: when it is closed, or none while its latest request has shown a
-/// live sign-in.
-type Lease = tokio::sync::watch::Sender<Option<tokio::time::Instant>>;
-
-/// The transport, then HTTP. The write guard sits on the TCP stream, below TLS, so every byte
-/// hyper, rustls and an upgraded relay write passes it; above TLS the close keeps its deadline.
-/// Once the guard is let go, the connection is held until the kernel's queue for it has drained
-/// or been dropped, so a connection's slot covers its kernel send buffer too.
+/// The transport, then HTTP, on the monitored stream: below TLS, so every byte hyper, rustls and an
+/// upgraded relay write passes it; above TLS the close keeps its deadline.
 async fn connection(
-    stream: tokio::net::TcpStream,
+    stream: Paced<tokio::net::TcpStream>,
     acceptor: Option<TlsAcceptor>,
     accepted: Accepted,
     failures: &crate::https::HandshakeLog,
 ) {
     let peer = accepted.peer;
-    let (pace, watch) = (accepted.limits.pace, accepted.limits.watch.clone());
-    let (back, kept) = tokio::sync::oneshot::channel();
-    let paced = Paced::new(stream, pace, watch.clone()).handing_back(move |s| {
-        let _ = back.send(s);
-    });
-    let ledger = paced.ledger();
+    let pace = accepted.limits.pace;
     match acceptor {
         Some(acceptor) => {
             let handshake = accepted.limits.tls_handshake;
-            match tokio::time::timeout(handshake, acceptor.accept(paced)).await {
+            match tokio::time::timeout(handshake, acceptor.accept(stream)).await {
                 Ok(Ok(tls)) => {
-                    serve(Paced::closing(tls, pace, Arc::clone(&ledger)), accepted).await;
+                    let ledger = Arc::clone(&accepted.ledger);
+                    serve(Paced::closing(tls, pace, ledger), accepted).await;
                 }
                 // A browser that does not trust the certificate fails here, so this is worth
                 // seeing, but a scanner can produce a stream of them.
@@ -332,12 +358,7 @@ async fn connection(
                 Err(_) => debug!(%peer, "TLS handshake timed out"),
             }
         }
-        None => serve(paced, accepted).await,
-    }
-    // Hyper has dropped the guard by now, or an upgraded WebSocket's session holds it until it ends.
-    if let Ok(stream) = kept.await {
-        let settled = settle(stream, &ledger, pace, watch.as_deref()).await;
-        debug!(%peer, ?settled, "connection closed");
+        None => serve(stream, accepted).await,
     }
 }
 
@@ -347,9 +368,9 @@ async fn connection(
 /// so 816 KiB, `max_connections` times over.
 pub const CONNECTION_BUFFER_BYTES: usize = 64 * 1024;
 
-/// HTTP/1.1 on one connection, with upgrades so the WebSocket can take it over. The connection is
-/// closed at its lease, which follows its latest request: lifted by one that shows a live sign-in,
-/// started again from one that does not.
+/// HTTP/1.1 on one connection, with upgrades so the WebSocket can take it over. The lease follows
+/// the latest request: lifted by one that shows a live sign-in, started again from one that does
+/// not; the monitor closes the connection when it ends.
 async fn serve<S>(stream: S, accepted: Accepted)
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -359,11 +380,11 @@ where
         slot,
         router,
         limits,
-        leased_until,
+        lease,
+        holders,
+        ledger: _,
     } = accepted;
-    let lease = Arc::new(Lease::new(Some(leased_until)));
-    let mut leased = lease.subscribe();
-    let marker = SignedIn::new(Arc::clone(&lease));
+    let marker = SignedIn::new(lease);
     let anonymous_lease = limits.anonymous_lease;
     let pacing = Pacing {
         pace: limits.pace,
@@ -376,6 +397,7 @@ where
         req.extensions_mut().insert(slot.clone());
         req.extensions_mut().insert(marker.clone());
         req.extensions_mut().insert(pacing.clone());
+        req.extensions_mut().insert(holders.clone());
         router.clone().oneshot(req.map(axum::body::Body::new))
     });
     let connection = hyper::server::conn::http1::Builder::new()
@@ -384,27 +406,7 @@ where
         .max_buf_size(CONNECTION_BUFFER_BYTES)
         .serve_connection(TokioIo::new(stream), svc)
         .with_upgrades();
-    tokio::pin!(connection);
-    let result = loop {
-        let until = *leased.borrow_and_update();
-        let expiry = async move {
-            match until {
-                Some(at) => tokio::time::sleep_until(at).await,
-                None => std::future::pending().await,
-            }
-        };
-        tokio::select! {
-            r = &mut connection => break r,
-            // The lease moved: wait on its new end.
-            _ = leased.changed() => continue,
-            () = expiry => {
-                debug!(%peer, "connection closed at its lease, no live sign-in");
-                return;
-            }
-        }
-    };
-    drop(lease);
-    if let Err(e) = result {
+    if let Err(e) = connection.await {
         debug!(%peer, error = %e, "connection ended with an error");
     }
 }

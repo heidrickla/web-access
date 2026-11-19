@@ -110,7 +110,7 @@ pub struct Session<'a> {
     pub live_id: u64,
     /// The connection's place under `max_connections`, kept while it sets up and released once the
     /// session is established, when established sessions stop counting.
-    pub setup_permit: std::sync::Mutex<Option<tokio::sync::OwnedSemaphorePermit>>,
+    pub setup_permit: crate::web::ConnectionPermit,
     /// The browser connection's pace, which the leg to the server is held to as well.
     pub pacing: Pacing,
 }
@@ -317,10 +317,7 @@ impl Session<'_> {
 
         // 5. Bytes, both ways, until someone stops.
         self.app.live.set_established(self.live_id);
-        self.setup_permit
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .take();
+        drop(self.setup_permit.take());
         match self.app.scan.clone() {
             None => Self::relay_raw(ws, tls).await,
             Some(scan) => {
@@ -1464,7 +1461,7 @@ mod tests {
             token_hash: &hash,
             peer: "127.0.0.1:1".parse().unwrap(),
             live_id,
-            setup_permit: std::sync::Mutex::new(Some(permit)),
+            setup_permit: crate::web::ConnectionPermit::new(permit),
             pacing: Pacing::default(),
         };
         let app2 = Arc::clone(&app);

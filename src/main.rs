@@ -30,6 +30,7 @@ mod live;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod logfile;
 mod migrate;
+mod monitor;
 mod pace;
 mod policy;
 mod proxy;

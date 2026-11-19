@@ -1166,6 +1166,174 @@ async fn a_hundred_unread_answers_leave_the_kernel_within_the_send_buffer_bound(
     .await;
 }
 
+/// The service's own figures: a client with a full receive buffer that never reads a 70 KiB
+/// answer, but asks for a 404 every 5 s, so the HTTP cycle never waits on a write or idles for a
+/// head deadline. The bytes in the kernel's queue are judged all the same: it is cut a window after
+/// its queue was first seen, as soon as it has fallen under the floor.
+#[tokio::test]
+async fn a_client_that_never_reads_but_keeps_asking_is_cut_within_a_window() {
+    watchdog(async {
+        let p = start(
+            false,
+            Limits {
+                watch: Some(Arc::new(Watch::default())),
+                ..Limits::new(1)
+            },
+        )
+        .await;
+        let mut c = tcp(p.addr, Some(CLIENT_RCVBUF)).await.unwrap();
+        let me = c.local_addr().unwrap().port();
+        c.write_all(get("/ironrdp_web.js", false).as_bytes())
+            .await
+            .unwrap();
+        let asked = Instant::now();
+        let trickle = tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                if c.write_all(get("/nope", false).as_bytes()).await.is_err() {
+                    return;
+                }
+            }
+        });
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let rows = kernel_rows(p.addr.port(), &[me]);
+        let limit = Pace::STANDARD.window + SLACK;
+        let ended = p
+            .watch
+            .until(limit - Duration::from_secs(1), |w| w.ended() >= 1)
+            .await;
+        trickle.abort();
+        println!(
+            "trickling client: proxy side at 1 s {rows:?}; released {ended} at {:?} after its request, cut {}",
+            asked.elapsed(),
+            p.watch.cut()
+        );
+        assert!(ended, "kept its slot {:?} after its request", asked.elapsed());
+        assert_eq!(p.watch.cut(), 1, "the release was not the floor's cut");
+        assert!(served(&p).await, "the next client was not served");
+    })
+    .await;
+}
+
+/// The lease is absolute: a client reading the large answer at three times the floor is still
+/// reading it at the lease, and the connection is aborted there, its slot back within slack.
+#[tokio::test]
+async fn a_reader_above_the_floor_is_aborted_at_the_lease() {
+    watchdog(async {
+        let p = start(false, limits(1)).await;
+        let mut c = tcp(p.addr, Some(16 * 1024)).await.unwrap();
+        let accepted = Instant::now();
+        c.write_all(get(WASM, false).as_bytes()).await.unwrap();
+        let mut buf = vec![0u8; 2400];
+        let mut tick = tokio::time::interval(Duration::from_millis(100));
+        let mut got = 0usize;
+        let outcome = loop {
+            tick.tick().await;
+            match c.read(&mut buf).await {
+                Ok(0) => break "a graceful close".to_owned(),
+                Ok(n) => got += n,
+                Err(e) => break e.to_string(),
+            }
+            if accepted.elapsed() > LEASE * 10 {
+                break "still open".to_owned();
+            }
+        };
+        let closed = accepted.elapsed();
+        let back = p.watch.until(SLACK, |w| w.ended() >= 1).await;
+        println!(
+            "reader at 24 KiB/s, lease {LEASE:?}: {outcome} at {closed:?} after {got} bytes; slot back {back} at {:?}; cut {}",
+            accepted.elapsed(),
+            p.watch.cut()
+        );
+        assert!(
+            closed <= LEASE + SLACK,
+            "open {closed:?} after accept, its lease being {LEASE:?}"
+        );
+        assert_ne!(outcome, "a graceful close", "the lease did not abort it");
+        assert_eq!(p.watch.cut(), 0, "the close was the floor's, not the lease's");
+        assert!(back && accepted.elapsed() <= LEASE + SLACK, "the slot came back late");
+        assert_eq!(p.watch.slots(), Some((1, 1)));
+    })
+    .await;
+}
+
+/// A router with a 200 KiB answer and a route whose handler panics, through the real accept loop.
+async fn start_panicking(limits: Limits) -> Proxy {
+    use axum::routing::get as route;
+    let router = axum::Router::new()
+        .route("/big", route(|| async { vec![b'x'; 200 * 1024] }))
+        .route(
+            "/panic",
+            route(|| async {
+                if std::hint::black_box(true) {
+                    panic!("an injected panic in the connection's task");
+                }
+                "unreached"
+            }),
+        );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let watch = limits.watch.clone().unwrap();
+    tokio::spawn(accept_loop(
+        listener,
+        None,
+        router,
+        limits,
+        std::future::pending(),
+    ));
+    Proxy {
+        addr,
+        watch,
+        app: test_app(),
+        https: false,
+    }
+}
+
+/// Eight clients through one slot each ask for 200 KiB, read nothing, then hit a route that
+/// panics, so the task serving the connection dies with the answer in the kernel's queue. The
+/// monitor still holds the slot until the queue is gone: once each slot is free, the kernel holds
+/// no more than the send buffer times max_connections for the clients let go, and none of their
+/// sockets holds bytes.
+#[tokio::test]
+async fn a_panic_in_the_connection_task_leaves_no_queue_outside_a_slot() {
+    watchdog(async {
+        let p = start_panicking(unleased()).await;
+        let bound = kernel_send_buffer().await;
+        let (mut clients, mut ports) = (Vec::new(), Vec::new());
+        for i in 0..8 {
+            let mut c = tcp(p.addr, Some(CLIENT_RCVBUF)).await.unwrap();
+            ports.push(c.local_addr().unwrap().port());
+            c.write_all(get("/big", false).as_bytes()).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            c.write_all(get("/panic", false).as_bytes()).await.unwrap();
+            // The slot itself, not the count of ended connections: a task that panics never
+            // reports its end.
+            let asked = Instant::now();
+            while p.watch.slots() != Some((1, 1)) && asked.elapsed() < PACE.window + SLACK {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            assert_eq!(p.watch.slots(), Some((1, 1)), "connection {i} kept its slot");
+            clients.push(c);
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let rows = kernel_rows(p.addr.port(), &ports);
+        let queued: usize = rows.iter().map(|r| r.2).sum();
+        let holding: Vec<_> = rows
+            .iter()
+            .filter(|r| r.2 > 0 || HOLDING.contains(&r.1.as_str()))
+            .collect();
+        println!(
+            "8 panicking connections through one slot: cut {}; the kernel holds {queued} bytes for them (bound {bound}); {rows:?}",
+            p.watch.cut()
+        );
+        assert!(queued <= bound, "{queued} bytes queued outside a slot");
+        assert!(holding.is_empty(), "sockets let go still hold bytes: {holding:?}");
+        assert_eq!(p.watch.slots(), Some((1, 1)));
+        drop(clients);
+    })
+    .await;
+}
+
 /// The success control for the close: a client reading at twice the floor gets the whole answer,
 /// then a graceful close, after the kernel's queue has drained.
 async fn drained(https: bool) {
@@ -1182,7 +1350,14 @@ async fn drained(https: bool) {
         },
     )
     .await;
-    let mut c = open(&p, Some(CLIENT_RCVBUF)).await.unwrap();
+    let t = tcp(p.addr, Some(CLIENT_RCVBUF)).await.unwrap();
+    let port = t.local_addr().unwrap().port();
+    let mut c: Box<dyn Io> = if https {
+        let name = ServerName::try_from("localhost").unwrap();
+        Box::new(tls_connector().connect(name, t).await.unwrap())
+    } else {
+        Box::new(t)
+    };
     c.write_all(get("/notices.html", true).as_bytes())
         .await
         .unwrap();
@@ -1235,6 +1410,15 @@ async fn drained(https: bool) {
     assert!(end.is_ok(), "the close was not graceful: {end:?}");
     assert_eq!(p.watch.cut(), 0);
     assert!(p.watch.until(SLACK, |w| w.ended() >= 1).await);
+    // The FIN left behind once the slot is free: the client keeps its end open, so the proxy's
+    // socket waits in FIN_WAIT_2 holding nothing.
+    let rows = kernel_rows(p.addr.port(), &[port]);
+    println!("after the graceful close, with the slot free: {rows:?}");
+    assert!(
+        rows.iter()
+            .all(|r| r.2 == 0 && !HOLDING.contains(&r.1.as_str())),
+        "{rows:?}"
+    );
 }
 
 #[tokio::test]
@@ -1277,7 +1461,7 @@ fn raw_counters(raw: u64) -> String {
     let version: u32 = 0;
     let mut info = TCP_INFO_v0::default();
     let mut returned = 0u32;
-    // SAFETY: as in `pace::counters`: a 4-byte version in, a TCP_INFO_v0 of the size given out.
+    // SAFETY: as in `pace::figures`: a 4-byte version in, a TCP_INFO_v0 of the size given out.
     let rc = unsafe {
         WSAIoctl(
             raw as usize,
@@ -1292,7 +1476,7 @@ fn raw_counters(raw: u64) -> String {
         )
     };
     format!(
-        "rc {rc} BytesOut {} BytesRetrans {} BytesInFlight {} acknowledged {} TimeoutEpisodes {} FastRetrans {} SndWnd {}",
+        "rc {rc} BytesOut {} BytesRetrans {} BytesInFlight {} acknowledged {} TimeoutEpisodes {} FastRetrans {} DupAcksIn {} BytesReordered {} SndWnd {}",
         info.BytesOut,
         info.BytesRetrans,
         info.BytesInFlight,
@@ -1300,13 +1484,15 @@ fn raw_counters(raw: u64) -> String {
             .saturating_sub(u64::from(info.BytesRetrans) + u64::from(info.BytesInFlight)),
         info.TimeoutEpisodes,
         info.FastRetrans,
+        info.DupAcksIn,
+        info.BytesReordered,
         info.SndWnd
     )
 }
 
 #[cfg(target_os = "linux")]
 fn raw_counters(raw: u64) -> String {
-    // SAFETY: as in `pace::counters`: tcp_info is plain data, written up to its size.
+    // SAFETY: as in `pace::figures`: tcp_info is plain data, written up to its size.
     let mut info: libc::tcp_info = unsafe { std::mem::zeroed() };
     let mut len = std::mem::size_of::<libc::tcp_info>() as libc::socklen_t;
     let rc = unsafe {
@@ -1341,13 +1527,15 @@ fn raw_handle(s: &TcpStream) -> u64 {
 }
 
 /// A measurement across a real link, not run by default: connects to the reader at
-/// `WEB_ACCESS_LOSSY_PEER`, writes through the guard at the standard pace for
-/// `WEB_ACCESS_LOSSY_SECS` (default 90), and prints the kernel's counters each second. The reader
-/// reads above the floor, so the guard must not cut it, whatever the link loses.
+/// `WEB_ACCESS_LOSSY_PEER`, writes as fast as the socket takes it for `WEB_ACCESS_LOSSY_SECS`
+/// (default 90) through the stream and monitor an accepted connection has, at the standard pace
+/// and with no lease, and prints the kernel's counters each second. The reader reads above the
+/// floor, so the monitor must not cut it, whatever the link loses.
 #[cfg(any(windows, target_os = "linux"))]
 #[tokio::test]
 #[ignore = "needs a reader across a lossy link"]
 async fn lossy_link_measurement() {
+    use crate::monitor::Monitor;
     let peer: SocketAddr = std::env::var("WEB_ACCESS_LOSSY_PEER")
         .expect("WEB_ACCESS_LOSSY_PEER")
         .parse()
@@ -1360,43 +1548,61 @@ async fn lossy_link_measurement() {
     tune_accepted(&stream, crate::server::SOCKET_SEND_BUFFER_BYTES);
     let raw = raw_handle(&stream);
     let watch = Arc::new(Watch::default());
-    let mut paced = Paced::new(stream, Pace::STANDARD, Some(Arc::clone(&watch)));
+    let (monitor, watched) = Monitor::new(
+        &stream,
+        crate::web::ConnectionPermit::default(),
+        None,
+        Pace::STANDARD,
+        Some(Arc::clone(&watch)),
+        peer,
+    )
+    .unwrap();
+    let (ledger, holders) = (Arc::clone(&watched.ledger), watched.holders.clone());
+    let mut paced = Paced::monitored(
+        stream,
+        Pace::STANDARD,
+        Some(Arc::clone(&watch)),
+        Arc::clone(&ledger),
+        watched.hold,
+    );
     let writer = tokio::spawn(async move {
         let chunk = vec![7u8; 16 * 1024];
-        let mut accepted = 0u64;
         loop {
             if let Err(e) = paced.write_all(&chunk).await {
-                return (accepted, e.to_string());
+                return e.to_string();
             }
-            accepted += chunk.len() as u64;
         }
     });
+    holders.add(writer.abort_handle());
+    let monitor = tokio::spawn(monitor.run());
     let started = Instant::now();
     let mut tick = tokio::time::interval(Duration::from_secs(1));
-    while started.elapsed() < Duration::from_secs(secs) && !writer.is_finished() {
+    while started.elapsed() < Duration::from_secs(secs) && !monitor.is_finished() {
         tick.tick().await;
         println!(
-            "LOSSY t={:>3}s {}",
+            "LOSSY t={:>3}s written {} {}",
             started.elapsed().as_secs(),
+            ledger.written(),
             raw_counters(raw)
         );
     }
-    let finished = writer.is_finished();
-    writer.abort();
-    let outcome = match finished {
-        true => format!("{:?}", writer.await.unwrap()),
-        false => "still writing".to_owned(),
-    };
+    let ended = monitor.is_finished();
     println!(
-        "LOSSY end at {:?}: guard cuts {}, writer {outcome}",
+        "LOSSY end at {:?}: monitor ended {ended}, cuts {}, writer finished {}",
         started.elapsed(),
-        watch.cut()
+        watch.cut(),
+        writer.is_finished()
     );
-    assert_eq!(watch.cut(), 0, "a reader above the floor was cut");
+    writer.abort();
+    drop(watched.lease);
+    assert!(
+        !ended && watch.cut() == 0,
+        "a reader above the floor was cut"
+    );
 }
 
 /// The send buffer every accepted socket is given, read back: changed from what the socket was
-/// accepted with, and at most twice the figure, which is what Linux reports for it.
+/// accepted with, and at most the published figure.
 #[tokio::test]
 async fn an_accepted_socket_has_its_send_buffer_set() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1414,12 +1620,10 @@ async fn an_accepted_socket_has_its_send_buffer_set() {
         "send buffer: {before} bytes as accepted, {after} once set to {}",
         crate::server::SOCKET_SEND_BUFFER_BYTES
     );
-    // Linux doubles what is set, after capping it at net.core.wmem_max; Windows reports it as set.
+    // What the kernel reports is the published figure, or less where Linux's net.core.wmem_max
+    // caps what is set.
     assert_ne!(after, before, "the send buffer was left as accepted");
-    assert!(
-        after <= 2 * crate::server::SOCKET_SEND_BUFFER_BYTES,
-        "{after}"
-    );
+    assert!(after <= crate::server::SOCKET_SEND_BUFFER_BYTES, "{after}");
 }
 
 /// What the kernel holds for a client that never reads, measured in the kernel's own table for
@@ -1456,13 +1660,13 @@ async fn a_never_reading_client_holds_at_most_the_send_buffer_in_the_kernel() {
             .find(|f| port(f[1]) == p.addr.port() && port(f[2]) == client_port)
             .map(|f| usize::from_str_radix(f[4].split(':').next().unwrap(), 16).unwrap())
             .expect("the proxy's side of the connection is not in /proc/net/tcp");
+        let reported = kernel_send_buffer().await;
         println!(
-            "the kernel holds {queued} bytes queued for the client (send buffer set to {})",
-            crate::server::SOCKET_SEND_BUFFER_BYTES
+            "the kernel holds {queued} bytes queued for the client (send buffer reported as {reported})"
         );
         assert!(
-            queued <= 2 * crate::server::SOCKET_SEND_BUFFER_BYTES,
-            "{queued}"
+            queued <= reported && reported <= crate::server::SOCKET_SEND_BUFFER_BYTES,
+            "{queued} queued, {reported} reported"
         );
         drop(c);
     })

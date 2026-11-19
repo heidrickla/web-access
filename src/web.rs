@@ -37,9 +37,10 @@ pub type Shared = Arc<App>;
 #[derive(Debug, Clone, Copy)]
 pub struct Peer(pub SocketAddr);
 
-/// The connection's place under `max_connections`. The accept loop owns it for the HTTP cycle; a
-/// WebSocket upgrade takes it over until its RDP session is established.
-#[derive(Clone)]
+/// The connection's place under `max_connections`. The connection's monitor gives it back once the
+/// socket is closed; an upgraded WebSocket gives it back earlier, once its RDP session is
+/// established.
+#[derive(Clone, Default)]
 pub struct ConnectionPermit(Arc<std::sync::Mutex<Option<tokio::sync::OwnedSemaphorePermit>>>);
 
 impl ConnectionPermit {
@@ -1449,7 +1450,9 @@ async fn ws_upgrade(
     let permit = req
         .extensions()
         .get::<ConnectionPermit>()
-        .and_then(ConnectionPermit::take);
+        .cloned()
+        .unwrap_or_default();
+    let holders = req.extensions().get::<crate::monitor::Holders>().cloned();
 
     // Registered NOW, before anything is read from the socket, so revocation, sign-out or an import
     // reaches a connection that is still setting up. The guard removes the entry however the task
@@ -1460,7 +1463,7 @@ async fn ws_upgrade(
         .live
         .register(user.id, token_hash.clone(), app.generation());
     let guard = crate::live::LiveGuard::new(Arc::clone(&app), live_id);
-    tokio::spawn(async move {
+    let session = tokio::spawn(async move {
         let _guard = guard;
         let upgraded = tokio::select! {
             r = tokio::time::timeout(UPGRADE_DEADLINE, on_upgrade) => match r {
@@ -1483,13 +1486,18 @@ async fn ws_upgrade(
             token_hash: &token_hash,
             peer,
             live_id,
-            setup_permit: std::sync::Mutex::new(permit),
+            setup_permit: permit,
             pacing,
         };
         if let Err(e) = session.run(ws, ended).await {
             tracing::warn!(%peer, user = %user.username, error = %e, "session ended");
         }
     });
+    // The session holds the connection's stream from the upgrade on, so the monitor's abort must
+    // reach it.
+    if let Some(holders) = holders {
+        holders.add(session.abort_handle());
+    }
 
     Response::builder()
         .status(StatusCode::SWITCHING_PROTOCOLS)

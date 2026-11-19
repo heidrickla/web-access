@@ -1,0 +1,284 @@
+//! Each accepted connection's monitor: a task of its own, apart from the task serving the
+//! connection, that owns the connection's slot, a duplicate of its socket and its lease.
+//!
+//! The resource it guards is the kernel's send queue for the socket, which lives from the first
+//! byte written until the socket is gone, whatever hyper, the lease or the serving task are doing.
+//! So the monitor reads the kernel's figures for the socket through its own handle every
+//! `MONITOR_STEP`, for the connection's whole life:
+//!
+//! - While bytes are queued for the client, the client must acknowledge `floor_bytes` in every
+//!   `window`, counted from when the queue was seen non-empty and again from each window's end; a
+//!   queue seen empty ends the window. Under the floor, the socket is aborted.
+//! - At the lease, while no request with a live sign-in has lifted it, the socket is aborted,
+//!   whatever remains to send.
+//! - Once every holder of the stream has let it go, by returning, a hyper error, a panic or an
+//!   abort, the monitor drains the queue under the same floor and lease, then closes the socket
+//!   gracefully: the FIN goes out once the client's window is open, and it must be acknowledged
+//!   within a window.
+//!
+//! An abort sets SO_LINGER to zero; on Linux it also disconnects the socket through the monitor's
+//! handle, which sends a reset and frees the queue at once; then it aborts the tasks holding the
+//! stream, waits for them to let it go, and closes the last handle, which on Windows sends the
+//! reset. The slot is given back only after that, or after the graceful close, so a connection's
+//! slot covers its kernel send buffer on every exit path.
+
+use crate::pace::{figures, Figures, Hold, Ledger, Pace, Watch};
+use crate::web::ConnectionPermit;
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::sync::{oneshot, watch};
+use tokio::task::AbortHandle;
+use tokio::time::Instant;
+use tracing::debug;
+
+/// The tasks holding a connection's stream: the task serving it, and the WebSocket session that
+/// takes it over on an upgrade. An abort ends each, which drops the stream.
+#[derive(Debug, Clone, Default)]
+pub struct Holders(Arc<Mutex<Vec<AbortHandle>>>);
+
+impl Holders {
+    pub fn add(&self, task: AbortHandle) {
+        let mut tasks = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        tasks.retain(|t| !t.is_finished());
+        tasks.push(task);
+    }
+
+    fn abort(&self) {
+        for t in self.0.lock().unwrap_or_else(|p| p.into_inner()).iter() {
+            t.abort();
+        }
+    }
+}
+
+/// The lease as the connection keeps it: when the connection is closed, or none while its latest
+/// request has shown a live sign-in.
+pub type Lease = watch::Sender<Option<Instant>>;
+
+/// How the monitor ended a connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ended {
+    /// The queue drained and the FIN was acknowledged.
+    Closed,
+    /// The client reset or closed the connection itself.
+    ByClient,
+    /// Aborted: the client acknowledged under the floor while bytes waited for it.
+    Floor,
+    /// Aborted at the lease.
+    Lease,
+    /// Aborted: the close was cut above TLS.
+    CloseCut,
+    /// No figures to judge by on this platform: closed as the holders let it go.
+    Unmeasured,
+}
+
+pub struct Monitor {
+    socket: socket2::Socket,
+    slot: ConnectionPermit,
+    lease: watch::Receiver<Option<Instant>>,
+    let_go: oneshot::Receiver<()>,
+    ledger: Arc<Ledger>,
+    holders: Holders,
+    pace: Pace,
+    watch: Option<Arc<Watch>>,
+    peer: SocketAddr,
+}
+
+/// What the connection's other holders keep of its monitor: the lease to move or lift, the list
+/// of tasks to register, the ledger and the `Hold` for the stream.
+pub struct Watched {
+    pub lease: Arc<Lease>,
+    pub holders: Holders,
+    pub ledger: Arc<Ledger>,
+    pub hold: Hold,
+}
+
+/// What a sample says about the queue: bytes waiting for the client, its acknowledged count.
+struct Sample {
+    figures: Figures,
+    queued: u64,
+}
+
+impl Monitor {
+    /// A monitor for `stream`, through a duplicate of its handle, leased until `lease` (none: not
+    /// leased), and what the stream's other holders keep of it.
+    pub fn new(
+        stream: &tokio::net::TcpStream,
+        slot: ConnectionPermit,
+        lease: Option<Instant>,
+        pace: Pace,
+        watch: Option<Arc<Watch>>,
+        peer: SocketAddr,
+    ) -> std::io::Result<(Self, Watched)> {
+        let socket = socket2::SockRef::from(stream).try_clone()?;
+        let lease = Arc::new(Lease::new(lease));
+        let (hold, let_go) = oneshot::channel();
+        let watched = Watched {
+            lease: Arc::clone(&lease),
+            holders: Holders::default(),
+            ledger: Arc::new(Ledger::default()),
+            hold: Hold::new(hold),
+        };
+        let monitor = Self {
+            socket,
+            slot,
+            lease: lease.subscribe(),
+            let_go,
+            ledger: Arc::clone(&watched.ledger),
+            holders: watched.holders.clone(),
+            pace,
+            watch,
+            peer,
+        };
+        Ok((monitor, watched))
+    }
+
+    fn sample(&self) -> Option<Sample> {
+        let figures = figures(&self.socket)?;
+        // Where the kernel does not report its queue, it is what was written less what was
+        // acknowledged.
+        let queued = figures
+            .queued
+            .unwrap_or_else(|| self.ledger.written().saturating_sub(figures.acknowledged));
+        Some(Sample { figures, queued })
+    }
+
+    /// Runs until the connection is closed, then gives its slot back.
+    pub async fn run(mut self) {
+        let ended = self.watch_over().await;
+        debug!(peer = %self.peer, ?ended, "connection closed");
+        drop(self.socket);
+        drop(self.slot.take());
+        if let Some(w) = &self.watch {
+            if matches!(ended, Ended::Floor | Ended::CloseCut) {
+                w.connection_cut();
+            }
+            w.connection_ended();
+        }
+    }
+
+    async fn watch_over(&mut self) -> Ended {
+        let step = MONITOR_STEP.min(self.pace.window / 10);
+        let mut gone = false;
+        let mut lease_open = true;
+        let mut until = *self.lease.borrow_and_update();
+        // When the window waiting on the client opened, and its acknowledged count then.
+        let mut window: Option<(Instant, u64)> = None;
+        // When the FIN went out.
+        let mut fin_at: Option<Instant> = None;
+        loop {
+            let expiry = async move {
+                match until {
+                    Some(at) => tokio::time::sleep_until(at).await,
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::select! {
+                biased;
+                _ = &mut self.let_go, if !gone => gone = true,
+                () = expiry => return self.abort(Ended::Lease, gone).await,
+                r = self.lease.changed(), if lease_open => {
+                    match r {
+                        Ok(()) => until = *self.lease.borrow_and_update(),
+                        Err(_) => lease_open = false,
+                    }
+                    continue;
+                }
+                () = tokio::time::sleep(step) => {}
+            }
+            if gone && self.ledger.was_cut() {
+                return self.abort(Ended::CloseCut, gone).await;
+            }
+            let Some(s) = self.sample() else {
+                if !gone {
+                    continue;
+                }
+                // A platform with no figures closes as the holders let go; on Linux and Windows a
+                // socket that cannot be read is aborted, so nothing it holds outlives the slot.
+                return match cfg!(any(target_os = "linux", windows)) {
+                    true => self.abort(Ended::ByClient, gone).await,
+                    false => Ended::Unmeasured,
+                };
+            };
+            if s.figures.closed {
+                if gone {
+                    return match fin_at {
+                        Some(_) => Ended::Closed,
+                        None => Ended::ByClient,
+                    };
+                }
+                continue;
+            }
+            let now = Instant::now();
+            if let Some(at) = fin_at {
+                if s.figures.fin_acked {
+                    return Ended::Closed;
+                }
+                if now >= at + self.pace.window {
+                    return self.abort(Ended::Floor, gone).await;
+                }
+                continue;
+            }
+            // The FIN waits too once the stream is let go: it goes out when the window is open.
+            let shut = s.figures.window == Some(0);
+            if s.queued > 0 || (gone && shut) {
+                match window {
+                    None => window = Some((now, s.figures.acknowledged)),
+                    Some((opened, from)) if now >= opened + self.pace.window => {
+                        let taken = s.figures.acknowledged.saturating_sub(from);
+                        if taken < self.pace.floor_bytes as u64 {
+                            debug!(peer = %self.peer, taken, queued = s.queued, "under the floor");
+                            return self.abort(Ended::Floor, gone).await;
+                        }
+                        window = Some((now, s.figures.acknowledged));
+                    }
+                    Some(_) => {}
+                }
+                continue;
+            }
+            window = None;
+            if gone {
+                // Drained: the FIN, which the client must acknowledge within a window.
+                let _ = self.socket.shutdown(std::net::Shutdown::Write);
+                fin_at = Some(now);
+            }
+        }
+    }
+
+    /// The socket closed with a reset, its queue dropped, once every holder has let it go.
+    async fn abort(&mut self, why: Ended, gone: bool) -> Ended {
+        debug!(peer = %self.peer, ?why, "aborting the connection");
+        let _ = self.socket.set_linger(Some(Duration::ZERO));
+        #[cfg(target_os = "linux")]
+        disconnect(&self.socket);
+        self.holders.abort();
+        if !gone {
+            let _ = (&mut self.let_go).await;
+        }
+        why
+    }
+}
+
+/// How often the monitor reads the kernel's figures: a window is judged within this of its end,
+/// and a drained connection's slot comes back within it.
+pub const MONITOR_STEP: Duration = Duration::from_millis(250);
+
+/// connect() with AF_UNSPEC disconnects a TCP socket: the kernel sends a reset and frees its queues
+/// at once, whoever else holds the socket.
+#[cfg(target_os = "linux")]
+fn disconnect(socket: &socket2::Socket) {
+    use std::os::fd::AsRawFd;
+    // SAFETY: an all-zero sockaddr is AF_UNSPEC, and connect reads only the length given.
+    let unspec: libc::sockaddr = unsafe { std::mem::zeroed() };
+    // SAFETY: the fd is the monitor's own, open for as long as `socket` is.
+    let rc = unsafe {
+        libc::connect(
+            socket.as_raw_fd(),
+            &unspec,
+            std::mem::size_of::<libc::sockaddr>() as libc::socklen_t,
+        )
+    };
+    if rc != 0 {
+        debug!(error = %std::io::Error::last_os_error(), "disconnecting the socket");
+    }
+}

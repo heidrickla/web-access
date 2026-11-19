@@ -56,10 +56,10 @@ Notable changes, newest first. Versions follow semantic versioning; the MSI and 
 - One account that cannot be looked up no longer stops the account checks for everyone else.
 - The domain controller that last answered is tried first.
 - Both legs of a relay use TCP keepalive and no-delay, so a vanished peer is found in about three minutes; writes to the server are flushed at once.
-- A connection whose client stops taking what it is sent is closed with a reset: while bytes wait for it, the client must take 16 KiB in every 10 seconds, counted by what it acknowledged, on every page and API answer, the TLS close and both legs of a relay; a close has 10 seconds. After the last write a connection keeps its place under `max_connections` until the kernel has delivered what it queued at that pace, then closes gracefully, or closes with a reset.
+- A connection whose client stops taking what it is sent is closed with a reset: while the kernel holds bytes for it, the client must acknowledge 16 KiB in every 10 seconds, whatever the connection is doing, on every page and API answer, the TLS close and both legs of a relay; a close has 10 seconds. Each connection keeps its place under `max_connections` until the kernel has delivered what it queued at that pace and the FIN is acknowledged, or the socket is closed with a reset, however the task serving it ended.
 - A request head must arrive within 10 seconds (30 before), from the end of the TLS handshake over HTTPS, and a kept-alive connection is closed after 10 idle seconds.
-- A connection is closed 150 seconds after it was accepted unless a request on it carries a live sign-in; a request without one after one with it starts the 150 seconds again.
-- Each accepted socket's send buffer is 256 KiB instead of autotuned. On Linux the proxy raises its file descriptor limit to the hard limit and refuses to start, naming `max_connections`, when that limit is below what the setting needs.
+- A connection is closed with a reset 150 seconds after it was accepted, whatever it is still sending, unless a request on it carries a live sign-in; a request without one after one with it starts the 150 seconds again.
+- Each accepted socket's send buffer is 256 KiB as the kernel reports it, instead of autotuned. On Linux the proxy raises its file descriptor limit to the hard limit and refuses to start, naming `max_connections`, when that limit is below what the setting needs.
 - A config key the proxy does not read is named in the log at start.
 - A failed TLS handshake is logged at info, at most one line a minute.
 - At most two uploaded imports are held, and unconfirmed ones are dropped after 30 minutes.
