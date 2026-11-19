@@ -454,6 +454,9 @@ mod tests {
         // reaches the activity log with nothing queued after it.
         let app = crate::web::tests::test_app();
         app.refusals.start(&app);
+        // The writer parks first, with nothing queued or counted, so only the count's wake can
+        // reach it.
+        tokio::time::sleep(Duration::from_millis(1)).await;
         app.refusals.spend_budget();
         app.refusals
             .record("jdoe", "local password did not match".into());
