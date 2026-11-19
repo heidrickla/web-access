@@ -200,8 +200,8 @@ impl App {
             #[cfg(test)]
             packaged: tokio::sync::Notify::new(),
             throttle: crate::auth::Throttle::default(),
-            address_throttle: crate::auth::Throttle::new(per_address),
-            saml_throttle: crate::auth::Throttle::new(saml_per_address),
+            address_throttle: crate::auth::Throttle::new("directory sign-ins", per_address),
+            saml_throttle: crate::auth::Throttle::new("single sign-on", saml_per_address),
             refusals: crate::sso::RefusalLog::new(),
             revocation: Mutex::new(RevocationHealth::default()),
             scan,

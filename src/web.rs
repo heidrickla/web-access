@@ -2038,6 +2038,35 @@ pub mod tests {
         (row.action, row.detail)
     }
 
+    /// A flood of addresses, each spending its budget, past twice what a throttle holds: on each of
+    /// the three throttles a fresh address still gets its whole budget, and the flood is counted
+    /// as evictions rather than held.
+    #[test]
+    fn an_address_flood_refuses_no_fresh_address_on_any_throttle() {
+        let app = test_app();
+        for (what, t) in [
+            ("local accounts", &app.throttle),
+            ("directory sign-ins", &app.address_throttle),
+            ("single sign-on", &app.saml_throttle),
+        ] {
+            assert!(t.limit() > 0, "{what}");
+            let cap = t.capacity();
+            for i in 0..2 * cap {
+                let flooder = format!("2001:db8:{i:x}::/64");
+                while t.take(&flooder) {}
+            }
+            assert_eq!(t.keys(), cap, "{what}");
+            assert!(t.evicted() >= cap as u64, "{what}: {} evicted", t.evicted());
+            for n in 0..t.limit() {
+                assert!(
+                    t.take("192.0.2.7"),
+                    "{what}: a fresh address refused at attempt {n}"
+                );
+            }
+            assert!(!t.take("192.0.2.7"), "{what}: past its budget");
+        }
+    }
+
     /// Once a client address has spent its budget, a directory sign-in is refused without a bind.
     /// This directory is never contacted, so asking it would answer unreachable, not 401.
     #[tokio::test]

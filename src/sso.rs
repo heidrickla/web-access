@@ -86,7 +86,6 @@ pub const REFUSALS_WAITING: usize = 1024;
 
 /// The most the refusal queue holds, 4,579,328 bytes: `REFUSALS_WAITING` rows of
 /// `REFUSAL_ROW_MAX_BYTES`.
-#[cfg(test)]
 pub const REFUSALS_HELD_MAX_BYTES: usize = REFUSALS_WAITING * REFUSAL_ROW_MAX_BYTES;
 
 /// The most a queued refusal row holds, 4,472 bytes: the actor, quoted, at most

@@ -479,6 +479,13 @@ impl Config {
                 "domain must be a DNS domain such as corp.example.com".into(),
             ));
         }
+        if d.failed_signins_per_address > crate::auth::MAX_FAILED_SIGNINS_PER_ADDRESS {
+            return Err(ConfigError::Directory(format!(
+                "failed_signins_per_address must be 0 to {}: the sign-in throttles are sized for \
+                 at most that many attempts an address",
+                crate::auth::MAX_FAILED_SIGNINS_PER_ADDRESS
+            )));
+        }
         if d.urls.is_empty() {
             return Err(ConfigError::Directory(
                 "urls lists no domain controller".into(),
@@ -685,6 +692,25 @@ verify = "insecure"
             );
         }
         assert!(Config::parse("t", &(with_service + SAML + "clock_skew_secs = 300\n")).is_ok());
+    }
+
+    #[test]
+    fn the_address_budget_is_held_to_what_the_throttles_are_sized_for() {
+        let at = |n: usize| {
+            GOOD.replace(
+                "[directory]\n",
+                &format!("[directory]\nfailed_signins_per_address = {n}\n"),
+            )
+        };
+        let max = crate::auth::MAX_FAILED_SIGNINS_PER_ADDRESS;
+        assert!(Config::parse("t", &at(max)).is_ok());
+        assert!(Config::parse("t", &at(0)).is_ok());
+        match Config::parse("t", &at(max + 1)) {
+            Err(ConfigError::Directory(m)) => {
+                assert!(m.contains("failed_signins_per_address"), "{m}")
+            }
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]
