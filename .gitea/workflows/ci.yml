@@ -65,7 +65,8 @@ jobs:
       # writer of another; these modules also run together in one process, where such a race shows.
       - name: sign-in modules in one process
         timeout-minutes: 15
-        run: cargo test --offline --locked -- sso:: saml:: refusals:: auth::
+        run: |
+          cargo test --offline --locked -- sso:: saml:: refusals:: auth::
 
       - name: page scripts
         timeout-minutes: 15
