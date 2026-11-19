@@ -57,7 +57,7 @@ const MAX_SPENT: usize = 100_000;
 /// The largest decoded response read. Identity providers send a few KB to tens of KB: one
 /// assertion, a certificate or two, the claims of one relying party. Entra ID sends at most 150
 /// groups in a SAML token, and a thousand group SIDs from AD FS are about 100 KB.
-const MAX_RESPONSE_BYTES: usize = 256 * 1024;
+pub const MAX_RESPONSE_BYTES: usize = 256 * 1024;
 /// Element nesting a response or metadata document may have.
 const MAX_DEPTH: u32 = 64;
 /// Attributes, namespace declarations included, on one element. uppsala checks each attribute
@@ -77,10 +77,23 @@ const MAX_PREFIX_BYTES: usize = 64;
 /// that uses its prefix, so this bounds each copy.
 const MAX_NAMESPACE_URI_BYTES: usize = 256;
 /// Canonical bytes the signatures of a response may produce: `C14N_BYTES_PER_BYTE` per byte of the
-/// response plus `C14N_BASE_BYTES`. Every fixture, the Keycloak capture included, produces at most
-/// 1.3 per byte (a Response signature canonicalizes nearly all of it, an Assertion signature the
-/// assertion again); see `c14n_budget`.
-const C14N_BYTES_PER_BYTE: usize = 3;
+/// response plus `C14N_BASE_BYTES` (see `c14n_budget`). Derived, not fitted to the fixtures:
+/// - A response is canonicalized at most twice, under the Response's signature and again under the
+///   Assertion's; each SignedInfo is a few hundred bytes, inside the base.
+/// - In one canonicalization an element comes out at most as long as it went in, plus the end tag
+///   of a self-closed element, plus a declaration of each namespace it uses that no rendered
+///   ancestor declared. Escaping adds at most 4 per byte, a `>` in text becoming `&gt;`; the 6 of a
+///   `"` in a single-quoted attribute value is a form no identity provider writes.
+/// - The shortest element identity providers write that needs a declaration again is a null value
+///   in SimpleSAMLphp's form, xsi declared on the Assertion: `<AttributeValue xsi:nil="true"/>`,
+///   32 bytes unprefixed, comes out as 102 with xsi's 54-byte declaration and its end tag. That is
+///   3.2 per byte, 6.4 under two signatures, and a response of nothing but `>` text is 8.
+///
+/// 10 is over all of these. Measured: a both-signed response of nothing but such null values,
+/// 6.2; the SimpleSAMLphp fixture, 2,500 typed and 1,500 null values in 249 KB with xs in the
+/// PrefixList, 4.0; every other fixture, Keycloak's capture included, at most 1.3. At 256 KiB the
+/// budget is 2.5 MiB.
+const C14N_BYTES_PER_BYTE: usize = 10;
 const C14N_BASE_BYTES: usize = 16 * 1024;
 /// Responses checked at once, each on a blocking thread, so senders cannot hold the runtime.
 pub const CHECKS_AT_ONCE: usize = 2;
@@ -96,6 +109,38 @@ pub enum SamlError {
     /// What the user and the activity log are told.
     #[error("{0}")]
     Refused(String),
+}
+
+/// Characters of untrusted text `quoted` keeps.
+const QUOTED_CHARS: usize = 100;
+/// The longest `quoted` returns: its quotes, `QUOTED_CHARS` characters each escaped to at most 8
+/// bytes (`\u{2069}`), and the note of the length cut off. The tests hold it to that.
+#[cfg(test)]
+const QUOTED_MAX_BYTES: usize = 2 + QUOTED_CHARS * 8 + 32;
+
+/// Text from outside, for an error or a log line: in quotes, its first `QUOTED_CHARS` characters
+/// with control, line-separator and bidirectional-override characters, quotes and backslashes
+/// escaped, then its length when longer. Refusals are kept in the audit log for 400 days, so text a
+/// sender wrote never goes there whole.
+pub fn quoted(text: &str) -> String {
+    let mut out = String::from("\"");
+    for (i, c) in text.chars().enumerate() {
+        if i == QUOTED_CHARS {
+            out.push_str(&format!("\"... ({} bytes)", text.len()));
+            return out;
+        }
+        let hidden = matches!(
+            c,
+            '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+        );
+        if c.is_control() || hidden || c == '"' || c == '\\' {
+            out.extend(c.escape_default());
+        } else {
+            out.push(c);
+        }
+    }
+    out.push('"');
+    out
 }
 
 fn refuse<T>(why: impl Into<String>) -> Result<T, SamlError> {
@@ -118,6 +163,13 @@ pub struct Verified {
     /// In the form `directory::canonical_sid` gives.
     pub sid: String,
     pub name_id: Option<String>,
+}
+
+impl Verified {
+    /// Who the activity log says signed in: the identity provider's name for the user, quoted.
+    pub fn who(&self) -> String {
+        quoted(self.name_id.as_deref().unwrap_or(&self.sid))
+    }
 }
 
 pub struct ServiceProvider {
@@ -340,7 +392,7 @@ fn time_attr(doc: &Document<'_>, id: NodeId, name: &str) -> Result<Option<i64>, 
         None => Ok(None),
         Some(v) => match parse_instant(v) {
             Some(t) => Ok(Some(t)),
-            None => refuse(format!("{name} {v:?} is not a SAML time")),
+            None => refuse(format!("{name} {} is not a SAML time", quoted(v))),
         },
     }
 }
@@ -637,7 +689,12 @@ impl ServiceProvider {
         };
         let doc = match parse(&xml) {
             Ok(d) => d,
-            Err(e) => return refuse(format!("the identity provider's response is refused: {e}")),
+            Err(e) => {
+                return refuse(format!(
+                    "the identity provider's response is refused: {}",
+                    quoted(&e)
+                ))
+            }
         };
         plain(&doc)?;
         let Some(root) = doc.document_element() else {
@@ -664,7 +721,8 @@ impl ServiceProvider {
         if let Some(dest) = attr(&doc, root, "Destination") {
             if dest != self.acs_url {
                 return refuse(format!(
-                    "the response is addressed to {dest}, not {}",
+                    "the response is addressed to {}, not {}",
+                    quoted(dest),
                     self.acs_url
                 ));
             }
@@ -717,13 +775,13 @@ impl ServiceProvider {
         if value == STATUS_SUCCESS {
             return Ok(());
         }
-        let short = |v: &str| v.rsplit(':').next().unwrap_or(v).to_owned();
+        let short = |v: &str| quoted(v.rsplit(':').next().unwrap_or(v));
         let mut why = short(value);
         if let Some(sub) = one_child(doc, code, NS_PROTOCOL, "StatusCode")? {
             why = format!("{why}/{}", short(attr(doc, sub, "Value").unwrap_or("")));
         }
         if let Some(m) = one_child(doc, status, NS_PROTOCOL, "StatusMessage")? {
-            why = format!("{why}: {}", text(doc, m)?);
+            why = format!("{why}: {}", quoted(&text(doc, m)?));
         }
         refuse(format!("the identity provider refused the sign-in ({why})"))
     }
@@ -819,8 +877,12 @@ impl ServiceProvider {
         }
         let mut ctx = DsigContext::new(keys);
         ctx.c14n_budget = Some(C14nBudget::new(budget));
-        let mut results = verify_all_document(&ctx, doc)
-            .map_err(|e| SamlError::Refused(format!("the signature cannot be checked: {e}")));
+        let mut results = verify_all_document(&ctx, doc).map_err(|e| {
+            SamlError::Refused(format!(
+                "the signature cannot be checked: {}",
+                quoted(&e.to_string())
+            ))
+        });
         let (used, ran_out) = ctx
             .c14n_budget
             .as_ref()
@@ -959,8 +1021,9 @@ impl ServiceProvider {
         let raw = text(doc, value)?;
         let Some(sid) = crate::directory::canonical_sid(&raw) else {
             return refuse(format!(
-                "the {} attribute holds {raw:?}, which is not a SID",
-                self.sid_attribute
+                "the {} attribute holds {}, which is not a SID",
+                self.sid_attribute,
+                quoted(&raw)
             ));
         };
         let expires = conditions_until.map_or(confirmed_until, |c| c.max(confirmed_until));
@@ -1267,6 +1330,8 @@ mod tests {
     const ADFS: &str = include_str!("../tests/fixtures/saml/response-adfs.xml");
     const ENTRA: &str = include_str!("../tests/fixtures/saml/response-entra.xml");
     const FULL_SHAPE: &str = include_str!("../tests/fixtures/saml/response-full-shape.xml");
+    // SimpleSAMLphp's form, both signed, xsi on the Assertion, typed and null values to 249 KB.
+    const SIMPLESAMLPHP: &str = include_str!("../tests/fixtures/saml/response-simplesamlphp.xml");
     // Keycloak 26.2.5 signing the Response and the Assertion, captured by tests/e2e/saml-capture.sh.
     const KEYCLOAK: &str = include_str!("../tests/fixtures/saml/keycloak-response.xml");
     const KEYCLOAK_META: &str = include_str!("../tests/fixtures/saml/keycloak-metadata.xml");
@@ -2202,6 +2267,7 @@ mod tests {
             ("Entra ID", META, ENTRA),
             ("full shape", META, FULL_SHAPE),
             ("Keycloak", KEYCLOAK_META, KEYCLOAK),
+            ("SimpleSAMLphp", META, SIMPLESAMLPHP),
         ] {
             let (r, used) = verify_within(meta, xml, usize::MAX);
             assert!(
@@ -2215,7 +2281,44 @@ mod tests {
             );
             worst = worst.max(ratio);
         }
-        assert!(worst < 1.5, "{worst}");
+        // SimpleSAMLphp's typed and null values are the most, 4.0; the budget is over twice that.
+        assert!(2.0 * worst < C14N_BYTES_PER_BYTE as f64, "{worst}");
+    }
+
+    #[test]
+    fn a_simplesamlphp_response_near_the_size_limit_signs_in() {
+        // Exclusive c14n declares xsi again on each of its 4,000 values, under both signatures.
+        assert!(SIMPLESAMLPHP.len() > MAX_RESPONSE_BYTES * 9 / 10);
+        assert!(SIMPLESAMLPHP.matches("xsi:nil=").count() >= 1000);
+        let v = sp().take(SIMPLESAMLPHP).unwrap();
+        assert_eq!(v.sid, SID);
+    }
+
+    #[test]
+    fn the_worst_form_identity_providers_write_fits_the_budget() {
+        // The SimpleSAMLphp response with every group a null value, unprefixed: the form the
+        // budget's derivation puts at 6.4 canonical bytes per byte. The digests no longer match,
+        // but each signature is canonicalized as far as its reference before that is known.
+        let start = SIMPLESAMLPHP
+            .find("<saml:Attribute Name=\"groups\"")
+            .unwrap();
+        let end = SIMPLESAMLPHP[start..].find("</saml:Attribute>").unwrap() + start;
+        let open_end = SIMPLESAMLPHP[start..].find('>').unwrap() + start + 1;
+        let fill = MAX_RESPONSE_BYTES - (SIMPLESAMLPHP.len() - (end - open_end)) - 64;
+        let nil = "<AttributeValue xsi:nil=\"true\"/>";
+        let xml = format!(
+            "{}{}{}",
+            &SIMPLESAMLPHP[..open_end],
+            nil.repeat(fill / nil.len()),
+            &SIMPLESAMLPHP[end..]
+        );
+        assert!(xml.len() <= MAX_RESPONSE_BYTES);
+        let (r, used) = verify_within(META, &xml, usize::MAX);
+        assert!(r.is_ok(), "{r:?}");
+        let ratio = used as f64 / xml.len() as f64;
+        eprintln!("{} bytes, {used} canonical, {ratio:.3} per byte", xml.len());
+        assert!(ratio > 4.0, "{ratio}");
+        assert!(used < c14n_budget(xml.len()), "{used}");
     }
 
     #[test]
@@ -2264,7 +2367,7 @@ mod tests {
         let (r, unbounded) = verify_within(META, &xml, usize::MAX);
         assert!(r.is_ok(), "{r:?}");
         assert!(unbounded > 30_000 * 240, "{unbounded}");
-        assert!(unbounded > 4 * budget, "{unbounded} against {budget}");
+        assert!(unbounded > 2 * budget, "{unbounded} against {budget}");
         let (r, used) = verify_within(META, &xml, budget);
         let e = r.unwrap_err();
         assert!(e.contains("bytes canonicalized"), "{e}");
@@ -2443,6 +2546,73 @@ mod tests {
         );
     }
 
+    /// The most heap `accept` may hold at once per byte of response, and a fixed part for the
+    /// keys and the small responses. Measured by the counting allocator: 91.4 per byte for 256 KiB
+    /// of `<a/>` (the parse's DOM, a node per element), about 50 for the generated documents that
+    /// declare a prefix used by many children, 14.5 for the SimpleSAMLphp fixture and 6.4 for
+    /// documents mostly text. Without the parse's retained-bytes limit, a URI copied onto every
+    /// element held 153.8 per byte.
+    const HEAP_PER_BYTE: usize = 100;
+    const HEAP_BASE_BYTES: usize = 1 << 20;
+
+    #[test]
+    fn accept_holds_a_bounded_multiple_of_the_response_on_the_heap() {
+        // Measured by the allocator, not by the parser: the generated documents bare and inside
+        // a signed assertion, so that canonicalization runs on them too, the wide flat document,
+        // and the fixtures that canonicalize longest.
+        let mut rng = XorShift(0x4ea9_7e57_0bad_cafe);
+        let mut cases: Vec<(String, String)> = Vec::new();
+        for i in 0..24 {
+            let g = generated(&mut rng);
+            let signed = SIGNED.replacen(
+                "</saml:AttributeStatement>",
+                &format!(
+                    "<saml:Attribute Name=\"x\"><saml:AttributeValue>{g}</saml:AttributeValue>\
+                     </saml:Attribute></saml:AttributeStatement>"
+                ),
+                1,
+            );
+            if signed.len() <= MAX_RESPONSE_BYTES {
+                cases.push((format!("generated {i} signed"), signed));
+            }
+            cases.push((format!("generated {i}"), g));
+        }
+        let flat = format!("<r>{}</r>", "<a/>".repeat((MAX_RESPONSE_BYTES - 7) / 4));
+        cases.push(("flat".into(), flat));
+        // The review's form under the URI limit: a 240-byte URI written with a reference, which
+        // uppsala copies onto each of 50,000 elements: without the parse's retained-bytes limit
+        // accept held 31 MB at once for 200 KB.
+        let copied = format!(
+            "<r xmlns=\"urn:&#x61;{}\">{}</r>",
+            "a".repeat(240),
+            "<c/>".repeat(50_000)
+        );
+        cases.push(("copied URI".into(), copied));
+        cases.push(("SimpleSAMLphp".into(), SIMPLESAMLPHP.into()));
+        cases.push(("SIGNED".into(), SIGNED.into()));
+        let mut worst = (0.0f64, String::new());
+        for (what, xml) in &cases {
+            let encoded = STANDARD.encode(xml);
+            let sp = sp();
+            let flow = sp.flow_for("_req1", at() + FLOW_SECS);
+            let (_, held) = crate::heap::peak(|| sp.accept(&encoded, Some(&flow), at()));
+            let ratio = held as f64 / xml.len() as f64;
+            eprintln!(
+                "{what}: {} bytes, peak {held}, {ratio:.1} per byte",
+                xml.len()
+            );
+            if ratio > worst.0 {
+                worst = (ratio, what.clone());
+            }
+            assert!(
+                held <= HEAP_PER_BYTE * xml.len() + HEAP_BASE_BYTES,
+                "{what}: {held} bytes held for {} bytes",
+                xml.len()
+            );
+        }
+        eprintln!("worst: {:.1} per byte, {}", worst.0, worst.1);
+    }
+
     #[test]
     fn an_id_on_two_elements_is_refused() {
         // The assertion's ID on a second element before it, after it, and under another ID
@@ -2525,7 +2695,7 @@ mod tests {
     fn the_status_destination_recipient_and_audience_are_checked() {
         refused(
             sp().take(&SIGNED.replace("status:Success", "status:Responder")),
-            "refused the sign-in (Responder)",
+            "refused the sign-in (\"Responder\")",
         );
         refused(
             sp().take(&SIGNED.replace(
@@ -2549,6 +2719,110 @@ mod tests {
             sp_with(&other_address, META).take(&undirected),
             "not addressed to this proxy",
         );
+    }
+
+    /// The longest refusal: its own words and at most three pieces of quoted input.
+    const REFUSAL_MAX_BYTES: usize = 3 * QUOTED_MAX_BYTES + 256;
+
+    /// Text a sender chose: long, with line breaks, an escape, a bidirectional override and a
+    /// quote, as XML character references where it goes into the response.
+    fn hostile(n: usize) -> String {
+        "a&#10;&#13;&#9;&#x85;&#x202E;&#x2028;\\&quot;".repeat(n)
+    }
+
+    #[track_caller]
+    fn bounded(what: &str, m: &str, says: &str) {
+        assert!(m.contains(says), "{what}: refused, but: {m}");
+        assert!(
+            m.len() <= REFUSAL_MAX_BYTES,
+            "{what}: {} bytes, over {REFUSAL_MAX_BYTES}",
+            m.len()
+        );
+        let raw = m
+            .chars()
+            .find(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{202e}'));
+        assert_eq!(raw, None, "{what}: a raw control character in {m:?}");
+    }
+
+    #[test]
+    fn quoted_text_is_cut_and_escaped() {
+        assert_eq!(quoted("jdoe@corp"), "\"jdoe@corp\"");
+        assert_eq!(quoted("a\"b\\c\nd"), "\"a\\\"b\\\\c\\nd\"");
+        assert_eq!(
+            quoted(&"x".repeat(QUOTED_CHARS)),
+            format!("\"{}\"", "x".repeat(QUOTED_CHARS))
+        );
+        let long = quoted(&"x".repeat(10_000));
+        assert!(long.ends_with("\"... (10000 bytes)"), "{long}");
+        assert_eq!(long.len(), QUOTED_CHARS + 19);
+        // The longest escape of each character, and the longest character kept as it is.
+        for c in ['\u{2069}', '\u{9f}', '\u{1f600}'] {
+            let q = quoted(&c.to_string().repeat(1_000_000));
+            assert!(q.len() <= QUOTED_MAX_BYTES, "{c:?}: {} bytes", q.len());
+        }
+        let hidden = "\0\t\r\n\x1b\u{7f}\u{85}\u{2028}\u{2029}\u{202a}\u{202e}\u{2066}\u{2069}";
+        let q = quoted(hidden);
+        assert!(!q.chars().any(|c| hidden.contains(c)), "{q}");
+    }
+
+    #[test]
+    fn no_refusal_carries_more_than_a_bounded_quote_of_what_was_sent() {
+        let take = |xml: &str| match sp().take(xml) {
+            Err(SamlError::Refused(m)) => m,
+            other => panic!("not refused: {other:?}"),
+        };
+        let long = hostile(1_500);
+        let addressed = SIGNED.replace(
+            &format!("Destination=\"{ACS}\""),
+            &format!("Destination=\"https://elsewhere.test/{long}\""),
+        );
+        bounded("Destination", &take(&addressed), "addressed to");
+        let status = SIGNED.replace(
+            "status:Success\"/>",
+            &format!(
+                "status:{long}\"><samlp:StatusCode Value=\"{long}\"/></samlp:StatusCode>\
+                 <samlp:StatusMessage>{long}</samlp:StatusMessage>"
+            ),
+        );
+        assert!(status.len() <= MAX_RESPONSE_BYTES);
+        bounded("Status", &take(&status), "refused the sign-in");
+        let name = "a".repeat(100_000);
+        let malformed = format!("<samlp:Response {name}=\"\" {name}=\"\"/>");
+        bounded("parse", &take(&malformed), "response is refused");
+
+        let t = format!("<r t=\"{long}\"/>");
+        let doc = parse(&t).unwrap();
+        let r = doc.document_element().unwrap();
+        match time_attr(&doc, r, "t") {
+            Err(SamlError::Refused(m)) => bounded("time", &m, "not a SAML time"),
+            other => panic!("not refused: {other:?}"),
+        }
+
+        let id = "_".to_owned() + &"i".repeat(100_000);
+        let twice = SIGNED.replace(
+            "</samlp:Response>",
+            &format!("<x ID=\"{id}\"/><x ID=\"{id}\"/></samlp:Response>"),
+        );
+        let doc = parse(&twice).unwrap();
+        match sp().verify_signatures(&doc, usize::MAX).0 {
+            Err(SamlError::Refused(m)) => bounded("signature", &m, "duplicate ID"),
+            other => panic!("not refused: {other:?}"),
+        }
+
+        let sid = SIGNED.replacen(SID, &long, 1);
+        let doc = parse(&sid).unwrap();
+        let root = doc.document_element().unwrap();
+        let a = children_named(&doc, root, NS_ASSERTION, "Assertion")[0];
+        match sp().check_assertion(&doc, a, "_req1", at()) {
+            Err(SamlError::Refused(m)) => bounded("SID", &m, "not a SID"),
+            other => panic!("not refused: {other:?}"),
+        }
+
+        let named = Verified {
+            sid: SID.into(),
+            name_id: Some("x\n".repeat(100_000)),
+        };
+        bounded("who", &named.who(), "x");
     }
 
     #[test]

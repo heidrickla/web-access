@@ -149,6 +149,24 @@ full=${full/ID=\"_a1\"/xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" ID=\"_a1\"}
 response "" "$full" > "$work/full.xml"
 sign a "$work/full.xml" "$out/response-full-shape.xml"
 
+# SimpleSAMLphp's form (simplesamlphp/saml2 4.x, Assertion::toXML and addAttributeStatement): xsi
+# and xs declared on the Assertion, each AttributeValue typed xsi:type="xs:string", a null value
+# written xsi:nil="true", and both the Response and the Assertion signed, SimpleSAMLphp's default.
+# Exclusive c14n declares xsi again on every AttributeValue, in each of the two signatures. A
+# groups attribute fills the response close to the 256 KiB limit.
+XSI=http://www.w3.org/2001/XMLSchema-instance
+XS=http://www.w3.org/2001/XMLSchema
+groups=$(for i in $(seq 1 2500); do printf '<saml:AttributeValue xsi:type="xs:string">group-%05d</saml:AttributeValue>' "$i"; done
+  for i in $(seq 1 1500); do printf '<saml:AttributeValue xsi:nil="true"/>'; done)
+ssp=$(assertion "$(sig _a1)")
+ssp=${ssp/ID=\"_a1\"/xmlns:xsi=\"$XSI\" xmlns:xs=\"$XS\" ID=\"_a1\"}
+ssp=${ssp/<saml:AttributeValue>$SID/<saml:AttributeValue xsi:type=\"xs:string\">$SID}
+ssp=${ssp/<\/saml:AttributeStatement>/<saml:Attribute Name=\"groups\" NameFormat=\"urn:oasis:names:tc:SAML:2.0:attrname-format:basic\">$groups</saml:Attribute></saml:AttributeStatement>}
+printf '%s' "$ssp" > "$work/ssp-assertion.xml"
+sign a "$work/ssp-assertion.xml" "$work/ssp-assertion-a.xml"
+response "$(sig _r1)" "$(inner "$work/ssp-assertion-a.xml")" > "$work/ssp.xml"
+sign a "$work/ssp.xml" "$out/response-simplesamlphp.xml"
+
 # $1: the KeyDescriptors.
 metadata() {
   printf '%s\n' "<md:EntityDescriptor xmlns:md=\"urn:oasis:names:tc:SAML:2.0:metadata\" entityID=\"$IDP\"><md:IDPSSODescriptor protocolSupportEnumeration=\"urn:oasis:names:tc:SAML:2.0:protocol\">$1<md:SingleSignOnService Binding=\"urn:oasis:names:tc:SAML:2.0:bindings:HTTP-POST\" Location=\"https://idp.example.test/adfs/ls/\"/><md:SingleSignOnService Binding=\"urn:oasis:names:tc:SAML:2.0:bindings:HTTP-Redirect\" Location=\"https://idp.example.test/adfs/ls/\"/></md:IDPSSODescriptor></md:EntityDescriptor>"

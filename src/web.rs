@@ -15,7 +15,7 @@ use crate::store::{now, StoreError, StoredCredential, User};
 use crate::vault::{credential_aad, Vault, VaultError};
 
 use axum::body::Body;
-use axum::extract::{FromRequestParts, Path, Query, Request, State};
+use axum::extract::{DefaultBodyLimit, FromRequestParts, Path, Query, Request, State};
 use axum::http::request::Parts;
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode, Uri};
 use axum::middleware::{self, Next};
@@ -380,7 +380,10 @@ pub fn router(app: Shared) -> Router {
         .route("/api/login", post(login))
         .route("/api/sign-in-methods", get(crate::sso::methods))
         .route("/api/saml/start", get(crate::sso::start))
-        .route(SSO_POST, post(crate::sso::acs))
+        .route(
+            SSO_POST,
+            post(crate::sso::acs).layer(DefaultBodyLimit::max(crate::sso::ACS_BODY_LIMIT)),
+        )
         .route("/api/saml/metadata", get(crate::sso::metadata))
         .route("/api/logout", post(logout))
         .route("/api/me", get(me))

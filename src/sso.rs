@@ -10,7 +10,7 @@
 
 use crate::app::App;
 use crate::auth;
-use crate::saml::{CHECKS_AT_ONCE, CHECKS_WAITING, FLOW_COOKIE, FLOW_SECS};
+use crate::saml::{CHECKS_AT_ONCE, CHECKS_WAITING, FLOW_COOKIE, FLOW_SECS, MAX_RESPONSE_BYTES};
 use crate::store::now;
 use crate::web::{self, ApiError, ApiResult, Shared};
 use axum::extract::{Form, State};
@@ -25,6 +25,19 @@ use tokio::sync::Semaphore;
 
 /// The activity log's name for a sign-in whose account is not known yet.
 const WHO: &str = "(single sign-on)";
+
+/// The largest form body the identity provider's POST may have, read before a check is queued, so
+/// a waiting request holds no more than this. The largest response read is `MAX_RESPONSE_BYTES`,
+/// 349,528 characters of base64. Identity providers write it on one line or in lines of 64 or 76
+/// characters; at 64, CRLF adds 2 bytes in 64, 10,924. Form encoding writes `+`, `/`, `=`, CR
+/// and LF as three bytes each, so at worst every character is three. RelayState is at most 80
+/// bytes (SAML bindings 3.4.3) and the field names 25; 1 KiB covers them: 1,082,380 bytes, about
+/// half of axum's default 2 MB.
+pub const ACS_BODY_LIMIT: usize = {
+    let base64 = MAX_RESPONSE_BYTES.div_ceil(3) * 4;
+    let line_breaks = base64.div_ceil(64) * 2;
+    3 * (base64 + line_breaks) + 1024
+};
 
 /// Admission to the SAML checks: `CHECKS_AT_ONCE` run, each on a blocking thread, and at most
 /// `CHECKS_WAITING` more wait for a turn. Anyone can get a flow cookie, so a check is work any
@@ -245,10 +258,8 @@ async fn sign_in(app: &Shared, headers: &HeaderMap, response: &str) -> ApiResult
         Ok(v) => v,
         Err(e) => return Err(refuse(app, WHO, StatusCode::UNAUTHORIZED, e.to_string()).await),
     };
-    let who = verified
-        .name_id
-        .clone()
-        .unwrap_or_else(|| verified.sid.clone());
+    // The identity provider's words, kept in the activity log: quoted, so bounded.
+    let who = verified.who();
     let Some(directory) = app.lookup_directory() else {
         return Err(ApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -304,7 +315,9 @@ async fn sign_in(app: &Shared, headers: &HeaderMap, response: &str) -> ApiResult
 
 #[cfg(test)]
 mod tests {
-    use crate::saml::{parse_instant, CHECKS_AT_ONCE, CHECKS_WAITING, FLOW_COOKIE, FLOW_SECS};
+    use crate::saml::{
+        parse_instant, CHECKS_AT_ONCE, CHECKS_WAITING, FLOW_COOKIE, FLOW_SECS, MAX_RESPONSE_BYTES,
+    };
     use crate::web::tests::{test_app, test_app_sso};
     use crate::web::{router, Shared};
     use axum::body::Body;
@@ -533,6 +546,76 @@ mod tests {
             assert!(q.await.unwrap(), "a queued check ran");
         }
         assert_eq!(app.saml_checks.waiting(), 0);
+    }
+
+    /// A POST to the assertion consumer with `body` as its form.
+    fn acs_body(body: String) -> Request<Body> {
+        Request::builder()
+            .method("POST")
+            .uri("/api/saml/acs")
+            .header(header::HOST, "access.example.test")
+            .header(header::ORIGIN, "https://idp.example.test")
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(Body::from(body))
+            .unwrap()
+    }
+
+    #[test]
+    fn the_form_limit_is_derived_from_the_largest_response() {
+        assert_eq!(super::ACS_BODY_LIMIT, 1_082_380);
+    }
+
+    #[tokio::test]
+    async fn an_oversized_form_is_refused_before_it_waits() {
+        // Every permit held: a body over the limit is answered 413 without taking a place in the
+        // queue. Past the limit but under axum's 2 MB default, it would wait for a permit.
+        let app = test_app_sso(Some(at()));
+        let _held = app.saml_checks.hold_all().await;
+        let mut body = String::from("SAMLResponse=");
+        body.push_str(&"%2B".repeat(super::ACS_BODY_LIMIT / 3));
+        assert!(body.len() > super::ACS_BODY_LIMIT && body.len() < 2_000_000);
+        let answer = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            send(&app, acs_body(body)),
+        )
+        .await
+        .expect("answered without waiting for a permit");
+        assert_eq!(
+            answer.status,
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "{}",
+            answer.body
+        );
+        assert_eq!(app.saml_checks.waiting(), 0);
+    }
+
+    #[tokio::test]
+    async fn the_largest_legitimate_form_is_read() {
+        // The longest base64 a response may have, in CRLF-ended lines of 64, each character
+        // form-encoded, is read and answered as a response; with no sign-in started, refused.
+        let base64 = "+".repeat(MAX_RESPONSE_BYTES.div_ceil(3) * 4);
+        let lines: Vec<&str> = base64
+            .as_bytes()
+            .chunks(64)
+            .map(|c| std::str::from_utf8(c).unwrap())
+            .collect();
+        let body = form_urlencoded::Serializer::new(String::new())
+            .append_pair("SAMLResponse", &lines.join("\r\n"))
+            .append_pair("RelayState", "")
+            .finish();
+        assert!(
+            body.len() + 1024 > super::ACS_BODY_LIMIT,
+            "{} bytes",
+            body.len()
+        );
+        let answer = send(&test_app_sso(Some(at())), acs_body(body)).await;
+        assert_ne!(
+            answer.status,
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "{}",
+            answer.body
+        );
+        assert_eq!(answer.status, StatusCode::UNAUTHORIZED, "{}", answer.body);
     }
 
     #[tokio::test]

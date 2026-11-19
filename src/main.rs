@@ -19,6 +19,8 @@ mod app;
 mod auth;
 mod config;
 mod directory;
+#[cfg(test)]
+mod heap;
 mod https;
 mod live;
 // Used by the Windows service; built and tested everywhere.
