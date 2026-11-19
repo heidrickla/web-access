@@ -1,7 +1,7 @@
 //! Write backpressure: a connection whose client stops taking bytes is cut.
 //!
 //! On an accepted connection the judge is its monitor (`crate::monitor`), which reads the kernel's
-//! figures for the socket every window for the connection's whole life. `Paced`, built with
+//! figures for the socket every `MONITOR_STEP` for the connection's whole life. `Paced`, built with
 //! `Paced::monitored`, sits on the accepted stream below TLS and hyper as the in-path part: it
 //! hands the socket at most `WRITE_CHUNK_BYTES` at a time, counts what the kernel accepted, leaves
 //! the close to the monitor, and lets the monitor know when the stream is let go, whatever ends
@@ -30,10 +30,19 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::time::{Instant, Sleep};
 
-/// The least a client must take while bytes wait for it, 16 KiB in every `WRITE_WINDOW` (10 s) of
-/// waiting: about 13 kbit/s, under which neither a page nor a desktop is usable.
+/// The floor rate, 16 KiB per `WRITE_WINDOW` (10 s): about 13 kbit/s, under which neither a page
+/// nor a desktop is usable. While bytes are queued for a client, it is cut within one
+/// `MONITOR_STEP` of falling 16 KiB behind the floor rate. The count runs from when its bytes began
+/// to queue, with at most `FLOOR_CREDIT_WINDOWS` windows' floors (128 KiB) acknowledged ahead
+/// carried, so a client whose acknowledgements keep up with the floor rate, counted the same way, is
+/// never cut, and one that stops taking bytes is released within (what it acknowledged ahead, at
+/// most 128 KiB, + 16 KiB) / the floor rate, about 90 s at most. The relay's leg to the RDP server,
+/// which has no monitor, asks 16 KiB in every window of waiting.
 pub const WRITE_FLOOR_BYTES: usize = 16 * 1024;
 pub const WRITE_WINDOW: Duration = Duration::from_secs(10);
+/// The most of what a client acknowledged ahead of the floor rate that its monitor carries, in
+/// windows' floors: 128 KiB at the standard floor.
+pub const FLOOR_CREDIT_WINDOWS: usize = 8;
 /// How long a close may take once it has begun: a TLS close_notify and the FIN.
 pub const TEARDOWN_DEADLINE: Duration = Duration::from_secs(10);
 /// The most handed to the socket in one write. Windows takes a whole send into the kernel whenever
@@ -54,6 +63,11 @@ impl Pace {
         window: WRITE_WINDOW,
         teardown: TEARDOWN_DEADLINE,
     };
+
+    /// The most credit a monitor carries at this pace: `FLOOR_CREDIT_WINDOWS` windows' floors.
+    pub const fn credit_cap(&self) -> usize {
+        FLOOR_CREDIT_WINDOWS.saturating_mul(self.floor_bytes)
+    }
 }
 
 /// The pace a connection was accepted with and its watch, handed to the relay's leg to the RDP

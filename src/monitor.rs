@@ -6,9 +6,14 @@
 //! So the monitor reads the kernel's figures for the socket through its own handle every
 //! `MONITOR_STEP`, for the connection's whole life:
 //!
-//! - While bytes are queued for the client, the client must acknowledge `floor_bytes` in every
-//!   `window`, counted from when the queue was seen non-empty and again from each window's end; a
-//!   queue seen empty ends the window. Under the floor, the socket is aborted.
+//! - While bytes are queued for the client, the client must keep up with the floor rate,
+//!   `floor_bytes` per `window`, as a running count: its credit is what it acknowledged less the
+//!   floor rate times the time, counted from the last sample that found the queue empty, and never
+//!   more than `FLOOR_CREDIT_WINDOWS` windows' floors (128 KiB at the standard floor). A sample that
+//!   finds the queue empty sets it to zero. When the credit falls below `-floor_bytes`, the client
+//!   is a floor behind and the socket is aborted, within a `MONITOR_STEP`. So a client that stops
+//!   taking bytes is released within (what it acknowledged ahead, at most the cap, + `floor_bytes`)
+//!   / the floor rate, and one whose acknowledgements keep up with the rate is never cut.
 //! - At the lease, while no request with a live sign-in has lifted it, the socket is aborted,
 //!   whatever remains to send.
 //! - Once every holder of the stream has let it go, by returning, a hyper error, a panic or an
@@ -162,8 +167,10 @@ impl Monitor {
         let mut gone = false;
         let mut lease_open = true;
         let mut until = *self.lease.borrow_and_update();
-        // When the window waiting on the client opened, and its acknowledged count then.
-        let mut window: Option<(Instant, u64)> = None;
+        let mut credit = Credit::new(self.pace);
+        // The previous sample's time and the most the client had acknowledged by then, which the
+        // next sample counts from, whichever path that sample took. At accept nothing is queued.
+        let mut last: (Instant, u64) = (Instant::now(), 0);
         // When the FIN went out.
         let mut fin_at: Option<Instant> = None;
         loop {
@@ -200,6 +207,12 @@ impl Monitor {
                     false => Ended::Unmeasured,
                 };
             };
+            // Every sample moves the count's starting point, so no path that skips the floor below
+            // leaves it behind. The highest count seen, so a dip in Windows' figure is not counted
+            // twice.
+            let now = Instant::now();
+            let (then, from) = last;
+            last = (now, from.max(s.figures.acknowledged));
             if s.figures.closed {
                 if gone {
                     return match fin_at {
@@ -209,7 +222,6 @@ impl Monitor {
                 }
                 continue;
             }
-            let now = Instant::now();
             if let Some(at) = fin_at {
                 if s.figures.fin_acked {
                     return Ended::Closed;
@@ -222,21 +234,19 @@ impl Monitor {
             // The FIN waits too once the stream is let go: it goes out when the window is open.
             let shut = s.figures.window == Some(0);
             if s.queued > 0 || (gone && shut) {
-                match window {
-                    None => window = Some((now, s.figures.acknowledged)),
-                    Some((opened, from)) if now >= opened + self.pace.window => {
-                        let taken = s.figures.acknowledged.saturating_sub(from);
-                        if taken < self.pace.floor_bytes as u64 {
-                            debug!(peer = %self.peer, taken, queued = s.queued, "under the floor");
-                            return self.abort(Ended::Floor, gone).await;
-                        }
-                        window = Some((now, s.figures.acknowledged));
-                    }
-                    Some(_) => {}
+                let taken = s.figures.acknowledged.saturating_sub(from);
+                if !credit.waited(taken, now.saturating_duration_since(then)) {
+                    debug!(
+                        peer = %self.peer,
+                        credit = credit.bytes(),
+                        queued = s.queued,
+                        "a floor behind the floor rate"
+                    );
+                    return self.abort(Ended::Floor, gone).await;
                 }
                 continue;
             }
-            window = None;
+            credit.reset();
             if gone {
                 // Drained: the FIN, which the client must acknowledge within a window.
                 let _ = self.socket.shutdown(std::net::Shutdown::Write);
@@ -259,9 +269,62 @@ impl Monitor {
     }
 }
 
-/// How often the monitor reads the kernel's figures: a window is judged within this of its end,
-/// and a drained connection's slot comes back within it.
+/// How often the monitor reads the kernel's figures: a client is cut within this of falling a
+/// floor behind, and a drained connection's slot comes back within it.
 pub const MONITOR_STEP: Duration = Duration::from_millis(250);
+
+/// The floor as a running count while bytes wait for the client, in bytes times the window's
+/// nanoseconds, so the floor rate is never divided out and the count is exact: acknowledged bytes
+/// count `window` each, and each nanosecond of waiting owes `floor_bytes`.
+#[derive(Debug)]
+struct Credit {
+    scaled: i128,
+    /// `FLOOR_CREDIT_WINDOWS` windows' floors.
+    cap: i128,
+    /// One floor: the client is cut once it is further behind than this.
+    floor: i128,
+    window_ns: i128,
+    floor_bytes: i128,
+}
+
+impl Credit {
+    fn new(pace: Pace) -> Self {
+        let window_ns = i128::try_from(pace.window.as_nanos()).unwrap_or(i128::MAX);
+        let floor_bytes = i128::try_from(pace.floor_bytes).unwrap_or(i128::MAX);
+        let cap = i128::try_from(pace.credit_cap()).unwrap_or(i128::MAX);
+        Self {
+            scaled: 0,
+            cap: cap.saturating_mul(window_ns),
+            floor: floor_bytes.saturating_mul(window_ns),
+            window_ns,
+            floor_bytes,
+        }
+    }
+
+    /// A sample with bytes waiting: `taken` acknowledged in the `elapsed` since the previous one.
+    /// Whether the client is still within a floor of the floor rate.
+    fn waited(&mut self, taken: u64, elapsed: Duration) -> bool {
+        let gained = i128::from(taken).saturating_mul(self.window_ns);
+        let nanos = i128::try_from(elapsed.as_nanos()).unwrap_or(i128::MAX);
+        let owed = self.floor_bytes.saturating_mul(nanos);
+        self.scaled = self
+            .scaled
+            .saturating_add(gained)
+            .saturating_sub(owed)
+            .min(self.cap);
+        self.scaled >= -self.floor
+    }
+
+    /// A sample found the queue empty.
+    fn reset(&mut self) {
+        self.scaled = 0;
+    }
+
+    /// The credit in whole bytes, for the log.
+    fn bytes(&self) -> i128 {
+        self.scaled.checked_div(self.window_ns).unwrap_or(0)
+    }
+}
 
 /// connect() with AF_UNSPEC disconnects a TCP socket: the kernel sends a reset and frees its queues
 /// at once, whoever else holds the socket.
@@ -280,5 +343,38 @@ fn disconnect(socket: &socket2::Socket) {
     };
     if rc != 0 {
         debug!(error = %std::io::Error::last_os_error(), "disconnecting the socket");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// At the standard pace a client that takes nothing for one window, in forty samples a
+    /// `MONITOR_STEP` apart, owes exactly one floor and is kept; a nanosecond more and it is cut.
+    #[test]
+    fn a_client_exactly_a_floor_behind_is_kept_and_a_nanosecond_more_is_cut() {
+        let mut credit = Credit::new(Pace::STANDARD);
+        for _ in 0..40 {
+            assert!(credit.waited(0, MONITOR_STEP));
+        }
+        assert_eq!(credit.bytes(), -16 * 1024);
+        assert!(!credit.waited(0, Duration::from_nanos(1)));
+    }
+
+    /// What a client takes ahead is carried up to the cap and no further: after 10 MiB at once, a
+    /// client that stops is a floor behind 90 s later, (128 KiB + 16 KiB) / 1,638.4 B/s. A sample
+    /// with the queue empty starts the count again from zero.
+    #[test]
+    fn the_credit_carries_at_most_the_cap_and_an_empty_queue_clears_it() {
+        let mut credit = Credit::new(Pace::STANDARD);
+        assert!(credit.waited(10 * 1024 * 1024, Duration::ZERO));
+        assert_eq!(credit.bytes(), 128 * 1024);
+        assert!(credit.waited(0, Duration::from_secs(90)));
+        assert_eq!(credit.bytes(), -16 * 1024);
+        assert!(!credit.waited(0, Duration::from_nanos(1)));
+        credit.reset();
+        assert_eq!(credit.bytes(), 0);
+        assert!(credit.waited(0, Pace::STANDARD.window));
     }
 }

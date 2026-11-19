@@ -416,9 +416,13 @@ where
 #[cfg_attr(not(unix), allow(dead_code))]
 pub const FIXED_DESCRIPTORS: u64 = 64;
 
-/// The file descriptors `max_connections` needs: each connection, the one outbound connection it
-/// may hold (a domain controller for a sign-in, the RDP server while a session sets up), as many
-/// established sessions at two sockets each, and `FIXED_DESCRIPTORS`.
+/// The file descriptors `max_connections` needs: four for each slot, and `FIXED_DESCRIPTORS`. A
+/// connection holds two, its stream and its monitor's duplicate, and while it has a slot at most
+/// one outbound connection more (a domain controller for a sign-in, the RDP server while a session
+/// sets up), so three of a slot's four. An established session holds three, the browser's stream,
+/// its monitor's duplicate and the RDP server's socket, and no slot; the fourth descriptor of each
+/// slot covers them, so the figure holds every slot in use and established sessions up to a third
+/// of `max_connections` besides.
 #[cfg_attr(not(unix), allow(dead_code))]
 pub fn descriptors_needed(max_connections: usize) -> u64 {
     4 * max_connections as u64 + FIXED_DESCRIPTORS
@@ -459,9 +463,10 @@ pub fn check_descriptors(max_connections: usize) -> Result<(), String> {
     let have = limit.rlim_cur;
     if have < need {
         return Err(format!(
-            "max_connections = {max_connections} needs {need} file descriptors (each connection, \
-             an outbound connection for it, as many established sessions at two each, and \
-             {FIXED_DESCRIPTORS} for the listener, database and logs), but this process may open \
+            "max_connections = {max_connections} needs {need} file descriptors (three for each \
+             connection: its stream, its monitor's handle and an outbound connection; one more per \
+             connection for established sessions at three each; and {FIXED_DESCRIPTORS} for the \
+             listener, database and logs), but this process may open \
              {have} (RLIMIT_NOFILE, hard limit {}); raise the limit, for example LimitNOFILE= in \
              the service unit, or lower max_connections",
             limit.rlim_max

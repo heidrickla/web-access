@@ -7,6 +7,7 @@
 //! coming back and a following client being served. Short windows are injected through `Limits`;
 //! `a_reader_at_twice_the_standard_floor_keeps_its_connection` runs `Pace::STANDARD` itself.
 
+use crate::monitor::MONITOR_STEP;
 use crate::pace::{Cut, Pace, Paced, Watch};
 use crate::server::{accept_loop, tune_accepted, Limits};
 use crate::web::tests::{signed_in, test_app};
@@ -130,13 +131,27 @@ async fn tcp(addr: SocketAddr, rcvbuf: Option<u32>) -> std::io::Result<TcpStream
 
 /// A connection to the proxy, through TLS when it serves HTTPS.
 async fn open(p: &Proxy, rcvbuf: Option<u32>) -> std::io::Result<Box<dyn Io>> {
+    Ok(open_counted(p, rcvbuf).await?.0)
+}
+
+/// `open`, and the TCP socket's raw handle, for `received`.
+async fn open_counted(p: &Proxy, rcvbuf: Option<u32>) -> std::io::Result<(Box<dyn Io>, u64)> {
     let t = tcp(p.addr, rcvbuf).await?;
+    let raw = raw_handle(&t);
     if p.https {
         let name = ServerName::try_from("localhost").unwrap();
-        Ok(Box::new(tls_connector().connect(name, t).await?))
+        Ok((Box::new(tls_connector().connect(name, t).await?), raw))
     } else {
-        Ok(Box::new(t))
+        Ok((Box::new(t), raw))
     }
+}
+
+/// The floor's release for a client that has stopped taking bytes: what it acknowledged ahead,
+/// at most the pace's cap, and one floor, at the floor rate, then the monitor step that sees it.
+fn floor_release(pace: Pace, ahead: u64) -> Duration {
+    let ahead = ahead.min(pace.credit_cap() as u64);
+    let floors = (ahead + pace.floor_bytes as u64) as f64 / pace.floor_bytes as f64;
+    pace.window.mul_f64(floors) + MONITOR_STEP
 }
 
 fn get(path: &str, close: bool) -> String {
@@ -197,9 +212,10 @@ async fn closed_within(c: &mut (impl AsyncRead + Unpin), limit: Duration) -> Opt
     drained.ok().map(|()| started.elapsed())
 }
 
-/// The proxy holds the only slot for a client that stopped reading, gives it back within a window
-/// of backpressure, and serves the next client.
-async fn release_after_backpressure(p: &Proxy, what: &str) {
+/// The proxy holds the only slot for a client that stopped reading, asked at `asked` on the socket
+/// `raw`, and gives it back once the client is a floor behind the floor rate, counted from its
+/// request with what its kernel took carried, then serves the next client.
+async fn release_after_backpressure(p: &Proxy, what: &str, asked: Instant, raw: u64) {
     assert!(
         p.watch
             .until(Duration::from_secs(20), |w| w.stalled() >= 1)
@@ -211,13 +227,19 @@ async fn release_after_backpressure(p: &Proxy, what: &str) {
         !served(p).await,
         "{what}: another client was served while the slot was held"
     );
+    let took = received(raw);
+    let bound = floor_release(PACE, took);
+    let left = (asked + bound + SLACK).saturating_duration_since(Instant::now());
     assert!(
-        p.watch.until(PACE.window + SLACK, |w| w.ended() >= 1).await,
-        "{what}: still held {:?} after backpressure began",
+        p.watch.until(left, |w| w.ended() >= 1).await,
+        "{what}: still held {:?} after its request, its kernel having taken {took} bytes (release {bound:?})",
+        asked.elapsed()
+    );
+    println!(
+        "{what}: released {:?} after its request, {:?} after backpressure began; its kernel took {took} bytes, so the floor's release is {bound:?}",
+        asked.elapsed(),
         stalled.elapsed()
     );
-    let took = stalled.elapsed();
-    println!("{what}: released {took:?} after backpressure began");
     assert_eq!(
         p.watch.cut(),
         1,
@@ -233,9 +255,10 @@ async fn release_after_backpressure(p: &Proxy, what: &str) {
 
 async fn never_reading_on_a_large_response(https: bool) {
     let p = start(https, limits(1)).await;
-    let mut c = open(&p, Some(CLIENT_RCVBUF)).await.unwrap();
+    let (mut c, raw) = open_counted(&p, Some(CLIENT_RCVBUF)).await.unwrap();
     c.write_all(get(WASM, false).as_bytes()).await.unwrap();
-    release_after_backpressure(&p, &format!("large response, https {https}")).await;
+    let asked = Instant::now();
+    release_after_backpressure(&p, &format!("large response, https {https}"), asked, raw).await;
 }
 
 #[tokio::test]
@@ -251,14 +274,15 @@ async fn a_never_reading_client_on_a_large_response_is_cut_over_https() {
 /// Small answers to requests sent ahead of reading, from a route with the whole middleware stack.
 async fn never_reading_on_a_normal_route(https: bool) {
     let p = start(https, limits(1)).await;
-    let c = open(&p, Some(CLIENT_RCVBUF)).await.unwrap();
+    let (c, raw) = open_counted(&p, Some(CLIENT_RCVBUF)).await.unwrap();
     let (_unread, mut tx) = tokio::io::split(c);
     let requests = get("/api/sign-in-methods", false).repeat(4000);
+    let asked = Instant::now();
     let writer = tokio::spawn(async move {
         let _ = tx.write_all(requests.as_bytes()).await;
         tx
     });
-    release_after_backpressure(&p, &format!("normal route, https {https}")).await;
+    release_after_backpressure(&p, &format!("normal route, https {https}"), asked, raw).await;
     writer.abort();
 }
 
@@ -285,11 +309,19 @@ fn steady(pace: Pace) -> Limits {
     Limits { pace, ..unleased() }
 }
 
-/// The success control on the same path: a client reading well above the floor keeps its
-/// connection through three windows of backpressure.
-async fn above_the_floor(https: bool, pace: Pace, read: usize, every: Duration, windows: u32) {
+/// The success control on the same path: a client reading well above the floor through a
+/// `rcvbuf` receive buffer keeps its connection through `windows` windows of backpressure. Returns
+/// the longest its kernel went without taking a byte, by the kernel's own count.
+async fn above_the_floor(
+    https: bool,
+    pace: Pace,
+    rcvbuf: u32,
+    read: usize,
+    every: Duration,
+    windows: u32,
+) -> Duration {
     let p = start(https, steady(pace)).await;
-    let mut c = open(&p, Some(CLIENT_RCVBUF)).await.unwrap();
+    let (mut c, raw) = open_counted(&p, Some(rcvbuf)).await.unwrap();
     c.write_all(get(WASM, false).as_bytes()).await.unwrap();
     assert!(
         p.watch
@@ -301,44 +333,164 @@ async fn above_the_floor(https: bool, pace: Pace, read: usize, every: Duration, 
     let mut got = 0usize;
     let mut buf = vec![0u8; read];
     let mut tick = tokio::time::interval(every);
+    let (mut taken, mut since, mut gap) = (received(raw), Instant::now(), Duration::ZERO);
     while started.elapsed() < pace.window * windows {
         tick.tick().await;
+        let now = received(raw);
+        if now != taken {
+            (taken, since) = (now, Instant::now());
+        }
+        gap = gap.max(since.elapsed());
         let n = c.read(&mut buf).await.expect("the connection was cut");
         assert!(n > 0, "closed after {got} bytes, {:?}", started.elapsed());
         got += n;
     }
     let rate = got as f64 / started.elapsed().as_secs_f64();
     println!(
-        "https {https}: read {got} bytes in {:?}, {rate:.0} bytes/s against a floor of {} bytes/s",
+        "https {https}, receive buffer {rcvbuf}: read {got} bytes in {:?}, {rate:.0} bytes/s against a floor of {} bytes/s; its kernel went at most {gap:?} without taking a byte",
         started.elapsed(),
         pace.floor_bytes as f64 / pace.window.as_secs_f64()
     );
     assert_eq!(p.watch.cut(), 0);
     assert_eq!(p.watch.ended(), 0);
+    gap
 }
 
 #[tokio::test]
 async fn a_reader_above_the_floor_keeps_its_connection_over_http() {
     // 4 KiB every 125 ms is 32 KiB/s, four times the floor.
-    watchdog(above_the_floor(
-        false,
-        PACE,
-        4096,
-        Duration::from_millis(125),
-        3,
-    ))
+    watchdog(async {
+        above_the_floor(
+            false,
+            PACE,
+            CLIENT_RCVBUF,
+            4096,
+            Duration::from_millis(125),
+            3,
+        )
+        .await;
+    })
     .await;
 }
 
 #[tokio::test]
 async fn a_reader_above_the_floor_keeps_its_connection_over_https() {
-    watchdog(above_the_floor(
-        true,
-        PACE,
-        4096,
-        Duration::from_millis(125),
-        3,
-    ))
+    watchdog(async {
+        above_the_floor(
+            true,
+            PACE,
+            CLIENT_RCVBUF,
+            4096,
+            Duration::from_millis(125),
+            3,
+        )
+        .await;
+    })
+    .await;
+}
+
+/// A reader whose application paces its reads above the floor through a receive buffer that holds
+/// several windows of its reading, as a rate-limited download does: its kernel acknowledges a
+/// buffer at once, then nothing for more than a window until enough is read to open it again. Its
+/// rate is above the floor, so it keeps its connection.
+#[tokio::test]
+async fn a_reader_above_the_floor_with_a_large_receive_buffer_keeps_its_connection() {
+    // 2 KiB every 125 ms is 16 KiB/s, twice the floor; 64 KiB holds four windows of it.
+    watchdog(async {
+        let gap =
+            above_the_floor(false, PACE, 64 * 1024, 2048, Duration::from_millis(125), 8).await;
+        assert!(
+            gap > PACE.window,
+            "the kernel took bytes at least once a window ({gap:?}), so this tested nothing"
+        );
+    })
+    .await;
+}
+
+/// A client that takes a burst before its queue is first sampled, then stops reading. The count
+/// runs from the last sample that found the queue empty, so the burst is carried, up to the cap:
+/// it takes more than the cap here, so it is released at the credit bound, (cap + floor) / the
+/// floor rate after its burst, 9 s at the test pace, and not within a window.
+#[tokio::test]
+async fn a_burst_before_the_queue_is_sampled_is_carried_to_the_credit_bound() {
+    watchdog(async {
+        let p = start(false, unleased()).await;
+        let mut c = tcp(p.addr, Some(CLIENT_RCVBUF)).await.unwrap();
+        c.write_all(get(WASM, false).as_bytes()).await.unwrap();
+        let asked = Instant::now();
+        let mut burst = vec![0u8; PACE.credit_cap() + PACE.floor_bytes];
+        c.read_exact(&mut burst).await.unwrap();
+        let stopped = Instant::now();
+        let credit_bound = floor_release(PACE, u64::MAX) - MONITOR_STEP;
+        // The count may have begun a monitor step before the request, and the burst took time.
+        let earliest = credit_bound - Duration::from_millis(500);
+        let early = p.watch.until(earliest, |w| w.ended() >= 1).await;
+        let held = stopped.elapsed();
+        let ended = early
+            || p
+                .watch
+                .until(
+                    (credit_bound + MONITOR_STEP + SLACK).saturating_sub(held),
+                    |w| w.ended() >= 1,
+                )
+                .await;
+        println!(
+            "a burst of {} bytes in {:?}: released {ended} {:?} after it; the credit bound is {credit_bound:?}",
+            burst.len(),
+            stopped - asked,
+            stopped.elapsed()
+        );
+        assert!(
+            !early,
+            "released {held:?} after its burst, before the credit bound of {credit_bound:?}: the burst was not carried"
+        );
+        assert!(ended, "kept {:?} after its burst", stopped.elapsed());
+        assert_eq!(p.watch.cut(), 1, "the release was not the floor's cut");
+        assert!(served(&p).await, "the next client was not served");
+        drop(c);
+    })
+    .await;
+}
+
+/// A client that reads far above the floor, then stops: what it took ahead is carried only up to
+/// the cap, so it is released within (cap + floor) / the floor rate, a monitor step and slack of
+/// stopping, however much it took.
+#[tokio::test]
+async fn a_client_that_stops_after_reading_far_above_the_floor_is_released_within_the_credit_bound()
+{
+    watchdog(async {
+        let p = start(false, unleased()).await;
+        let mut c = tcp(p.addr, Some(64 * 1024)).await.unwrap();
+        c.write_all(get(WASM, false).as_bytes()).await.unwrap();
+        let started = Instant::now();
+        // 128 KiB every 100 ms: 1.25 MiB/s, 160 times the floor, for two windows.
+        let mut buf = vec![0u8; 128 * 1024];
+        let mut tick = tokio::time::interval(Duration::from_millis(100));
+        let mut got = 0usize;
+        while started.elapsed() < PACE.window * 2 {
+            tick.tick().await;
+            c.read_exact(&mut buf)
+                .await
+                .expect("cut while reading far above the floor");
+            got += buf.len();
+        }
+        let stopped = Instant::now();
+        let bound = floor_release(PACE, u64::MAX);
+        let ended = p.watch.until(bound + SLACK, |w| w.ended() >= 1).await;
+        println!(
+            "read {got} bytes in {:?}, then stopped: released {ended} {:?} after (bound {bound:?} and slack)",
+            stopped - started,
+            stopped.elapsed()
+        );
+        assert!(
+            ended,
+            "kept {:?} after it stopped, having read {got} bytes",
+            stopped.elapsed()
+        );
+        assert_eq!(p.watch.cut(), 1, "the release was not the floor's cut");
+        assert!(served(&p).await, "the next client was not served");
+        drop(c);
+    })
     .await;
 }
 
@@ -560,14 +712,17 @@ async fn relay(p: &Proxy, port: u16) -> WebSocketStream<TcpStream> {
     ws
 }
 
-/// An established relay whose browser stops reading ends within a window of backpressure, and
-/// the RDP server's connection goes with it.
+/// An established relay whose browser stops reading ends once the browser is a floor behind the
+/// floor rate, counted from when it stopped with what its kernel took carried, and the RDP
+/// server's connection goes with it.
 #[tokio::test]
 async fn a_relay_whose_browser_stops_reading_is_ended() {
     watchdog(async {
         let p = relay_proxy().await;
         let server = fake_server().await;
         let ws = relay(&p, server.port).await;
+        let stopped = Instant::now();
+        let raw = raw_handle(ws.get_ref());
         assert_eq!(p.app.live.count(), 1);
         assert!(
             p.watch
@@ -576,12 +731,16 @@ async fn a_relay_whose_browser_stops_reading_is_ended() {
             "the relay never filled the browser's socket"
         );
         let stalled = Instant::now();
-        let sent = tokio::time::timeout(PACE.window + SLACK, server.closed)
+        let took = received(raw);
+        let bound = floor_release(PACE, took);
+        let left = (stopped + bound + SLACK).saturating_duration_since(Instant::now());
+        let sent = tokio::time::timeout(left, server.closed)
             .await
             .expect("the relay outlived its browser's backpressure")
             .unwrap();
         println!(
-            "relay ended {:?} after backpressure began; the server had sent {sent} bytes",
+            "relay ended {:?} after the browser stopped, {:?} after backpressure began; its kernel took {took} bytes (the floor's release {bound:?}); the server had sent {sent} bytes",
+            stopped.elapsed(),
             stalled.elapsed()
         );
         assert_eq!(p.watch.cut(), 1);
@@ -943,81 +1102,102 @@ async fn a_signed_in_connection_outlives_the_lease() {
     .await;
 }
 
-/// A reader under the floor at the standard pace: `per_tenth` bytes of a large answer every 100 ms,
-/// read from the socket itself, below TLS, since that is what the guard measures (a TLS client
-/// takes whole 16 KiB records from it). With a 2 KiB receive buffer, what the client's kernel
-/// acknowledges in a window is what it read plus under 1 KiB of window update, so a reader at 90%
-/// of the floor is cut at the first window's end.
+/// The floor scaled so a reader under it falls a floor behind within a test: 16 KiB per 2 s, so
+/// 8 KiB/s with a floor of 16 KiB.
+const UNDER: Pace = Pace {
+    floor_bytes: 16 * 1024,
+    window: Duration::from_secs(2),
+    teardown: Duration::from_secs(1),
+};
+
+/// A reader under the floor: `per_tenth` bytes of a large answer every 100 ms, read from the
+/// socket itself, below TLS, since that is what the monitor measures (a TLS client takes whole
+/// 16 KiB records from it), through a 2 KiB receive buffer. Its own kernel's count of what it
+/// received is at least what the proxy saw acknowledged, and the proxy's count began no later than
+/// the answer's first byte, with the handshake's bytes behind it, so the test knows when the client
+/// is surely a floor behind the floor rate. It must be cut within a monitor step of that.
 async fn under_the_floor(https: bool, per_tenth: usize) {
-    let p = start(
-        https,
-        Limits {
-            pace: Pace::STANDARD,
-            ..unleased()
-        },
-    )
-    .await;
+    let p = start(https, steady(UNDER)).await;
     let mut c = tcp(p.addr, Some(2048)).await.unwrap();
+    let raw = raw_handle(&c);
+    let request = get(WASM, false);
+    let before;
     if https {
         let name = ServerName::try_from("localhost").unwrap();
         let mut tls = tls_connector().connect(name, c).await.unwrap();
-        tls.write_all(get(WASM, false).as_bytes()).await.unwrap();
+        // Samples with the handshake taken and nothing queued, so the count starts after it.
+        tokio::time::sleep(MONITOR_STEP * 2).await;
+        before = received(raw);
+        tls.write_all(request.as_bytes()).await.unwrap();
         tls.flush().await.unwrap();
         c = tls.into_inner().0;
     } else {
-        c.write_all(get(WASM, false).as_bytes()).await.unwrap();
+        before = received(raw);
+        c.write_all(request.as_bytes()).await.unwrap();
     }
-    assert!(
-        p.watch
-            .until(Duration::from_secs(20), |w| w.stalled() >= 1)
-            .await,
-        "the answer never filled the client's socket"
-    );
-    let stalled = Instant::now();
-    let reader = tokio::spawn(async move {
-        let mut buf = vec![0u8; per_tenth];
-        let mut tick = tokio::time::interval(Duration::from_millis(100));
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        let mut read = 0usize;
-        loop {
-            tick.tick().await;
-            if c.read_exact(&mut buf).await.is_err() {
-                return read;
+    let asked = Instant::now();
+    let rate = UNDER.floor_bytes as f64 / UNDER.window.as_secs_f64();
+    // When the answer's first byte was seen, and when the client was surely a floor behind.
+    let (mut first, mut behind) = (None::<Instant>, None::<Instant>);
+    let (mut buf, mut read) = (vec![0u8; per_tenth], 0usize);
+    let mut tick = tokio::time::interval(Duration::from_millis(100));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let cut = loop {
+        tick.tick().await;
+        let now = Instant::now();
+        let took = received(raw).saturating_sub(before);
+        if took > 0 && first.is_none() {
+            first = Some(now);
+        }
+        if let (Some(from), None) = (first, behind) {
+            let most = took as f64 - rate * (now - from).as_secs_f64();
+            if most < -(UNDER.floor_bytes as f64) {
+                behind = Some(now);
             }
+        }
+        if p.watch.cut() >= 1 {
+            break Some(now);
+        }
+        if behind.is_some_and(|b| now > b + MONITOR_STEP + SLACK) || asked.elapsed() > WATCHDOG / 2
+        {
+            break None;
+        }
+        if c.read_exact(&mut buf).await.is_ok() {
             read += per_tenth;
         }
-    });
-    let cut = p
-        .watch
-        .until(Pace::STANDARD.window + SLACK, |w| w.cut() >= 1)
-        .await;
-    let took = stalled.elapsed();
-    reader.abort();
+    };
+    let at = |t: Option<Instant>| t.map(|t| t - asked);
     println!(
-        "{} B/s against a floor of {} B/s, https {https}: cut {cut} at {took:?} after backpressure began",
+        "{} B/s against a floor rate of {rate} B/s, https {https}: read {read}, its kernel took {} bytes; a floor behind at {:?}, cut at {:?} after its request",
         per_tenth * 10,
-        Pace::STANDARD.floor_bytes as u64 / Pace::STANDARD.window.as_secs()
+        received(raw).saturating_sub(before),
+        at(behind),
+        at(cut)
     );
-    assert!(
-        cut,
-        "a reader under the floor kept its connection past a window"
-    );
+    let cut = cut.expect("a reader a floor behind the floor rate kept its connection");
+    if let Some(behind) = behind {
+        assert!(
+            cut <= behind + MONITOR_STEP + SLACK,
+            "cut {:?} after it was a floor behind",
+            cut - behind
+        );
+    }
     released(&p, "under the floor").await;
 }
 
 #[tokio::test]
-async fn a_reader_at_90_percent_of_the_floor_is_cut_within_one_window_over_http() {
-    watchdog(under_the_floor(false, 147)).await;
+async fn a_reader_at_90_percent_of_the_floor_is_cut_within_a_step_of_a_floor_behind_over_http() {
+    watchdog(under_the_floor(false, 737)).await;
 }
 
 #[tokio::test]
-async fn a_reader_at_90_percent_of_the_floor_is_cut_within_one_window_over_https() {
-    watchdog(under_the_floor(true, 147)).await;
+async fn a_reader_at_90_percent_of_the_floor_is_cut_within_a_step_of_a_floor_behind_over_https() {
+    watchdog(under_the_floor(true, 737)).await;
 }
 
 #[tokio::test]
-async fn a_reader_at_75_percent_of_the_floor_is_cut_within_one_window() {
-    watchdog(under_the_floor(false, 123)).await;
+async fn a_reader_at_75_percent_of_the_floor_is_cut_within_a_step_of_a_floor_behind() {
+    watchdog(under_the_floor(false, 614)).await;
 }
 
 /// The proxy's side of each connection from the proxy's port to one of `clients`: the client's
@@ -1168,10 +1348,11 @@ async fn a_hundred_unread_answers_leave_the_kernel_within_the_send_buffer_bound(
 
 /// The service's own figures: a client with a full receive buffer that never reads a 70 KiB
 /// answer, but asks for a 404 every 5 s, so the HTTP cycle never waits on a write or idles for a
-/// head deadline. The bytes in the kernel's queue are judged all the same: it is cut a window after
-/// its queue was first seen, as soon as it has fallen under the floor.
+/// head deadline. The bytes in the kernel's queue are judged all the same: it is cut within a
+/// monitor step of falling a floor behind the floor rate, counted from its request with what its
+/// kernel took carried, (taken + 16 KiB) / 1,638.4 B/s.
 #[tokio::test]
-async fn a_client_that_never_reads_but_keeps_asking_is_cut_within_a_window() {
+async fn a_client_that_never_reads_but_keeps_asking_is_cut_a_floor_behind() {
     watchdog(async {
         let p = start(
             false,
@@ -1183,6 +1364,7 @@ async fn a_client_that_never_reads_but_keeps_asking_is_cut_within_a_window() {
         .await;
         let mut c = tcp(p.addr, Some(CLIENT_RCVBUF)).await.unwrap();
         let me = c.local_addr().unwrap().port();
+        let raw = raw_handle(&c);
         c.write_all(get("/ironrdp_web.js", false).as_bytes())
             .await
             .unwrap();
@@ -1197,18 +1379,21 @@ async fn a_client_that_never_reads_but_keeps_asking_is_cut_within_a_window() {
         });
         tokio::time::sleep(Duration::from_secs(1)).await;
         let rows = kernel_rows(p.addr.port(), &[me]);
-        let limit = Pace::STANDARD.window + SLACK;
-        let ended = p
-            .watch
-            .until(limit - Duration::from_secs(1), |w| w.ended() >= 1)
-            .await;
+        let took = received(raw);
+        let bound = floor_release(Pace::STANDARD, took);
+        let left = (asked + bound + SLACK).saturating_duration_since(Instant::now());
+        let ended = p.watch.until(left, |w| w.ended() >= 1).await;
         trickle.abort();
         println!(
-            "trickling client: proxy side at 1 s {rows:?}; released {ended} at {:?} after its request, cut {}",
+            "trickling client: proxy side at 1 s {rows:?}; its kernel took {took} bytes; released {ended} at {:?} after its request (the floor's release {bound:?}), cut {}",
             asked.elapsed(),
             p.watch.cut()
         );
-        assert!(ended, "kept its slot {:?} after its request", asked.elapsed());
+        assert!(
+            ended,
+            "kept its slot {:?} after its request, the floor's release being {bound:?}",
+            asked.elapsed()
+        );
         assert_eq!(p.watch.cut(), 1, "the release was not the floor's cut");
         assert!(served(&p).await, "the next client was not served");
     })
@@ -1303,13 +1488,17 @@ async fn a_panic_in_the_connection_task_leaves_no_queue_outside_a_slot() {
         for i in 0..8 {
             let mut c = tcp(p.addr, Some(CLIENT_RCVBUF)).await.unwrap();
             ports.push(c.local_addr().unwrap().port());
+            let raw = raw_handle(&c);
             c.write_all(get("/big", false).as_bytes()).await.unwrap();
+            let asked = Instant::now();
             tokio::time::sleep(Duration::from_millis(300)).await;
             c.write_all(get("/panic", false).as_bytes()).await.unwrap();
             // The slot itself, not the count of ended connections: a task that panics never
-            // reports its end.
-            let asked = Instant::now();
-            while p.watch.slots() != Some((1, 1)) && asked.elapsed() < PACE.window + SLACK {
+            // reports its end. The floor releases it once the client is a floor behind, counted
+            // from its request with what its kernel took carried.
+            while p.watch.slots() != Some((1, 1))
+                && asked.elapsed() < floor_release(PACE, received(raw)) + SLACK
+            {
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
             assert_eq!(p.watch.slots(), Some((1, 1)), "connection {i} kept its slot");
@@ -1524,6 +1713,55 @@ fn raw_handle(s: &TcpStream) -> u64 {
 fn raw_handle(s: &TcpStream) -> u64 {
     use std::os::fd::AsRawFd;
     s.as_raw_fd() as u64
+}
+
+/// What a client's kernel has received from the proxy on the socket `raw`, by its own count: at
+/// least what the proxy's kernel has seen it acknowledge.
+#[cfg(windows)]
+fn received(raw: u64) -> u64 {
+    use windows_sys::Win32::Networking::WinSock::{TCP_INFO_v0, WSAIoctl, SIO_TCP_INFO};
+    let version: u32 = 0;
+    let mut info = TCP_INFO_v0::default();
+    let mut returned = 0u32;
+    // SAFETY: as in `pace::figures`: a 4-byte version in, a TCP_INFO_v0 of the size given out.
+    let rc = unsafe {
+        WSAIoctl(
+            raw as usize,
+            SIO_TCP_INFO,
+            std::ptr::from_ref(&version).cast(),
+            4,
+            std::ptr::from_mut(&mut info).cast(),
+            std::mem::size_of::<TCP_INFO_v0>() as u32,
+            &mut returned,
+            std::ptr::null_mut(),
+            None,
+        )
+    };
+    assert_eq!(rc, 0, "SIO_TCP_INFO on the client's socket");
+    info.BytesIn
+}
+
+#[cfg(target_os = "linux")]
+fn received(raw: u64) -> u64 {
+    // SAFETY: as in `pace::figures`: tcp_info is plain data, written up to its size.
+    let mut info: libc::tcp_info = unsafe { std::mem::zeroed() };
+    let mut len = std::mem::size_of::<libc::tcp_info>() as libc::socklen_t;
+    // SAFETY: getsockopt writes at most `len` bytes into `info`, which is that large.
+    let rc = unsafe {
+        libc::getsockopt(
+            raw as i32,
+            libc::IPPROTO_TCP,
+            libc::TCP_INFO,
+            std::ptr::from_mut(&mut info).cast(),
+            &mut len,
+        )
+    };
+    let needed = std::mem::offset_of!(libc::tcp_info, tcpi_bytes_received) + 8;
+    assert!(
+        rc == 0 && len as usize >= needed,
+        "TCP_INFO on the client's socket"
+    );
+    info.tcpi_bytes_received
 }
 
 /// A measurement across a real link, not run by default: connects to the reader at
