@@ -247,8 +247,6 @@ mod sync;
 mod util;
 
 pub use conn::{LdapConnAsync, LdapConnSettings, StdStream};
-#[cfg(feature = "tls-rustls")]
-pub use conn::TlsIo;
 pub use filter::parse as parse_filter;
 pub use ldap::{Ldap, Mod};
 pub use result::{LdapError, LdapResult, SearchResult};

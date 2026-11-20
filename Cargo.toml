@@ -84,7 +84,7 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Securit
 # patches/ holds patched dependencies and tests/client-rsa is built inside an IronRDP clone: neither is a member.
 [workspace]
 members = ["tools/deny-patched"]
-exclude = ["patches", "tests/client-rsa", "vendor/ldap3", "vendor/tokio-rustls"]
+exclude = ["patches", "tests/client-rsa"]
 
 [profile.release]
 strip = true
@@ -117,5 +117,5 @@ uppsala = { path = "patches/uppsala" }
 bergshamra-c14n = { path = "patches/bergshamra-c14n" }
 bergshamra-dsig = { path = "patches/bergshamra-dsig" }
 # Keep the raw transport under the LDAPS slot and let its handshake await packet processing.
-ldap3 = { path = "vendor/ldap3" }
-tokio-rustls = { path = "vendor/tokio-rustls" }
+ldap3 = { path = "patches/ldap3" }
+tokio-rustls = { path = "patches/tokio-rustls" }

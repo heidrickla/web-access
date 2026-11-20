@@ -58,20 +58,11 @@ use url::{self, Url};
 #[derive(Debug)]
 enum ConnType {
     Tcp(TcpStream),
-    #[cfg(feature = "tls-native")]
+    #[cfg(any(feature = "tls-native", feature = "tls-rustls"))]
     Tls(TlsStream<TcpStream>),
-    #[cfg(feature = "tls-rustls")]
-    Tls(TlsStream<Box<dyn TlsIo>>),
     #[cfg(unix)]
     Unix(UnixStream),
 }
-
-/// The transport of a caller-supplied rustls connection.
-#[cfg(feature = "tls-rustls")]
-pub trait TlsIo: AsyncRead + AsyncWrite + Unpin + Send + Sync + std::fmt::Debug {}
-
-#[cfg(feature = "tls-rustls")]
-impl<T: AsyncRead + AsyncWrite + Unpin + Send + Sync + std::fmt::Debug> TlsIo for T {}
 
 #[cfg(feature = "tls-rustls")]
 #[derive(Debug)]
@@ -450,20 +441,6 @@ impl LdapConnAsync {
         Self::from_url_with_settings(LdapConnSettings::new(), url).await
     }
 
-    /// Starts LDAP on an already established rustls connection.
-    #[cfg(feature = "tls-rustls")]
-    pub fn from_rustls_stream(stream: TlsStream<Box<dyn TlsIo>>) -> (Self, Ldap) {
-        #[cfg(any(feature = "gssapi", feature = "ntlm"))]
-        let endpoint = Self::get_tls_endpoint_token(&stream);
-        let (conn, mut ldap) = Self::conn_pair(ConnType::Tls(stream));
-        #[cfg(any(feature = "gssapi", feature = "ntlm"))]
-        {
-            ldap.tls_endpoint_token = Arc::new(endpoint);
-        }
-        ldap.has_tls = true;
-        (conn, ldap)
-    }
-
     #[cfg(unix)]
     async fn new_unix(url: &Url, settings: LdapConnSettings) -> Result<(Self, Ldap)> {
         let stream = match settings.std_stream {
@@ -593,7 +570,7 @@ impl LdapConnAsync {
         settings: LdapConnSettings,
         hostname: &str,
         stream: TcpStream,
-    ) -> Result<TlsStream<Box<dyn TlsIo>>> {
+    ) -> Result<TlsStream<TcpStream>> {
         let no_tls_verify = settings.no_tls_verify;
         let config = match settings.config {
             Some(config) => config,
@@ -614,7 +591,7 @@ impl LdapConnAsync {
                             Err(e)
                         }
                     })?,
-                Box::new(stream) as Box<dyn TlsIo>,
+                stream,
             )
             .await
             .map_err(LdapError::from)
@@ -660,7 +637,7 @@ impl LdapConnAsync {
     }
 
     #[cfg(all(any(feature = "gssapi", feature = "ntlm"), feature = "tls-rustls"))]
-    fn get_tls_endpoint_token(s: &TlsStream<Box<dyn TlsIo>>) -> Option<Vec<u8>> {
+    fn get_tls_endpoint_token(s: &TlsStream<TcpStream>) -> Option<Vec<u8>> {
         use x509_parser::prelude::*;
 
         if let Some(certs) = s.get_ref().1.peer_certificates() {
