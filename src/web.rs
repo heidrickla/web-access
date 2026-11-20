@@ -1234,15 +1234,18 @@ async fn wake_server(
         let app = Arc::clone(&app);
         move |permit| async move {
             let result = crate::wake::wake(&target, app.wakes.plan(), permit).await;
-            record_wake(
-                &app,
-                generation,
-                &user.username,
-                &server.name,
-                &target,
-                &result,
-            )
-            .await;
+            let recorded = result.clone();
+            tokio::spawn(async move {
+                record_wake(
+                    &app,
+                    generation,
+                    &user.username,
+                    &server.name,
+                    &target,
+                    &recorded,
+                )
+                .await;
+            });
             result
         }
     };
@@ -2850,6 +2853,20 @@ pub mod tests {
             .collect()
     }
 
+    async fn wake_entries_after(app: &App, count: usize) -> Vec<String> {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let entries = wake_entries(app);
+                if entries.len() >= count {
+                    return entries;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the completed wake was not recorded")
+    }
+
     fn wake_path(id: i64) -> String {
         format!("/api/me/servers/{id}/wake")
     }
@@ -2974,7 +2991,7 @@ pub mod tests {
         assert_eq!(s, StatusCode::OK);
         assert_eq!(v["state"], "woke", "{v}");
         assert!(v["secs"].as_u64().unwrap() < 20, "{v}");
-        let entries = wake_entries(&app);
+        let entries = wake_entries_after(&app, 1).await;
         assert_eq!(entries.len(), 1, "{entries:?}");
         assert!(entries[0].starts_with("ws-01: woke after "), "{entries:?}");
     }
@@ -2995,7 +3012,10 @@ pub mod tests {
         let packets = received(&udp, Duration::from_millis(300)).await;
         assert_eq!(packets.len(), 3);
         assert!(packets.iter().all(|p| p.len() == 102));
-        assert_eq!(wake_entries(&app), ["ws-01: did not answer after 0 s"]);
+        assert_eq!(
+            wake_entries_after(&app, 1).await,
+            ["ws-01: did not answer after 0 s"]
+        );
     }
 
     #[tokio::test]
@@ -3016,7 +3036,7 @@ pub mod tests {
             );
         }
         assert_eq!(received(&udp, Duration::from_millis(300)).await.len(), 3);
-        assert_eq!(wake_entries(&app).len(), 1);
+        assert_eq!(wake_entries_after(&app, 1).await.len(), 1);
     }
 
     #[tokio::test]
@@ -3034,9 +3054,15 @@ pub mod tests {
         // The first packet is out: the wake has passed its checks and is waiting.
         let mut buf = [0u8; 512];
         udp.recv(&mut buf).await.unwrap();
-        let import = tokio::time::timeout(Duration::from_secs(1), app.gate.write()).await;
-        assert!(import.is_ok(), "an import waited on a wake");
+        let import = tokio::time::timeout(Duration::from_secs(1), app.gate.write())
+            .await
+            .expect("an import waited on a wake");
+        let response = tokio::time::timeout(Duration::from_secs(5), waking)
+            .await
+            .expect("the completed wake waited for its Activity record")
+            .unwrap();
+        assert_eq!(response.1["state"], "no_answer");
         drop(import);
-        assert_eq!(waking.await.unwrap().1["state"], "no_answer");
+        assert_eq!(wake_entries_after(&app, 1).await.len(), 1);
     }
 }

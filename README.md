@@ -69,7 +69,7 @@ A server with a MAC address is woken before a connection. The MAC address is wri
 | Probe | TCP to the server's host and port, resolved as a connection resolves it, 1.5 s; an answer is "awake" and nothing is sent |
 | Packets | the magic packet (six 0xFF bytes, then the MAC address 16 times) to UDP port 9 at the wake address, three times a second apart |
 | Wait | the port tried every 2 s for up to 90 s: "woke" with the seconds taken, or "did not answer" |
-| Record | one `server.wake` Activity entry for each wake that sent packets; requests for a server already being woken wait for that wake |
+| Record | one `server.wake` Activity entry for each wake that sent packets, recorded after its network flight without holding a flight place; requests for a server already being woken wait for that wake |
 
 The magic packet is a layer-2 broadcast. It reaches a server from a proxy with a network interface in the server's subnet, or through a router that forwards directed broadcasts to that subnet. Many routers do not: a UniFi gateway drops a directed broadcast routed from another VLAN while it passes routed unicast to the same host. The users' pages are told only whether a server is woken, never its MAC address.
 
