@@ -28,3 +28,4 @@ installer/*.wixpdb
 
 # A self-signed localhost pair the TLS tests include; it protects nothing.
 !tests/fixtures/*.pem
+settings.local.json
