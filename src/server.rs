@@ -21,8 +21,10 @@ use tower::ServiceExt;
 use tracing::{debug, error, info, warn};
 
 /// Serve until `shutdown` resolves, on a runtime of its own. The serving lock is taken before the
-/// runtime is built and released after the runtime has shut down; the shutdown waits for blocking
-/// work still running, an import's swap among it, so that work is covered too. `ready` is called
+/// runtime is built and released after normal runtime shutdown; that shutdown waits for blocking
+/// work still running, an import's swap among it, so that work is covered too. A startup deadline
+/// failure may leave its one blocked acknowledgement worker, so that failure shuts the runtime
+/// down without waiting for the worker. `ready` is called
 /// once the listener is bound, so a service reports running only when it is.
 pub fn serve_blocking(
     config_path: &str,
@@ -45,9 +47,20 @@ pub fn serve_blocking(
         install_crypto_provider()?;
         run(config_path, cfg, &lock, shutdown, ready).await
     });
-    drop(runtime);
+    shut_down_after(runtime, &outcome);
     drop(lock);
     outcome
+}
+
+fn shut_down_after<T, E>(runtime: tokio::runtime::Runtime, outcome: &Result<T, E>) {
+    if outcome.is_err() && STARTUP_WORKERS.available_permits() == 0 {
+        // The acknowledgement check precedes all serving work. Its deadline can leave one
+        // synchronous setup or figure read running; waiting for it here would undo that deadline.
+        runtime.shutdown_timeout(Duration::ZERO);
+    } else {
+        // A serving runtime must finish blocking work before the serving lock is released.
+        drop(runtime);
+    }
 }
 
 /// Proof that this process is the one serving a data directory.
@@ -1088,6 +1101,32 @@ mod tests {
             .await
             .expect("the timed-out startup worker did not return")
             .unwrap();
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    #[test]
+    fn startup_failure_shuts_down_without_waiting_for_its_blocking_worker() {
+        let _test = STARTUP_TESTS.blocking_lock();
+        fn delayed(stream: &tokio::net::TcpStream) -> std::io::Result<Acks> {
+            std::thread::sleep(ACKS_CHECK_DEADLINE + Duration::from_secs(2));
+            Acks::enable(stream)
+        }
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let started = std::time::Instant::now();
+        let outcome = runtime.block_on(check_acks(delayed));
+        assert!(outcome.as_ref().unwrap_err().contains("deadline"));
+        shut_down_after(runtime, &outcome);
+        assert!(
+            started.elapsed() < ACKS_CHECK_DEADLINE + Duration::from_millis(200),
+            "runtime shutdown waited for the timed-out startup worker"
+        );
+        let release = tokio::runtime::Runtime::new().unwrap();
+        let _worker_done = release.block_on(async {
+            tokio::time::timeout(Duration::from_secs(3), STARTUP_WORKERS.acquire())
+                .await
+                .expect("the timed-out worker did not finish")
+                .unwrap()
+        });
     }
 
     /// The installer runs the service as `NT AUTHORITY\LocalService`, the account Windows was

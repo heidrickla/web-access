@@ -118,7 +118,7 @@ The platform resolver owns its DNS sockets. A plain one-question DNS request is 
 | `Notices` | per user, `NOTICES_KEPT` (32) notices | per-user count capped; the text names the files of one clipboard offer, from a signed-in user or their assigned server | `CurrentUser` and an established session |
 | clipboard staging (`scan::clip`) | files held for the scan | `max_staged_mb` (1 to `MAX_STAGED_MB`, 1,048,576) across every session, reserved per offer before a byte moves; a stated size sum past u64 is refused, not wrapped (`folders_oversized_files_and_too_much_at_once_are_refused_before_any_byte_moves`) | an established session |
 | proxy channels | 64 messages each way per session | per session; a signed-in user's own traffic | an established session |
-| `Wakes` flights | one wake per server in flight | at most the server count, 90 s each | `CurrentUser` and the assignment |
+| `Wakes` flights | one wake per server in flight | at most 32 distinct flights, 90 s each; requests for one already running join it, and a new distinct request is refused busy when all 32 places are held | `CurrentUser` and the assignment |
 | `imports` | uploaded archives | `MAX_PENDING` (2) of at most `IMPORT_LIMIT` (1 GiB), 30 minutes each | `AdminToken`, `upload_import` |
 | `revocation` | the last account check, with the names it could not read | replaced each pass; the pass connects and binds within `CALL_BUDGET` and searches each account within `timeout_secs`, every `check_interval_secs` (30 to 86,400) | background task |
 | `gate`, `export_lock` | nothing | no data | n/a |
