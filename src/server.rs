@@ -981,6 +981,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_start_check_returns_the_loopback_connect_error_at_once() {
+        let _test = STARTUP_TESTS.lock().await;
         let before = std::time::Instant::now();
         let error = tokio::time::timeout(
             ACKS_CHECK_DEADLINE,
@@ -1504,6 +1505,7 @@ mod tests {
     /// start with the address named, and never reports ready.
     #[test]
     fn ready_is_reported_only_once_the_port_is_bound() {
+        let _test = STARTUP_TESTS.blocking_lock();
         let path = scratch_config();
         let ready = std::cell::Cell::new(false);
         serve_blocking(&path, async {}, || ready.set(true)).unwrap();
@@ -1527,6 +1529,7 @@ mod tests {
     /// The service's start lifts a freeze an unfinished export left behind.
     #[tokio::test]
     async fn the_service_start_lifts_a_stranded_freeze() {
+        let _test = STARTUP_TESTS.lock().await;
         let path = scratch_config();
         let app = App::new(Config::load(&path).unwrap()).unwrap();
         app.store
@@ -1552,6 +1555,7 @@ mod tests {
     /// lock is taken, and a configuration the lock was not taken for is refused.
     #[tokio::test]
     async fn the_directory_served_is_the_directory_locked() {
+        let _test = STARTUP_TESTS.lock().await;
         let path = scratch_config();
         let cfg = Config::load(&path).unwrap();
         let lock = ServingLock::acquire(&cfg).unwrap();
@@ -1584,6 +1588,7 @@ mod tests {
     /// the first one's export in progress keeps its freeze.
     #[test]
     fn a_second_serving_process_changes_nothing() {
+        let _test = STARTUP_TESTS.blocking_lock();
         let path = scratch_config();
         let app = App::new(Config::load(&path).unwrap()).unwrap();
         app.store
@@ -1613,6 +1618,7 @@ mod tests {
     /// serving lock until it is done.
     #[test]
     fn the_serving_lock_outlives_blocking_work_left_at_shutdown() {
+        let _test = STARTUP_TESTS.blocking_lock();
         let path = scratch_config();
         let seen = Arc::new(std::sync::Mutex::new(None));
         let (path2, seen2) = (path.clone(), Arc::clone(&seen));
