@@ -2309,7 +2309,7 @@ fn scratch_config(max_connections: usize) -> String {
 }
 
 /// Under a hard limit of 512 descriptors, `max_connections = 1024` (4,224 needed) is refused with
-/// the setting named, and 64 (320 needed) starts. Each runs in a child of this test binary, since a
+/// the setting named, and 64 (384 needed) starts. Each runs in a child of this test binary, since a
 /// lowered hard limit cannot be raised again.
 #[cfg(unix)]
 #[test]

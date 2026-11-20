@@ -323,6 +323,75 @@ pub async fn listen(permit: FixedPermit, addr: impl ToSocketAddrs) -> io::Result
     })
 }
 
+/// Startup's loopback setup runs synchronously on its one deadline-bound blocking worker.
+/// The listener and both endpoints carry fixed-overhead permits before they are returned.
+struct StartupListener {
+    listener: std::net::TcpListener,
+    _permit: FixedPermit,
+}
+
+impl StartupListener {
+    fn bind(permit: FixedPermit) -> io::Result<Self> {
+        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+        limit_send_buffer(&SockRef::from(&listener), SOCKET_SEND_BUFFER_BYTES)?;
+        Ok(Self {
+            listener,
+            _permit: permit,
+        })
+    }
+
+    fn accept(&self, permit: FixedPermit) -> io::Result<StartupTcp> {
+        let (stream, _) = self.listener.accept()?;
+        Ok(StartupTcp::new(stream, permit))
+    }
+}
+
+pub struct StartupTcp {
+    stream: std::net::TcpStream,
+    _permit: FixedPermit,
+}
+
+impl StartupTcp {
+    fn new(stream: std::net::TcpStream, permit: FixedPermit) -> Self {
+        Self {
+            stream,
+            _permit: permit,
+        }
+    }
+
+    pub fn connect(permit: FixedPermit, addr: std::net::SocketAddr) -> io::Result<Self> {
+        Ok(Self::new(std::net::TcpStream::connect(addr)?, permit))
+    }
+
+    fn tune(&self, abortive: bool) -> io::Result<()> {
+        let socket = SockRef::from(&self.stream);
+        limit_send_buffer(&socket, SOCKET_SEND_BUFFER_BYTES)?;
+        if abortive {
+            socket.set_linger(Some(Duration::ZERO))?;
+        }
+        Ok(())
+    }
+
+    fn into_async(self) -> io::Result<Socket> {
+        let Self { stream, _permit } = self;
+        stream.set_nonblocking(true)?;
+        Ok(Socket::new(TcpStream::from_std(stream)?, _permit))
+    }
+}
+
+/// Called on a blocking worker with its Tokio runtime handle entered.
+pub fn startup_loopback_pair(
+    connect: impl FnOnce(std::net::SocketAddr) -> io::Result<StartupTcp>,
+) -> io::Result<(Socket, Socket)> {
+    let listener = StartupListener::bind(FixedPermit)?;
+    let addr = listener.listener.local_addr()?;
+    let client = connect(addr)?;
+    let server = listener.accept(FixedPermit)?;
+    client.tune(true)?;
+    server.tune(false)?;
+    Ok((server.into_async()?, client.into_async()?))
+}
+
 pub struct WakeSocket {
     socket: UdpSocket,
     _permit: FlightPermit,

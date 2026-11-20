@@ -469,27 +469,27 @@ const ACKS_NEEDED: &str = "the proxy counts each client's acknowledged bytes thr
 /// are written and read at the other end, and the count must read back exactly that within
 /// `ACKS_CHECK_DEADLINE`. A refusal, or any other figure, refuses to start, naming what is needed.
 pub async fn check_acks(enable: EnableAcks) -> Result<(), String> {
-    check_acks_with(enable, |addr| Socket::connect(FixedPermit, addr)).await
+    check_acks_with(enable, |addr| {
+        socket::StartupTcp::connect(FixedPermit, addr)
+    })
+    .await
 }
 
-async fn check_acks_with<F>(
-    enable: EnableAcks,
-    connect: impl FnOnce(SocketAddr) -> F,
-) -> Result<(), String>
+async fn check_acks_with<F>(enable: EnableAcks, connect: F) -> Result<(), String>
 where
-    F: std::future::Future<Output = std::io::Result<Socket>>,
+    F: FnOnce(SocketAddr) -> std::io::Result<socket::StartupTcp> + Send + 'static,
 {
     check_acks_with_read(enable, connect, figures, ACKS_CHECK_DEADLINE).await
 }
 
 async fn check_acks_with_read<F>(
     enable: EnableAcks,
-    connect: impl FnOnce(SocketAddr) -> F,
+    connect: F,
     read_acks: fn(&socket2::Socket, &Acks) -> Option<crate::pace::Figures>,
     budget: Duration,
 ) -> Result<(), String>
 where
-    F: std::future::Future<Output = std::io::Result<Socket>>,
+    F: FnOnce(SocketAddr) -> std::io::Result<socket::StartupTcp> + Send + 'static,
 {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let failed =
@@ -497,52 +497,43 @@ where
     let local = |e: std::io::Error| failed(format!("a loopback connection: {e}"));
     let deadline = tokio::time::Instant::now() + budget;
     let deadline_error = || failed(String::from("the five-second deadline expired"));
-    let checked = tokio::time::timeout_at(deadline, async {
-        let listener = socket::listen(FixedPermit, (std::net::Ipv4Addr::LOCALHOST, 0))
-            .await
-            .map_err(local)?;
-        let addr = listener.local_addr().map_err(local)?;
-        let (mut client, (server, _)) =
-            tokio::try_join!(connect(addr), listener.accept()).map_err(local)?;
-        socket::limit_send_buffer(&socket2::SockRef::from(&server), SOCKET_SEND_BUFFER_BYTES)
-            .map_err(local)?;
-        let server = Socket::new(server, FixedPermit);
-        let permit =
-            tokio::time::timeout_at(deadline, Arc::clone(&STARTUP_WORKERS).acquire_owned())
-                .await
-                .map_err(|_| deadline_error())?
-                .map_err(|_| deadline_error())?;
-        if tokio::time::Instant::now() >= deadline {
-            return Err(deadline_error());
-        }
-        let mut worker = tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            let enabled = enable(server.raw());
-            (server, enabled)
-        });
-        let (returned, enabled) = tokio::time::timeout_at(deadline, &mut worker)
-            .await
-            .map_err(|_| deadline_error())?
-            .map_err(|e| failed(format!("acknowledgement setup worker: {e}")))?;
-        if tokio::time::Instant::now() >= deadline {
-            return Err(deadline_error());
-        }
-        let mut server = returned;
-        let acks = enabled.map_err(|e| failed(format!("{e}")))?;
-        let mut got = vec![0u8; ACKS_CHECK_BYTES];
+    let permit = tokio::time::timeout_at(deadline, Arc::clone(&STARTUP_WORKERS).acquire_owned())
+        .await
+        .map_err(|_| deadline_error())?
+        .map_err(|_| deadline_error())?;
+    if tokio::time::Instant::now() >= deadline {
+        return Err(deadline_error());
+    }
+    let handle = tokio::runtime::Handle::current();
+    let worker = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let _entered = handle.enter();
+        let (server, client) = socket::startup_loopback_pair(connect)?;
+        let acks = enable(server.raw())?;
+        Ok::<_, std::io::Error>((server, client, acks))
+    });
+    let (mut server, mut client, mut acks) = tokio::time::timeout_at(deadline, worker)
+        .await
+        .map_err(|_| deadline_error())?
+        .map_err(|e| failed(format!("acknowledgement setup worker: {e}")))?
+        .map_err(local)?;
+    if tokio::time::Instant::now() >= deadline {
+        return Err(deadline_error());
+    }
+    let mut got = vec![0u8; ACKS_CHECK_BYTES];
+    tokio::time::timeout_at(deadline, async {
         tokio::try_join!(
             server.write_all(&[7u8; ACKS_CHECK_BYTES]),
             client.read_exact(&mut got),
         )
-        .map_err(local)?;
-        Ok::<_, String>((server, client, acks))
     })
     .await
-    .map_err(|_| deadline_error())?;
+    .map_err(|_| deadline_error())?
+    .map_err(local)?;
     if tokio::time::Instant::now() >= deadline {
         return Err(deadline_error());
     }
-    let (mut server, _client, mut acks) = checked?;
+    let _client = client;
     let want = ACKS_CHECK_BYTES as u64;
     loop {
         let permit =
@@ -988,12 +979,12 @@ mod tests {
         assert!(refused.contains("NT AUTHORITY\\LocalService"), "{refused}");
     }
 
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn the_start_check_returns_the_loopback_connect_error_at_once() {
-        let before = tokio::time::Instant::now();
+        let before = std::time::Instant::now();
         let error = tokio::time::timeout(
             ACKS_CHECK_DEADLINE,
-            check_acks_with(Acks::enable, |_| async {
+            check_acks_with(Acks::enable, |_| {
                 Err(std::io::Error::new(
                     std::io::ErrorKind::ConnectionRefused,
                     "test connect refused",
@@ -1004,7 +995,31 @@ mod tests {
         .expect("the check waited for an accept after connect failed")
         .unwrap_err();
         assert!(error.contains("test connect refused"), "{error}");
-        assert_eq!(before.elapsed(), Duration::ZERO);
+        assert!(before.elapsed() < Duration::from_secs(1));
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    #[tokio::test]
+    async fn delayed_loopback_setup_fails_at_the_startup_deadline() {
+        let _test = STARTUP_TESTS.lock().await;
+        let started = std::time::Instant::now();
+        let error = check_acks_with_read(
+            Acks::enable,
+            |addr| {
+                std::thread::sleep(Duration::from_secs(2));
+                socket::StartupTcp::connect(FixedPermit, addr)
+            },
+            figures,
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.contains("deadline"), "{error}");
+        assert!(started.elapsed() < Duration::from_millis(1500));
+        let _worker_done = tokio::time::timeout(Duration::from_secs(3), STARTUP_WORKERS.acquire())
+            .await
+            .expect("the delayed loopback worker did not return")
+            .unwrap();
     }
 
     /// A count that reads back anything but the bytes written does not start either.
@@ -1038,7 +1053,7 @@ mod tests {
         let started = std::time::Instant::now();
         let error = check_acks_with_read(
             Acks::enable,
-            |addr| Socket::connect(FixedPermit, addr),
+            |addr| socket::StartupTcp::connect(FixedPermit, addr),
             delayed,
             Duration::from_secs(1),
         )
@@ -1067,7 +1082,7 @@ mod tests {
         let started = std::time::Instant::now();
         let error = check_acks_with_read(
             delayed,
-            |addr| Socket::connect(FixedPermit, addr),
+            |addr| socket::StartupTcp::connect(FixedPermit, addr),
             figures,
             Duration::from_secs(1),
         )
