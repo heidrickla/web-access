@@ -510,4 +510,17 @@ mod tests {
         assert!(wakes.flights.lock().unwrap().is_empty());
         assert_eq!(wakes.permits.available_permits(), MAX_WAKE_FLIGHTS);
     }
+
+    #[tokio::test]
+    async fn a_failed_detached_flight_returns_its_entry_and_permit() {
+        let wakes = Wakes::new(PLAN);
+        let failed = wakes
+            .join_or_start((1, 1), |_| async {
+                panic!("the detached flight failed");
+            })
+            .await;
+        assert_eq!(failed, Err("the wake ended without an answer".into()));
+        assert!(wakes.flights.lock().unwrap().is_empty());
+        assert_eq!(wakes.permits.available_permits(), MAX_WAKE_FLIGHTS);
+    }
 }

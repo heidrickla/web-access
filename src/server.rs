@@ -522,14 +522,14 @@ where
             client.read_exact(&mut got),
         )
         .map_err(local)?;
-        Ok::<_, String>((server, acks))
+        Ok::<_, String>((server, client, acks))
     })
     .await
     .map_err(|_| deadline_error())?;
     if tokio::time::Instant::now() >= deadline {
         return Err(deadline_error());
     }
-    let (mut server, mut acks) = checked?;
+    let (mut server, _client, mut acks) = checked?;
     let want = ACKS_CHECK_BYTES as u64;
     loop {
         let permit =
@@ -1004,41 +1004,70 @@ mod tests {
     #[cfg(any(target_os = "linux", windows))]
     #[tokio::test]
     async fn delayed_exact_readback_fails_at_the_startup_deadline() {
+        static READS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         fn delayed(socket: &socket2::Socket, acks: &Acks) -> Option<crate::pace::Figures> {
-            std::thread::sleep(Duration::from_millis(400));
-            figures(socket, acks)
+            let exact = figures(socket, acks);
+            assert_eq!(
+                exact.as_ref().map(|f| f.acknowledged),
+                Some(ACKS_CHECK_BYTES as u64)
+            );
+            READS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            std::thread::sleep(Duration::from_secs(2));
+            exact
         }
+        READS.store(0, std::sync::atomic::Ordering::SeqCst);
         let started = std::time::Instant::now();
         let error = check_acks_with_read(
             Acks::enable,
             |addr| Socket::connect(FixedPermit, addr),
             delayed,
-            Duration::from_millis(100),
+            Duration::from_secs(1),
         )
         .await
         .unwrap_err();
         assert!(error.contains("deadline"), "{error}");
-        assert!(started.elapsed() < Duration::from_millis(300));
+        assert!(started.elapsed() < Duration::from_millis(1500));
+        assert_eq!(READS.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     #[cfg(any(target_os = "linux", windows))]
     #[tokio::test]
     async fn delayed_synchronous_setup_fails_at_the_startup_deadline() {
+        static SETUPS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         fn delayed(stream: &tokio::net::TcpStream) -> std::io::Result<Acks> {
-            std::thread::sleep(Duration::from_millis(400));
+            SETUPS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            std::thread::sleep(Duration::from_secs(2));
             Acks::enable(stream)
         }
+        SETUPS.store(0, std::sync::atomic::Ordering::SeqCst);
         let started = std::time::Instant::now();
         let error = check_acks_with_read(
             delayed,
             |addr| Socket::connect(FixedPermit, addr),
             figures,
-            Duration::from_millis(100),
+            Duration::from_secs(1),
         )
         .await
         .unwrap_err();
         assert!(error.contains("deadline"), "{error}");
-        assert!(started.elapsed() < Duration::from_millis(300));
+        assert!(started.elapsed() < Duration::from_millis(1500));
+        assert_eq!(SETUPS.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    #[tokio::test]
+    async fn blocking_setup_obeys_the_published_five_second_deadline() {
+        fn delayed(stream: &tokio::net::TcpStream) -> std::io::Result<Acks> {
+            std::thread::sleep(ACKS_CHECK_DEADLINE + Duration::from_millis(400));
+            Acks::enable(stream)
+        }
+        let started = std::time::Instant::now();
+        let error = check_acks(delayed).await.unwrap_err();
+        assert!(error.contains("deadline"), "{error}");
+        assert!(
+            started.elapsed() < ACKS_CHECK_DEADLINE + Duration::from_millis(200),
+            "the synchronous setup held startup past its deadline"
+        );
     }
 
     /// The installer runs the service as `NT AUTHORITY\LocalService`, the account Windows was

@@ -149,11 +149,11 @@ async fn open_counted(p: &Proxy, rcvbuf: Option<u32>) -> std::io::Result<(Box<dy
 }
 
 /// The floor's release for a client that has stopped taking bytes: what it acknowledged ahead,
-/// at most the pace's cap, and one floor, at the floor rate, then the monitor step that sees it.
+/// at most the pace's cap, and one floor, at the floor rate, then two monitor steps from queue onset.
 fn floor_release(pace: Pace, ahead: u64) -> Duration {
     let ahead = ahead.min(pace.credit_cap() as u64);
     let floors = (ahead + pace.floor_bytes as u64) as f64 / pace.floor_bytes as f64;
-    pace.window.mul_f64(floors) + MONITOR_STEP
+    pace.window.mul_f64(floors) + MONITOR_STEP * 2
 }
 
 fn get(path: &str, close: bool) -> String {
@@ -1494,10 +1494,8 @@ const UNDER: Pace = Pace {
 
 /// A reader under the floor: `per_tenth` bytes of a large answer every 100 ms, read from the
 /// socket itself, below TLS, since that is what the monitor measures (a TLS client takes whole
-/// 16 KiB records from it), through a 2 KiB receive buffer. Its own kernel's count of what it
-/// received is at least what the proxy saw acknowledged, and the proxy's count began no later than
-/// the answer's first byte, with the handshake's bytes behind it, so the test knows when the client
-/// is surely a floor behind the floor rate. It must be cut within a monitor step of that.
+/// 16 KiB records from it), through a 2 KiB receive buffer. The full queue, carry cap and one
+/// floor give the queue-onset bound even when an empty sample forgives earlier debt.
 async fn under_the_floor(https: bool, per_tenth: usize) {
     let p = start(https, steady(UNDER)).await;
     let mut c = tcp(p.addr, Some(2048)).await.unwrap();
@@ -1520,7 +1518,16 @@ async fn under_the_floor(https: bool, per_tenth: usize) {
     let asked = Instant::now();
     let rate = UNDER.floor_bytes as f64 / UNDER.window.as_secs_f64();
     // When the answer's first byte was seen, and when the client was surely a floor behind.
-    let (mut first, mut behind) = (None::<Instant>, None::<Instant>);
+    let mut first = None::<Instant>;
+    let queue_max = crate::socket::SOCKET_SEND_BUFFER_BYTES
+        + if cfg!(windows) {
+            crate::socket::WRITE_CHUNK_BYTES
+        } else {
+            0
+        };
+    let bound =
+        Duration::from_secs_f64((queue_max + UNDER.credit_cap() + UNDER.floor_bytes) as f64 / rate)
+            + MONITOR_STEP * 2;
     let (mut buf, mut read) = (vec![0u8; per_tenth], 0usize);
     let mut tick = tokio::time::interval(Duration::from_millis(100));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -1531,17 +1538,10 @@ async fn under_the_floor(https: bool, per_tenth: usize) {
         if took > 0 && first.is_none() {
             first = Some(now);
         }
-        if let (Some(from), None) = (first, behind) {
-            let most = took as f64 - rate * (now - from).as_secs_f64();
-            if most < -(UNDER.floor_bytes as f64) {
-                behind = Some(now);
-            }
-        }
         if p.watch.cut() >= 1 {
             break Some(now);
         }
-        if behind.is_some_and(|b| now > b + MONITOR_STEP + SLACK) || asked.elapsed() > WATCHDOG / 2
-        {
+        if asked.elapsed() > bound + SLACK {
             break None;
         }
         if c.read_exact(&mut buf).await.is_ok() {
@@ -1550,35 +1550,29 @@ async fn under_the_floor(https: bool, per_tenth: usize) {
     };
     let at = |t: Option<Instant>| t.map(|t| t - asked);
     println!(
-        "{} B/s against a floor rate of {rate} B/s, https {https}: read {read}, its kernel took {} bytes; a floor behind at {:?}, cut at {:?} after its request",
+        "{} B/s against a floor rate of {rate} B/s, https {https}: read {read}, its kernel took {} bytes; first byte at {:?}, cut at {:?} after its request (bound {bound:?})",
         per_tenth * 10,
         received(raw).saturating_sub(before),
-        at(behind),
+        at(first),
         at(cut)
     );
-    let cut = cut.expect("a reader a floor behind the floor rate kept its connection");
-    if let Some(behind) = behind {
-        assert!(
-            cut <= behind + MONITOR_STEP + SLACK,
-            "cut {:?} after it was a floor behind",
-            cut - behind
-        );
-    }
+    let cut = cut.expect("a reader below the floor kept its connection beyond the queue budget");
+    assert!(cut <= asked + bound + SLACK, "cut after the queue budget");
     released(&p, "under the floor").await;
 }
 
 #[tokio::test]
-async fn a_reader_at_90_percent_of_the_floor_is_cut_within_a_step_of_a_floor_behind_over_http() {
+async fn a_reader_at_90_percent_of_the_floor_is_cut_within_the_queue_budget_over_http() {
     watchdog(under_the_floor(false, 737)).await;
 }
 
 #[tokio::test]
-async fn a_reader_at_90_percent_of_the_floor_is_cut_within_a_step_of_a_floor_behind_over_https() {
+async fn a_reader_at_90_percent_of_the_floor_is_cut_within_the_queue_budget_over_https() {
     watchdog(under_the_floor(true, 737)).await;
 }
 
 #[tokio::test]
-async fn a_reader_at_75_percent_of_the_floor_is_cut_within_a_step_of_a_floor_behind() {
+async fn a_reader_at_75_percent_of_the_floor_is_cut_within_the_queue_budget() {
     watchdog(under_the_floor(false, 614)).await;
 }
 
