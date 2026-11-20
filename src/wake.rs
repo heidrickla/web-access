@@ -282,6 +282,7 @@ impl Wakes {
     /// Join the flight for `key`, or start `work` as it. The work runs in a task of its own, so a
     /// request that goes away ends nothing for the requests that joined it. A joiner's `work` is
     /// dropped unrun.
+    #[cfg(test)]
     pub async fn join_or_start<F, Fut>(&self, key: FlightKey, work: F) -> WakeResult
     where
         F: FnOnce(FlightPermit) -> Fut + Send + 'static,
