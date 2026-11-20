@@ -445,6 +445,7 @@ impl Drop for Counted {
 pub async fn acs(
     State(app): State<Shared>,
     peer: Option<Extension<Peer>>,
+    slot: crate::socket::Slot,
     headers: HeaderMap,
     request: Request,
 ) -> Response {
@@ -458,7 +459,7 @@ pub async fn acs(
             .reserve(form_room(&headers, request.body()))
             .ok_or_else(|| Stop::Transient(web::bodies_busy()))?;
         let response = read_form(&headers, request).await?;
-        sign_in(&app, &headers, &client, (response, held), &attempt).await
+        sign_in(&app, &slot, &headers, &client, (response, held), &attempt).await
     };
     let outcome = match tokio::time::timeout(ACS_DEADLINE, work).await {
         Ok(outcome) => outcome,
@@ -514,6 +515,7 @@ fn html_escape(s: &str) -> String {
 /// made, and both go when the check ends.
 async fn sign_in(
     app: &Shared,
+    slot: &crate::socket::Slot,
     headers: &HeaderMap,
     client: &str,
     (response, held): (String, tokio::sync::OwnedSemaphorePermit),
@@ -613,7 +615,10 @@ async fn sign_in(
              the Migration page",
         )));
     };
-    let account = match directory.lookup_by_sid(&password, &verified.sid).await {
+    let account = match directory
+        .lookup_by_sid(slot, &password, &verified.sid)
+        .await
+    {
         Ok(Some(a)) if a.usable() => a,
         Ok(Some(_)) => {
             let why = format!(

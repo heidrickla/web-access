@@ -1,4 +1,4 @@
-use std::future::Future;
+use std::future::{poll_fn, Future};
 use std::io::{self, BufRead as _};
 #[cfg(unix)]
 use std::os::unix::io::{AsRawFd, RawFd};
@@ -12,7 +12,7 @@ use std::task::{Context, Poll};
 
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, ClientConnection};
-use tokio::io::{AsyncBufRead, AsyncRead, AsyncWrite, ReadBuf};
+use tokio::io::{AsyncBufRead, AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 
 use crate::common::{IoSession, MidHandshake, Stream, TlsState};
 
@@ -47,6 +47,49 @@ impl TlsConnector {
         IO: AsyncRead + AsyncWrite + Unpin,
     {
         self.connect_impl(domain, stream, None, |_| ())
+    }
+
+    /// Performs a handshake with asynchronous packet processing. The processor owns only the
+    /// rustls session, so canceling the handshake can always close the transport. Used without
+    /// early data. The processor must call `ClientConnection::process_new_packets`.
+    pub async fn connect_with_packet_handler<IO, F, H>(
+        &self,
+        domain: ServerName<'static>,
+        mut io: IO,
+        mut process: F,
+    ) -> io::Result<TlsStream<IO>>
+    where
+        IO: AsyncRead + AsyncWrite + Unpin,
+        F: FnMut(ClientConnection) -> H,
+        H: Future<Output = io::Result<ClientConnection>>,
+    {
+        let mut session =
+            ClientConnection::new(self.inner.clone(), domain).map_err(io::Error::other)?;
+        loop {
+            while session.wants_write() {
+                let written = poll_fn(|cx| Stream::new(&mut io, &mut session).write_io(cx)).await?;
+                if written == 0 {
+                    return Err(io::ErrorKind::WriteZero.into());
+                }
+            }
+            io.flush().await?;
+            if !session.is_handshaking() {
+                break;
+            }
+            let read = poll_fn(|cx| Stream::new(&mut io, &mut session).read_tls_io(cx)).await?;
+            if read == 0 {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            session = process(session).await?;
+        }
+        Ok(TlsStream {
+            io,
+            session,
+            state: TlsState::Stream,
+            need_flush: false,
+            #[cfg(feature = "early-data")]
+            early_waker: None,
+        })
     }
 
     /// Similar to [`Self::connect()`], but calls `f` before performing the handshake.

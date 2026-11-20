@@ -5,9 +5,9 @@ use crate::app::App;
 use crate::config::Config;
 use crate::monitor::{Holders, Lease, Monitor, Watched};
 use crate::pace::{figures, Acks, EnableAcks, Ledger, Pace, Paced, Pacing, Watch};
-use crate::socket::{self, SOCKET_SEND_BUFFER_BYTES};
+use crate::socket::{self, Slot, Socket, SOCKET_SEND_BUFFER_BYTES};
 use crate::store::now;
-use crate::web::{ConnectionPermit, Peer, SignedIn};
+use crate::web::{Peer, SignedIn};
 
 use axum::Router;
 use hyper_util::rt::{TokioIo, TokioTimer};
@@ -252,7 +252,9 @@ pub async fn accept_loop(
                     drop(stream);
                     continue;
                 };
-                if let Err(e) = tune_accepted(&stream, limits.send_buffer) {
+                let slot = Slot::new(permit);
+                let stream = Socket::new(stream, slot.clone());
+                if let Err(e) = tune_accepted(stream.raw(), limits.send_buffer) {
                     if let Some(skipped) = uncounted.admit(std::time::Instant::now()) {
                         error!(%peer, error = %e, earlier_unlogged = skipped,
                             "could not limit the send buffer; closing the connection");
@@ -262,7 +264,7 @@ pub async fn accept_loop(
                 // The client's acknowledged bytes are counted from before the first byte is
                 // written, exactly, or the connection is not served: no floor runs on a figure
                 // that can run ahead of the client.
-                let acks = match (limits.enable_acks)(&stream) {
+                let acks = match (limits.enable_acks)(stream.raw()) {
                     Ok(acks) => acks,
                     Err(e) => {
                         if let Some(skipped) = uncounted.admit(std::time::Instant::now()) {
@@ -277,12 +279,10 @@ pub async fn accept_loop(
                         continue;
                     }
                 };
-                // The monitor alone holds the slot, and gives it back once the socket is closed
-                // with nothing queued, or aborted, an established WebSocket session included.
                 let (monitor, watched) = match Monitor::new(
-                    &stream,
+                    stream.raw(),
                     acks,
-                    ConnectionPermit::new(permit),
+                    slot.clone(),
                     Some(tokio::time::Instant::now() + limits.anonymous_lease),
                     limits.pace,
                     limits.watch.clone(),
@@ -308,6 +308,7 @@ pub async fn accept_loop(
                     hold,
                 );
                 let accepted = Accepted {
+                    slot,
                     peer,
                     router: router.clone(),
                     limits: limits.clone(),
@@ -339,6 +340,7 @@ pub fn tune_accepted(stream: &tokio::net::TcpStream, send_buffer: usize) -> std:
 /// One accepted connection's place, router, limits, lease, the tasks holding its stream and its
 /// stream's ledger, all shared with its monitor.
 struct Accepted {
+    slot: Slot,
     peer: SocketAddr,
     router: Router,
     limits: Limits,
@@ -351,7 +353,7 @@ struct Accepted {
 /// The transport, then HTTP, on the monitored stream: below TLS, so every byte hyper, rustls and an
 /// upgraded relay write passes it; above TLS the close keeps its deadline.
 async fn connection(
-    stream: Paced<tokio::net::TcpStream>,
+    stream: Paced<Socket>,
     acceptor: Option<TlsAcceptor>,
     accepted: Accepted,
     failures: &crate::https::HandshakeLog,
@@ -395,6 +397,7 @@ where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let Accepted {
+        slot,
         peer,
         router,
         limits,
@@ -415,6 +418,7 @@ where
         req.extensions_mut().insert(marker.clone());
         req.extensions_mut().insert(pacing.clone());
         req.extensions_mut().insert(holders.clone());
+        req.extensions_mut().insert(slot.clone());
         router.clone().oneshot(req.map(axum::body::Body::new))
     });
     let connection = hyper::server::conn::http1::Builder::new()
@@ -431,7 +435,7 @@ where
 /// Bytes the start-up check writes over loopback and must read back as acknowledged.
 pub const ACKS_CHECK_BYTES: usize = 100_000;
 
-/// How long the start-up check waits for the loopback client's acknowledgements.
+/// The deadline for the whole start-up check, including loopback setup.
 pub const ACKS_CHECK_DEADLINE: Duration = Duration::from_secs(5);
 
 /// What the start-up check names when it fails.
@@ -449,33 +453,48 @@ const ACKS_NEEDED: &str = "the proxy counts each client's acknowledged bytes thr
 /// are written and read at the other end, and the count must read back exactly that within
 /// `ACKS_CHECK_DEADLINE`. A refusal, or any other figure, refuses to start, naming what is needed.
 pub async fn check_acks(enable: EnableAcks) -> Result<(), String> {
+    check_acks_with(enable, socket::connect).await
+}
+
+async fn check_acks_with<F>(
+    enable: EnableAcks,
+    connect: impl FnOnce(SocketAddr) -> F,
+) -> Result<(), String>
+where
+    F: std::future::Future<Output = std::io::Result<tokio::net::TcpStream>>,
+{
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let failed =
         |what: String| format!("the start-up check of acknowledged bytes: {what}; {ACKS_NEEDED}");
     let local = |e: std::io::Error| failed(format!("a loopback connection: {e}"));
-    let listener = socket::listen((std::net::Ipv4Addr::LOCALHOST, 0))
-        .await
-        .map_err(local)?;
-    let addr = listener.local_addr().map_err(local)?;
-    let (client, accepted) = tokio::join!(socket::connect(addr), listener.accept());
-    let (mut client, (mut server, _)) = (client.map_err(local)?, accepted.map_err(local)?);
-    socket::limit_send_buffer(&socket2::SockRef::from(&server), SOCKET_SEND_BUFFER_BYTES)
-        .map_err(local)?;
-    let acks = enable(&server).map_err(|e| failed(format!("{e}")))?;
-    let mut got = vec![0u8; ACKS_CHECK_BYTES];
-    let (wrote, read) = tokio::time::timeout(ACKS_CHECK_DEADLINE, async {
-        tokio::join!(
+    let deadline = tokio::time::Instant::now() + ACKS_CHECK_DEADLINE;
+    let (server, acks) = tokio::time::timeout_at(deadline, async {
+        let listener = socket::listen((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .map_err(local)?;
+        let addr = listener.local_addr().map_err(local)?;
+        let (mut client, (server, _)) =
+            tokio::try_join!(connect(addr), listener.accept()).map_err(local)?;
+        socket::limit_send_buffer(&socket2::SockRef::from(&server), SOCKET_SEND_BUFFER_BYTES)
+            .map_err(local)?;
+        let acks = enable(&server).map_err(|e| failed(format!("{e}")))?;
+        let mut server = Socket::new(server, Slot::default());
+        let mut got = vec![0u8; ACKS_CHECK_BYTES];
+        tokio::try_join!(
             server.write_all(&[7u8; ACKS_CHECK_BYTES]),
-            client.read_exact(&mut got)
+            client.read_exact(&mut got),
         )
+        .map_err(local)?;
+        Ok::<_, String>((server, acks))
     })
     .await
-    .map_err(|_| failed(String::from("the loopback transfer did not finish")))?;
-    wrote.map_err(local)?;
-    read.map_err(local)?;
+    .map_err(|_| {
+        failed(String::from(
+            "the loopback setup or transfer did not finish",
+        ))
+    })??;
     let want = ACKS_CHECK_BYTES as u64;
-    let socket = socket2::SockRef::from(&server);
-    let deadline = tokio::time::Instant::now() + ACKS_CHECK_DEADLINE;
+    let socket = socket2::SockRef::from(server.raw());
     loop {
         let read = figures(&socket, &acks).map(|f| f.acknowledged);
         match read {
@@ -491,7 +510,10 @@ pub async fn check_acks(enable: EnableAcks) -> Result<(), String> {
                     None => String::from("it could not be read"),
                 }))
             }
-            _ => tokio::time::sleep(Duration::from_millis(10)).await,
+            _ => {
+                let next = tokio::time::Instant::now() + Duration::from_millis(10);
+                tokio::time::sleep_until(next.min(deadline)).await;
+            }
         }
     }
 }
@@ -896,6 +918,25 @@ mod tests {
         assert!(refused.contains("refused by the test"), "{refused}");
         #[cfg(windows)]
         assert!(refused.contains("NT AUTHORITY\\LocalService"), "{refused}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_start_check_returns_the_loopback_connect_error_at_once() {
+        let before = tokio::time::Instant::now();
+        let error = tokio::time::timeout(
+            ACKS_CHECK_DEADLINE,
+            check_acks_with(Acks::enable, |_| async {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::ConnectionRefused,
+                    "test connect refused",
+                ))
+            }),
+        )
+        .await
+        .expect("the check waited for an accept after connect failed")
+        .unwrap_err();
+        assert!(error.contains("test connect refused"), "{error}");
+        assert_eq!(before.elapsed(), Duration::ZERO);
     }
 
     /// A count that reads back anything but the bytes written does not start either.

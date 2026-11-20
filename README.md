@@ -4,7 +4,7 @@ Browser-based RDP with no third party in the session. Users sign in with their A
 
 Design record: `docs/architecture.md`.
 
-Run the proxy on an internal network or behind an authenticating front end. The connection, request and send-queue budgets are in [Resource bounds](docs/bounds.md).
+Run the proxy on an internal network or behind an authenticating front end. A connection slot covers the accepted socket and its RDP or LDAPS leg until both close. The kernel send-queue budget is 512 KiB per slot on Linux and 544 KiB on Windows, or 512 MiB and 544 MiB at the default 1,024 slots and 2 GiB and 2.125 GiB at 4,096. See [Resource bounds](docs/bounds.md).
 
 ## Shape
 
@@ -124,7 +124,7 @@ From an elevated prompt in `C:\Program Files\web-access`, with `<config>` usuall
 | `web-access-proxy.exe reset-credentials <config>` | start a credential store nothing can open over |
 | `web-access-proxy.exe local-account <config> <name> [--admin]` | create a local account, or reset its password |
 
-The Windows service runs `web-access-proxy.exe --service <config>`, as `NT AUTHORITY\LocalService`. The proxy counts what each client has acknowledged through the connection's extended TCP statistics, which Windows lets that account and an elevated process turn on; run from a console, it needs an elevated prompt. At start it checks the count over a loopback connection to itself, and refuses to start, saying why, when the count is refused or reads back wrong.
+The Windows service runs `web-access-proxy.exe --service <config>`, as `NT AUTHORITY\LocalService`. The proxy counts what each client has acknowledged through the connection's extended TCP statistics, which Windows lets that account and an elevated process turn on; run from a console, it needs an elevated prompt. At start it checks the count over a loopback connection to itself. The five-second deadline includes setup, transfer and readback.
 
 ## Local accounts
 

@@ -1,5 +1,5 @@
 //! Each accepted connection's monitor: a task of its own, apart from the task serving the
-//! connection, that owns the connection's slot, a duplicate of its socket and its lease.
+//! connection, that owns a share of the slot, a duplicate of the socket and its lease.
 //!
 //! The resource it guards is the kernel's send queue for the socket, which lives from the first
 //! byte written until the socket is gone, whatever hyper, the lease or the serving task are doing.
@@ -10,9 +10,9 @@
 //!
 //! - While bytes are queued for the client, the client must keep up with the floor rate,
 //!   `floor_bytes` per `window`, as a running count: its credit is what it acknowledged less the
-//!   floor rate times the time, counted from the last sample that found the queue empty, and never
-//!   more than `FLOOR_CREDIT_WINDOWS` windows' floors (128 KiB at the standard floor). A sample that
-//!   finds the queue empty sets it to zero. When the credit falls below `-floor_bytes`, the client
+//!   floor rate times the time bytes are queued, and never more than `FLOOR_CREDIT_WINDOWS`
+//!   windows' floors (128 KiB at the standard floor). An empty queue forgives any deficit and
+//!   leaves positive credit intact. When the credit falls below `-floor_bytes`, the client
 //!   is a floor behind and the socket is aborted, within a `MONITOR_STEP`. So a client that stops
 //!   taking bytes is released within (what it acknowledged ahead, at most the cap, + `floor_bytes`)
 //!   / the floor rate, and one whose acknowledgements keep up with the rate is never cut.
@@ -26,11 +26,11 @@
 //! An abort sets SO_LINGER to zero; on Linux it also disconnects the socket through the monitor's
 //! handle, which sends a reset and frees the queue at once; then it aborts the tasks holding the
 //! stream, waits for them to let it go, and closes the last handle, which on Windows sends the
-//! reset. The slot is given back only after that, or after the graceful close, so a connection's
-//! slot covers its kernel send buffer on every exit path.
+//! reset. The monitor releases its share after this or the graceful close. The last socket to
+//! close releases the slot.
 
 use crate::pace::{figures, Acks, Figures, Hold, Ledger, Pace, Watch};
-use crate::web::ConnectionPermit;
+use crate::socket::Slot;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -84,9 +84,8 @@ pub enum Ended {
 pub struct Monitor {
     socket: socket2::Socket,
     acks: Acks,
-    /// The connection's place under `max_connections`, held here alone and given back when the
-    /// monitor ends, an upgraded WebSocket's session included.
-    slot: ConnectionPermit,
+    /// The slot remains charged while this duplicate can retain the accepted socket's queue.
+    slot: Slot,
     lease: watch::Receiver<Option<Instant>>,
     let_go: oneshot::Receiver<()>,
     ledger: Arc<Ledger>,
@@ -118,7 +117,7 @@ impl Monitor {
     pub fn new(
         stream: &tokio::net::TcpStream,
         acks: Acks,
-        slot: ConnectionPermit,
+        slot: Slot,
         lease: Option<Instant>,
         pace: Pace,
         watch: Option<Arc<Watch>>,
@@ -158,7 +157,7 @@ impl Monitor {
         Some(Sample { figures, queued })
     }
 
-    /// Runs until the connection is closed, then gives its slot back.
+    /// Runs until the accepted socket is closed, then releases its share of the slot.
     pub async fn run(mut self) {
         let ended = self.watch_over().await;
         debug!(peer = %self.peer, ?ended, "connection closed");
@@ -183,6 +182,7 @@ impl Monitor {
         let mut last: (Instant, u64) = (Instant::now(), 0);
         // When the FIN went out.
         let mut fin_at: Option<Instant> = None;
+        let mut fin_wait_by = None;
         // Samples on a fixed clock: a lease moved by every request, faster than a step, must not
         // put them off.
         let mut clock = tokio::time::interval_at(Instant::now() + step, step);
@@ -223,6 +223,10 @@ impl Monitor {
                 }
                 return Ended::Unmeasured;
             };
+            #[cfg(test)]
+            if let Some(watch) = &self.watch {
+                watch.sampled(s.figures.acknowledged, s.queued);
+            }
             // Every sample moves the count's starting point, so no path that skips the floor below
             // leaves it behind. The highest count seen, so a dip in Windows' figure is not counted
             // twice.
@@ -247,9 +251,8 @@ impl Monitor {
                 }
                 continue;
             }
-            // The FIN waits too once the stream is let go: it goes out when the window is open.
-            let shut = s.figures.window == Some(0);
-            if s.queued > 0 || (gone && shut) {
+            if s.queued > 0 {
+                fin_wait_by = None;
                 let taken = s.figures.acknowledged.saturating_sub(from);
                 if !credit.waited(taken, now.saturating_duration_since(then)) {
                     debug!(
@@ -262,8 +265,16 @@ impl Monitor {
                 }
                 continue;
             }
-            credit.reset();
+            credit.forgive_deficit();
             if gone {
+                // With no data queued, the FIN has its own deadline to wait for an open window.
+                if s.figures.window == Some(0) {
+                    let by = *fin_wait_by.get_or_insert_with(|| now + credit.wait_remaining());
+                    if now >= by {
+                        return self.abort(Ended::Floor, gone).await;
+                    }
+                    continue;
+                }
                 // Drained: the FIN, which the client must acknowledge within a window.
                 let _ = self.socket.shutdown(std::net::Shutdown::Write);
                 fin_at = Some(now);
@@ -331,9 +342,18 @@ impl Credit {
         self.scaled >= -self.floor
     }
 
-    /// A sample found the queue empty.
-    fn reset(&mut self) {
-        self.scaled = 0;
+    /// No bytes are waiting. Clear what was owed and carry what was taken ahead.
+    fn forgive_deficit(&mut self) {
+        self.scaled = self.scaled.max(0);
+    }
+
+    /// With no more acknowledgements, how long the carried credit and one floor last.
+    fn wait_remaining(&self) -> Duration {
+        let ns = self
+            .scaled
+            .saturating_add(self.floor)
+            .checked_div(self.floor_bytes);
+        Duration::from_nanos(ns.and_then(|n| u64::try_from(n).ok()).unwrap_or(u64::MAX))
     }
 
     /// The credit in whole bytes, for the log.
@@ -380,17 +400,29 @@ mod tests {
 
     /// What a client takes ahead is carried up to the cap and no further: after 10 MiB at once, a
     /// client that stops is a floor behind 90 s later, (128 KiB + 16 KiB) / 1,638.4 B/s. A sample
-    /// with the queue empty starts the count again from zero.
+    /// with the queue empty keeps that credit and forgives any deficit.
     #[test]
-    fn the_credit_carries_at_most_the_cap_and_an_empty_queue_clears_it() {
+    fn the_credit_carries_at_most_the_cap_and_an_empty_queue_forgives_a_deficit() {
         let mut credit = Credit::new(Pace::STANDARD);
         assert!(credit.waited(10 * 1024 * 1024, Duration::ZERO));
+        credit.forgive_deficit();
         assert_eq!(credit.bytes(), 128 * 1024);
         assert!(credit.waited(0, Duration::from_secs(90)));
         assert_eq!(credit.bytes(), -16 * 1024);
         assert!(!credit.waited(0, Duration::from_nanos(1)));
-        credit.reset();
+        credit.forgive_deficit();
         assert_eq!(credit.bytes(), 0);
         assert!(credit.waited(0, Pace::STANDARD.window));
+    }
+
+    #[test]
+    fn a_window_acknowledged_before_an_empty_sample_covers_the_next_gap() {
+        let mut credit = Credit::new(Pace::STANDARD);
+        assert!(credit.waited(72 * 1024, Duration::ZERO));
+        credit.forgive_deficit();
+        for sample in 1..=41 {
+            assert!(credit.waited(0, MONITOR_STEP), "cut at sample {sample}");
+        }
+        assert_eq!(credit.bytes(), 56_934);
     }
 }

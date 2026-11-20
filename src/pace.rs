@@ -3,9 +3,8 @@
 //! On an accepted connection the judge is its monitor (`crate::monitor`), which reads the kernel's
 //! figures for the socket every `MONITOR_STEP` for the connection's whole life. `Paced`, built with
 //! `Paced::monitored`, sits on the accepted stream below TLS and hyper as the in-path part: it
-//! hands the socket at most `WRITE_CHUNK_BYTES` at a time, counts what the kernel accepted, leaves
-//! the close to the monitor, and lets the monitor know when the stream is let go, whatever ends
-//! the task holding it.
+//! counts what the kernel accepted and lets the monitor know when the stream is let go. The raw
+//! `crate::socket::Socket` bounds each write and leaves the close to the monitor.
 //!
 //! On the relay's connection to the RDP server, which has no monitor, `Paced::new` holds writes to
 //! the floor itself: while a write waits on a full socket, a timer wakes the task that owns it, and
@@ -32,8 +31,8 @@ use tokio::time::{Instant, Sleep};
 
 /// The floor rate, 16 KiB per `WRITE_WINDOW` (10 s): about 13 kbit/s, under which neither a page
 /// nor a desktop is usable. While bytes are queued for a client, it is cut within one
-/// `MONITOR_STEP` of falling 16 KiB behind the floor rate. The count runs from when its bytes began
-/// to queue, with at most `FLOOR_CREDIT_WINDOWS` windows' floors (128 KiB) acknowledged ahead
+/// `MONITOR_STEP` of falling 16 KiB behind the floor rate. The count runs while its bytes are
+/// queued, with at most `FLOOR_CREDIT_WINDOWS` windows' floors (128 KiB) acknowledged ahead
 /// carried, so a client whose acknowledgements keep up with the floor rate, counted the same way, is
 /// never cut, and one that stops taking bytes is released within (what it acknowledged ahead, at
 /// most 128 KiB, + 16 KiB) / the floor rate, about 90 s at most. The relay's leg to the RDP server,
@@ -45,10 +44,6 @@ pub const WRITE_WINDOW: Duration = Duration::from_secs(10);
 pub const FLOOR_CREDIT_WINDOWS: usize = 8;
 /// How long a close may take once it has begun: a TLS close_notify and the FIN.
 pub const TEARDOWN_DEADLINE: Duration = Duration::from_secs(10);
-/// The most handed to the socket in one write. Windows takes a whole send into the kernel whenever
-/// its buffer has any room, so a 4.6 MB answer written at once would sit there unmeasured.
-pub const WRITE_CHUNK_BYTES: usize = 16 * 1024;
-
 /// The floor, its window and the close's deadline.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Pace {
@@ -125,14 +120,14 @@ pub trait Delivered {
 }
 
 /// The relay's leg to the RDP server, whose count was enabled when it connected (`Acks::enable`).
-impl Delivered for tokio::net::TcpStream {
+impl Delivered for crate::socket::Socket {
     fn delivered(&self) -> Option<u64> {
-        let acks = Acks::of(self).ok()?;
-        figures(&socket2::SockRef::from(self), &acks).map(|f| f.acknowledged)
+        let acks = Acks::of(self.raw()).ok()?;
+        figures(&socket2::SockRef::from(self.raw()), &acks).map(|f| f.acknowledged)
     }
 
     fn abort(&self) {
-        abort(self);
+        abort(self.raw());
     }
 }
 
@@ -300,15 +295,13 @@ pub fn figures(socket: &socket2::Socket, acks: &Acks) -> Option<Figures> {
     if rc != 0 || (len as usize) < needed {
         return None;
     }
-    // SIOCOUTQ: what was written and is not yet acknowledged, sent or not.
-    let mut queued: libc::c_int = 0;
-    // SAFETY: the ioctl writes one int through the pointer it is given.
-    let q = unsafe { libc::ioctl(fd, libc::TIOCOUTQ, std::ptr::from_mut(&mut queued)) };
     let has_window = len as usize >= std::mem::offset_of!(libc::tcp_info, tcpi_snd_wnd) + 4;
     // The kernel's states: 5 FIN_WAIT2, 6 TIME_WAIT, 7 CLOSE.
     Some(Figures {
         acknowledged: acks.reading(info.tcpi_bytes_acked),
-        queued: (q == 0).then(|| u64::try_from(queued).unwrap_or(0)),
+        queued: crate::socket::queued_bytes(socket)
+            .ok()
+            .map(|bytes| bytes as u64),
         window: has_window.then_some(u64::from(info.tcpi_snd_wnd)),
         closed: info.tcpi_state == 7,
         fin_acked: matches!(info.tcpi_state, 5..=7),
@@ -603,6 +596,8 @@ pub struct Watch {
     ended: AtomicUsize,
     slots: OnceLock<(Arc<tokio::sync::Semaphore>, usize)>,
     changed: tokio::sync::Notify,
+    #[cfg(test)]
+    last_sample: std::sync::Mutex<(u64, u64)>,
 }
 
 impl Watch {
@@ -630,6 +625,15 @@ impl Watch {
 
 #[cfg(test)]
 impl Watch {
+    pub fn sampled(&self, acknowledged: u64, queued: u64) {
+        *self.last_sample.lock().unwrap() = (acknowledged, queued);
+        self.changed.notify_waiters();
+    }
+
+    pub fn last_sample(&self) -> (u64, u64) {
+        *self.last_sample.lock().unwrap()
+    }
+
     pub fn stalled(&self) -> usize {
         self.stalled.load(Ordering::SeqCst)
     }
@@ -638,7 +642,7 @@ impl Watch {
         self.cut.load(Ordering::SeqCst)
     }
 
-    /// Connections whose monitor has ended, their slot given back.
+    /// Accepted sockets whose monitor has ended.
     pub fn ended(&self) -> usize {
         self.ended.load(Ordering::SeqCst)
     }
@@ -667,7 +671,7 @@ impl Watch {
     }
 }
 
-/// A stream whose writes are chunked and timed while they wait, held to a floor where no monitor
+/// A stream whose writes are timed while they wait, held to a floor where no monitor
 /// is, and whose close has a deadline.
 pub struct Paced<S> {
     io: S,
@@ -675,7 +679,7 @@ pub struct Paced<S> {
     /// Dropped after `io`, so the monitor hears of it once the stream is let go.
     _hold: Option<Hold>,
     pace: Pace,
-    /// Below TLS: writes are chunked and a wait is counted.
+    /// Below TLS: bytes written and waiting time are counted.
     below_tls: bool,
     /// Held to the floor here, where no monitor judges the connection.
     floor: bool,
@@ -705,7 +709,7 @@ impl<S: Delivered> Paced<S> {
         p
     }
 
-    /// An accepted TCP stream, which its monitor judges and closes: writes chunked and counted in
+    /// An accepted TCP stream, which its monitor judges and closes: writes counted in
     /// `ledger`, a wait counted for tests, and `hold` dropped with the stream.
     pub fn monitored(
         io: S,
@@ -897,10 +901,10 @@ impl<S> Drop for Paced<S> {
 }
 
 #[cfg(all(test, any(target_os = "linux", windows)))]
-impl Paced<tokio::net::TcpStream> {
+impl Paced<crate::socket::Socket> {
     pub fn send_buffer_and_queue(&self) -> (usize, u64) {
-        let socket = socket2::SockRef::from(&self.io);
-        let acks = Acks::of(&self.io).unwrap();
+        let socket = socket2::SockRef::from(self.io.raw());
+        let acks = Acks::of(self.io.raw()).unwrap();
         let sample = figures(&socket, &acks).expect("the server's acknowledgement count");
         let queued = sample
             .queued
@@ -929,10 +933,6 @@ impl<S: AsyncWrite + Delivered + Unpin> AsyncWrite for Paced<S> {
         if let Some(e) = this.past_close() {
             return Poll::Ready(Err(e));
         }
-        let buf = match this.below_tls {
-            true => &buf[..buf.len().min(WRITE_CHUNK_BYTES)],
-            false => buf,
-        };
         let polled = Pin::new(&mut this.io).poll_write(cx, buf);
         this.paced(cx, polled, |n| *n)
     }
@@ -946,23 +946,7 @@ impl<S: AsyncWrite + Delivered + Unpin> AsyncWrite for Paced<S> {
         if let Some(e) = this.past_close() {
             return Poll::Ready(Err(e));
         }
-        if !this.below_tls {
-            let polled = Pin::new(&mut this.io).poll_write_vectored(cx, bufs);
-            return this.paced(cx, polled, |n| *n);
-        }
-        // The leading slices, the last one cut, up to one chunk.
-        let mut chunk = [io::IoSlice::new(&[]); 64];
-        let (mut used, mut room) = (0, WRITE_CHUNK_BYTES);
-        for b in bufs.iter().take(chunk.len()) {
-            if room == 0 {
-                break;
-            }
-            let take = b.len().min(room);
-            chunk[used] = io::IoSlice::new(&b[..take]);
-            used += 1;
-            room -= take;
-        }
-        let polled = Pin::new(&mut this.io).poll_write_vectored(cx, &chunk[..used]);
+        let polled = Pin::new(&mut this.io).poll_write_vectored(cx, bufs);
         this.paced(cx, polled, |n| *n)
     }
 

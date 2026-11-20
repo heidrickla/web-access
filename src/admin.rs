@@ -5,6 +5,7 @@ use crate::app::{META_FREEZE_PENDING, META_FROZEN};
 use crate::directory::normalize_username;
 use crate::migrate;
 use crate::settings::{self, Settings};
+use crate::socket::Slot;
 use crate::store::{ImportRow, ServerSpec, User};
 use crate::vault::Vault;
 use crate::wake::Wake;
@@ -117,6 +118,7 @@ fn same_generation(app: &Shared, generation: u64) -> ApiResult<()> {
 async fn add_user(
     State(app): State<Shared>,
     AdminToken(token): AdminToken,
+    slot: Slot,
     Json(req): Json<NewUser>,
 ) -> ApiResult<Json<Value>> {
     let username = normalize_username(&req.username)
@@ -138,7 +140,7 @@ async fn add_user(
     let mut display_name = None;
     if let (Some(directory), Some(pw)) = (app.lookup_directory(), password) {
         match directory
-            .lookup_many(&pw, std::slice::from_ref(&username))
+            .lookup_many(&slot, &pw, std::slice::from_ref(&username))
             .await
         {
             Ok(found) => match found.into_iter().next().and_then(|(_, a)| a) {
@@ -1190,6 +1192,7 @@ struct PasswordForm {
 async fn set_directory_password(
     State(app): State<Shared>,
     AdminToken(token): AdminToken,
+    slot: Slot,
     Json(req): Json<PasswordForm>,
 ) -> ApiResult<Json<Value>> {
     let (Some(account), Some(directory)) = (app.cfg.service_account(), app.lookup_directory())
@@ -1212,7 +1215,7 @@ async fn set_directory_password(
     };
     // Checked before it is kept: a wrong password would silently disable every lookup.
     let probe = normalize_username(account).unwrap_or_default();
-    let verified = match directory.lookup_many(&req.password, &[probe]).await {
+    let verified = match directory.lookup_many(&slot, &req.password, &[probe]).await {
         Ok(_) => true,
         Err(crate::directory::DirError::Config(m)) => return Err(ApiError::bad_request(m)),
         Err(e) => {

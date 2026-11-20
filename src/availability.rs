@@ -409,6 +409,105 @@ async fn a_reader_above_the_floor_with_a_large_receive_buffer_keeps_its_connecti
     .await;
 }
 
+#[cfg(any(target_os = "linux", windows))]
+#[tokio::test]
+async fn a_pipelined_reader_at_one_and_a_quarter_times_the_floor_keeps_its_lease() {
+    use axum::routing::get as route;
+    use tokio::sync::Notify;
+
+    const FLOOR: Pace = Pace {
+        window: Duration::from_secs(1),
+        ..Pace::STANDARD
+    };
+    const UNTIL: Duration = Duration::from_secs(17);
+
+    watchdog(async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let watch = Arc::new(Watch::default());
+        let first_len = Arc::new(AtomicUsize::new(0));
+        let continue_pipeline = Arc::new(Notify::new());
+        let router = axum::Router::new()
+            .route("/calibrate", route(|| async { vec![7_u8; 768 * 1024] }))
+            .route("/first", route({
+                let first_len = first_len.clone();
+                move || async move { vec![7_u8; first_len.load(Ordering::SeqCst)] }
+            }))
+            .route("/next", route({
+                let continue_pipeline = continue_pipeline.clone();
+                move || async move {
+                    continue_pipeline.notified().await;
+                    vec![7_u8; 768 * 1024]
+                }
+            }));
+        tokio::spawn(accept_loop(listener, None, router, Limits {
+            pace: FLOOR,
+            head: WATCHDOG,
+            anonymous_lease: UNTIL,
+            watch: Some(watch.clone()),
+            ..Limits::new(1)
+        }, std::future::pending()));
+
+        // Measure the unread loopback window. Consume one window in a read, so the rest of the
+        // first response drains into the receive buffer and nearly fills it again.
+        let mut cal = tcp(addr, Some(64 * 1024)).await.unwrap();
+        cal.write_all(get("/calibrate", false).as_bytes()).await.unwrap();
+        assert!(watch.until(Duration::from_secs(2), |w| w.last_sample().1 > 0).await);
+        tokio::time::sleep(MONITOR_STEP * 2).await;
+        let (capacity, _) = watch.last_sample();
+        assert!(capacity > 32 * 1024, "calibration window {capacity}");
+        let batch = capacity as usize;
+        let every = Duration::from_secs_f64(batch as f64 / (FLOOR.floor_bytes as f64 * 1.25));
+        first_len.store(2 * batch - 32 * 1024, Ordering::SeqCst);
+        crate::socket::abortive_close(&cal).unwrap();
+        drop(cal);
+        assert!(watch.until(Duration::from_secs(3), |w| w.slots() == Some((1, 1))).await);
+
+        watch.sampled(0, 0);
+
+        let mut reader = tcp(addr, Some(64 * 1024)).await.unwrap();
+        let started = Instant::now();
+        let requests = get("/first", false) + &get("/next", false);
+        reader.write_all(requests.as_bytes()).await.unwrap();
+        let pipeline = async {
+            assert!(watch.until(Duration::from_secs(2), |w| w.last_sample().1 > 0).await);
+            assert!(watch.until(every + MONITOR_STEP * 4, |w| {
+                let (acknowledged, queued) = w.last_sample();
+                queued == 0 && acknowledged >= first_len.load(Ordering::SeqCst) as u64
+            }).await, "the first response never drained: {:?}", watch.last_sample());
+            let (acknowledged, _) = watch.last_sample();
+            println!("first response drained at {:?} after {acknowledged} ACKed (receive window {capacity})", started.elapsed());
+            continue_pipeline.notify_one();
+            assert!(watch.until(Duration::from_secs(2), |w| w.last_sample().1 > 0).await);
+        };
+        let paced = async {
+            assert!(watch.until(Duration::from_secs(2), |w| w.last_sample().1 > 0).await);
+            let mut reads = tokio::time::interval(every);
+            let mut buf = vec![0; batch];
+            let mut batches = 0;
+            loop {
+                reads.tick().await;
+                if reader.read_exact(&mut buf).await.is_err() {
+                    return batches;
+                }
+                batches += 1;
+            }
+        };
+        let lease = async {
+            assert!(watch.until(UNTIL + SLACK, |w| w.ended() >= 2).await);
+            let elapsed = started.elapsed();
+            println!("paced reader released after {elapsed:?}, cuts {}, last ACK/queue {:?}", watch.cut(), watch.last_sample());
+            assert!(elapsed >= UNTIL - MONITOR_STEP, "reader lost its lease early at {elapsed:?}");
+            assert_eq!(watch.cut(), 0);
+            let extra = if cfg!(windows) { crate::socket::WRITE_CHUNK_BYTES } else { 0 };
+            let cap = crate::socket::SOCKET_SEND_BUFFER_BYTES + extra;
+            assert!(watch.last_sample().1 <= cap as u64, "queued bytes exceeded {cap}");
+        };
+        let (_, batches, ()) = tokio::join!(pipeline, paced, lease);
+        assert!(batches >= 2, "only {batches} paced reads completed");
+    }).await;
+}
+
 /// A client that takes a burst before its queue is first sampled, then stops reading. The count
 /// runs from the last sample that found the queue empty, so the burst is carried, up to the cap:
 /// it takes more than the cap here, so it is released at the credit bound, (cap + floor) / the
@@ -535,7 +634,7 @@ async fn a_reader_at_twice_the_standard_floor_keeps_its_connection() {
 async fn tls_pair(
     pace: Pace,
 ) -> (
-    Paced<tokio_rustls::server::TlsStream<Paced<TcpStream>>>,
+    Paced<tokio_rustls::server::TlsStream<Paced<crate::socket::Socket>>>,
     tokio_rustls::client::TlsStream<TcpStream>,
 ) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -546,7 +645,11 @@ async fn tls_pair(
     tune_accepted(&accepted, 8 * 1024).unwrap();
     let name = ServerName::try_from("localhost").unwrap();
     let (server, client) = tokio::join!(
-        test_acceptor().accept(Paced::new(accepted, pace, None)),
+        test_acceptor().accept(Paced::new(
+            crate::socket::Socket::new(accepted, Default::default()),
+            pace,
+            None
+        )),
         tls_connector().connect(name, raw)
     );
     (
@@ -962,13 +1065,47 @@ async fn a_relay_whose_server_reads_above_the_floor_is_kept() {
     .await;
 }
 
+/// An accepted socket and its monitor, with a controlled point for closing both handles.
+#[cfg(any(target_os = "linux", windows))]
+pub(crate) async fn browser_slot() -> (
+    Arc<tokio::sync::Semaphore>,
+    crate::socket::Slot,
+    impl std::future::Future<Output = ()>,
+) {
+    use crate::monitor::Monitor;
+    use crate::pace::Acks;
+    use crate::socket::{Slot, Socket};
+
+    let slots = Arc::new(tokio::sync::Semaphore::new(1));
+    let slot = Slot::new(Arc::clone(&slots).try_acquire_owned().unwrap());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client = TcpStream::connect(listener.local_addr().unwrap())
+        .await
+        .unwrap();
+    let (browser, peer) = listener.accept().await.unwrap();
+    let acks = Acks::enable(&browser).unwrap();
+    let (monitor, watched) =
+        Monitor::new(&browser, acks, slot.clone(), None, PACE, None, peer).unwrap();
+    let browser = Socket::new(browser, slot.clone());
+    let close_browser = async move {
+        crate::socket::abortive_close(&client).unwrap();
+        drop(client);
+        drop(browser);
+        drop(watched);
+        tokio::time::timeout(Duration::from_secs(3), monitor.run())
+            .await
+            .unwrap();
+    };
+    (slots, slot, close_browser)
+}
+
 /// Return a slot after a sample sees the writer gone with data still waiting on loopback.
 #[cfg(any(target_os = "linux", windows))]
 #[tokio::test]
 async fn a_drained_connection_returns_its_slot_within_the_published_bound() {
     use crate::monitor::Monitor;
     use crate::pace::Acks;
-    use crate::web::ConnectionPermit;
+    use crate::socket::Slot;
     use tokio::sync::Semaphore;
 
     watchdog(async {
@@ -990,11 +1127,24 @@ async fn a_drained_connection_returns_its_slot_within_the_published_bound() {
         let acks = Acks::enable(&server).unwrap();
 
         let slots = Arc::new(Semaphore::new(1));
-        let permit = ConnectionPermit::new(Arc::clone(&slots).try_acquire_owned().unwrap());
-        let (monitor, watched) =
-            Monitor::new(&server, acks, permit, None, Pace::STANDARD, None, peer).unwrap();
-        let mut server =
-            Paced::monitored(server, Pace::STANDARD, None, watched.ledger, watched.hold);
+        let permit = Slot::new(Arc::clone(&slots).try_acquire_owned().unwrap());
+        let (monitor, watched) = Monitor::new(
+            &server,
+            acks,
+            permit.clone(),
+            None,
+            Pace::STANDARD,
+            None,
+            peer,
+        )
+        .unwrap();
+        let mut server = Paced::monitored(
+            crate::socket::Socket::new(server, permit),
+            Pace::STANDARD,
+            None,
+            watched.ledger,
+            watched.hold,
+        );
         let payload = vec![7; 32 * 1024];
         server.write_all(&payload).await.unwrap();
         assert!(server.send_buffer_and_queue().1 > 0);
@@ -2021,7 +2171,7 @@ async fn lossy_link_measurement() {
     let (monitor, watched) = Monitor::new(
         &stream,
         crate::pace::Acks::enable(&stream).unwrap(),
-        crate::web::ConnectionPermit::default(),
+        crate::socket::Slot::default(),
         None,
         Pace::STANDARD,
         Some(Arc::clone(&watch)),
@@ -2030,7 +2180,7 @@ async fn lossy_link_measurement() {
     .unwrap();
     let (ledger, holders) = (Arc::clone(&watched.ledger), watched.holders.clone());
     let mut paced = Paced::monitored(
-        stream,
+        crate::socket::Socket::new(stream, Default::default()),
         Pace::STANDARD,
         Some(Arc::clone(&watch)),
         Arc::clone(&ledger),

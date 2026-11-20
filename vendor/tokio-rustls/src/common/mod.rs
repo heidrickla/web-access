@@ -97,14 +97,16 @@ where
         Pin::new(self)
     }
 
-    pub(crate) fn read_io(&mut self, cx: &mut Context) -> Poll<io::Result<usize>> {
+    pub(crate) fn read_tls_io(&mut self, cx: &mut Context) -> Poll<io::Result<usize>> {
         let mut reader = SyncReadAdapter { io: self.io, cx };
+        match self.session.read_tls(&mut reader) {
+            Err(ref err) if err.kind() == io::ErrorKind::WouldBlock => Poll::Pending,
+            result => Poll::Ready(result),
+        }
+    }
 
-        let n = match self.session.read_tls(&mut reader) {
-            Ok(n) => n,
-            Err(ref err) if err.kind() == io::ErrorKind::WouldBlock => return Poll::Pending,
-            Err(err) => return Poll::Ready(Err(err)),
-        };
+    pub(crate) fn read_io(&mut self, cx: &mut Context) -> Poll<io::Result<usize>> {
+        let n = std::task::ready!(self.read_tls_io(cx))?;
 
         self.session.process_new_packets().map_err(|err| {
             // In case we have an alert to send describing this error,

@@ -14,6 +14,7 @@ use crate::config::{Tls, VerifyMode};
 use crate::pace::{Paced, Pacing};
 use crate::policy::{resolve, Denied, PolicyError};
 use crate::resolve::resolve_one;
+use crate::socket::{Slot, Socket};
 use crate::store::{now, Server, User};
 
 use futures_util::{SinkExt, StreamExt};
@@ -25,6 +26,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+#[cfg(test)]
 use tokio::net::TcpStream;
 use tokio::sync::oneshot;
 use tokio::time::timeout;
@@ -101,6 +103,7 @@ impl Refusal {
 
 /// One RDP session for a signed-in user.
 pub struct Session<'a> {
+    pub slot: Slot,
     pub app: &'a App,
     pub user: &'a User,
     /// The sign-in session the WebSocket was opened under, re-checked at admission.
@@ -556,16 +559,15 @@ impl Session<'_> {
                 SessionError::Timeout(what),
             ))
         };
-        let tcp = match timeout(SERVER_CONNECT, crate::socket::connect(addr)).await {
+        let tcp = match timeout(SERVER_CONNECT, self.slot.connect(addr)).await {
             Ok(Ok(tcp)) => tcp,
             Ok(Err(e)) => return Err(Box::new((wsa_error(&e), e.into()))),
             Err(_) => return Err(timed_out("connecting to the server")),
         };
-        crate::socket::abortive_close(&tcp).map_err(|e| Box::new((wsa_error(&e), e.into())))?;
-        crate::socket::tune_tcp(&tcp);
+        crate::socket::tune_tcp(tcp.raw());
         // The leg's count of acknowledged bytes, on before its first byte; a host that refuses it
         // ends the session rather than guard the leg on another figure.
-        if let Err(e) = crate::pace::Acks::enable(&tcp) {
+        if let Err(e) = crate::pace::Acks::enable(tcp.raw()) {
             warn!(%addr, error = %e, "acknowledged bytes cannot be counted on the server's connection; refused");
             return Err(Box::new((RDCleanPathPdu::new_general_error(), e.into())));
         }
@@ -639,7 +641,7 @@ impl Session<'_> {
     }
 }
 
-type ServerTls = tokio_rustls::client::TlsStream<Paced<TcpStream>>;
+type ServerTls = tokio_rustls::client::TlsStream<Paced<Socket>>;
 
 /// The security protocol the server's X.224 Connection Confirm selected.
 fn selected_protocol(confirm: &[u8]) -> Option<SecurityProtocol> {
@@ -1076,6 +1078,7 @@ mod tests {
             let (to_server, server) = tokio::io::duplex(1 << 20);
             let scan = crate::scan::ScanService::for_test(Arc::new(ByName));
             let session = Session {
+                slot: Slot::default(),
                 app: &app,
                 user: &user,
                 token_hash: &hash,
@@ -1194,6 +1197,7 @@ mod tests {
         let hash = hash_of(&cookie);
         let (live_id, _ended) = app.live.register(uid, hash.clone(), 0);
         let session = Session {
+            slot: Slot::default(),
             app: &app,
             user: &user,
             token_hash: &hash,
@@ -1219,6 +1223,7 @@ mod tests {
         let hash = hash_of(&cookie);
         let (live_id, _ended) = app.live.register(uid, hash.clone(), 0);
         let session = Session {
+            slot: Slot::default(),
             app: &app,
             user: &user,
             token_hash: &hash,
@@ -1247,6 +1252,7 @@ mod tests {
         let hash = hash_of(&cookie);
         let (live_id, _ended) = app.live.register(uid, hash.clone(), 0);
         let session = Session {
+            slot: Slot::default(),
             app: &app,
             user: &user,
             token_hash: &hash,
@@ -1280,6 +1286,7 @@ mod tests {
         let hash = hash_of(&cookie);
         let (live_id, _ended) = app.live.register(uid, hash.clone(), app.generation());
         let session = Session {
+            slot: Slot::default(),
             app: &app,
             user: &user,
             token_hash: &hash,
@@ -1387,6 +1394,7 @@ mod tests {
         let hash = hash_of(&cookie);
         let (live_id, _ended) = app.live.register(uid, hash.clone(), app.generation());
         let session = Session {
+            slot: Slot::default(),
             app: &app,
             user: &user,
             token_hash: &hash,
@@ -1430,6 +1438,7 @@ mod tests {
         let _client = client; // held open, silent
         let (live_id, ended) = app.live.register(uid, hash.clone(), 0);
         let session = Session {
+            slot: Slot::default(),
             app: &app,
             user: &user,
             token_hash: &hash,
@@ -1486,10 +1495,55 @@ mod tests {
 
     #[cfg(any(target_os = "linux", windows))]
     #[tokio::test]
+    async fn the_slot_follows_both_rdp_teardown_orders() {
+        use crate::availability::{browser_slot, test_acceptor, CONFIRM, REQUEST};
+
+        let app = crate::web::tests::build_app([9; 32], "testhost", "", true, "");
+        let user = signed_in(&app, "jdoe").0;
+        let user = app.store.user_by_id(user).unwrap().unwrap();
+        for browser_first in [false, true] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let peer = async {
+                let (mut tcp, _) = listener.accept().await.unwrap();
+                let mut request = [0; REQUEST.len()];
+                tcp.read_exact(&mut request).await.unwrap();
+                assert_eq!(request, REQUEST);
+                tcp.write_all(&CONFIRM).await.unwrap();
+                test_acceptor().accept(tcp).await.unwrap()
+            };
+            let (permits, slot, close_browser) = browser_slot().await;
+            let session = Session {
+                slot,
+                app: &app,
+                user: &user,
+                token_hash: &[],
+                peer: addr,
+                live_id: 0,
+                pacing: Pacing::default(),
+            };
+            let (reached, _peer) = tokio::join!(session.reach(addr, &REQUEST, "localhost"), peer);
+            let (tls, _) = reached.unwrap();
+            drop(session.slot);
+            if browser_first {
+                close_browser.await;
+                assert_eq!(permits.available_permits(), 0, "the RDP TLS socket is open");
+                drop(tls);
+            } else {
+                drop(tls);
+                assert_eq!(permits.available_permits(), 0, "the browser remains open");
+                close_browser.await;
+            }
+            assert_eq!(permits.available_permits(), 1, "both sockets are closed");
+        }
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    #[tokio::test]
     async fn the_server_legs_kernel_queue_stays_within_its_send_buffer() {
         use crate::availability::{test_acceptor, CONFIRM, REQUEST};
-        use crate::pace::WRITE_CHUNK_BYTES;
         use crate::socket::SOCKET_SEND_BUFFER_BYTES;
+        use crate::socket::WRITE_CHUNK_BYTES;
 
         const WARM: usize = 8 * 1024 * 1024;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1513,6 +1567,7 @@ mod tests {
         let user = signed_in(&app, "jdoe").0;
         let user = app.store.user_by_id(user).unwrap().unwrap();
         let session = Session {
+            slot: Slot::default(),
             app: &app,
             user: &user,
             token_hash: &[],

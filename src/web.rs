@@ -11,6 +11,7 @@ use crate::migrate::MigrateError;
 use crate::policy::{self, PolicyError};
 use crate::proxy::Session;
 use crate::settings;
+use crate::socket::Slot;
 use crate::store::{now, StoreError, StoredCredential, User};
 use crate::vault::{credential_aad, Vault, VaultError};
 
@@ -37,19 +38,18 @@ pub type Shared = Arc<App>;
 #[derive(Debug, Clone, Copy)]
 pub struct Peer(pub SocketAddr);
 
-/// The connection's place under `max_connections`. Only the connection's monitor holds it, and
-/// gives it back once it has seen the socket closed with nothing queued, or has aborted it, an
-/// upgraded WebSocket's established session included.
-#[derive(Default)]
-pub struct ConnectionPermit {
-    _held: Option<tokio::sync::OwnedSemaphorePermit>,
-}
+impl<S: Send + Sync> FromRequestParts<S> for Slot {
+    type Rejection = axum::extract::rejection::ExtensionRejection;
 
-impl ConnectionPermit {
-    pub fn new(permit: tokio::sync::OwnedSemaphorePermit) -> Self {
-        Self {
-            _held: Some(permit),
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        // Router-only tests have no accepted socket and need no connection charge.
+        #[cfg(test)]
+        if parts.extensions.get::<Self>().is_none() {
+            return Ok(Self::default());
         }
+        let axum::Extension(slot) =
+            axum::Extension::<Self>::from_request_parts(parts, state).await?;
+        Ok(slot)
     }
 }
 
@@ -764,6 +764,7 @@ enum Checked {
 async fn login(
     State(app): State<Shared>,
     peer: Option<axum::Extension<Peer>>,
+    slot: Slot,
     Json(req): Json<LoginRequest>,
 ) -> ApiResult<Response> {
     app.refusals.start(&app);
@@ -793,7 +794,15 @@ async fn login(
         }
         None => {
             let client = client_key(peer.map(|p| p.0 .0));
-            check_directory(&app, &client, &req.username, &username, &req.password).await?
+            check_directory(
+                &app,
+                &slot,
+                &client,
+                &req.username,
+                &username,
+                &req.password,
+            )
+            .await?
         }
     };
 
@@ -976,6 +985,7 @@ fn guessed_wrong(result: &Result<crate::directory::Account, DirError>) -> bool {
 
 async fn check_directory(
     app: &App,
+    slot: &Slot,
     client: &str,
     typed: &str,
     username: &str,
@@ -989,7 +999,7 @@ async fn check_directory(
     if !app.address_throttle.take(client) {
         return Ok(Checked::Refused(THROTTLED_ADDRESS));
     }
-    let result = directory.authenticate(typed, password).await;
+    let result = directory.authenticate(slot, typed, password).await;
     if !guessed_wrong(&result) {
         app.address_throttle.refund(client);
     }
@@ -1415,6 +1425,7 @@ async fn forget_credential(
 async fn ws_upgrade(
     State(app): State<Shared>,
     current: CurrentUser,
+    slot: Slot,
     mut req: Request,
 ) -> ApiResult<Response> {
     let headers = req.headers();
@@ -1447,8 +1458,7 @@ async fn ws_upgrade(
         .cloned()
         .unwrap_or_default();
     let on_upgrade = hyper::upgrade::on(&mut req);
-    // The connection's place under max_connections stays with its monitor for the session's whole
-    // life: the browser leg's kernel queue is the monitor's to bound.
+    // The monitor can abort the upgraded browser leg as well as the HTTP task.
     let holders = req.extensions().get::<crate::monitor::Holders>().cloned();
 
     // Registered NOW, before anything is read from the socket, so revocation, sign-out or an import
@@ -1478,6 +1488,7 @@ async fn ws_upgrade(
         };
         let ws = WebSocketStream::from_raw_socket(TokioIo::new(upgraded), Role::Server, None).await;
         let session = Session {
+            slot,
             app: &app,
             user: &user,
             token_hash: &token_hash,
