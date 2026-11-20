@@ -5,14 +5,14 @@
 //! The packet is a layer-2 broadcast: it reaches the server only from an interface in its subnet,
 //! or through a router that forwards directed broadcasts to that subnet.
 
+use crate::socket::FlightPermit;
 use std::collections::HashMap;
 use std::fmt;
 use std::future::Future;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::net::UdpSocket;
-use tokio::sync::watch;
+use tokio::sync::{watch, Semaphore};
 use tokio::time::{sleep, timeout, timeout_at, Instant};
 
 /// A MAC address, shown as `aa:bb:cc:dd:ee:ff`.
@@ -178,33 +178,30 @@ pub struct Target {
 
 /// The server's port takes a connection. The name is resolved as the relay resolves it, to one
 /// address or none.
-async fn answers(target: &Target, plan: &Plan) -> bool {
+async fn answers(target: &Target, plan: &Plan, permit: &FlightPermit) -> bool {
     let reach = async {
         let addr = crate::resolve::resolve_one(&target.host, target.port)
             .await
             .ok()?;
-        crate::socket::connect(addr).await.ok()
+        crate::socket::Socket::connect(permit.clone(), addr)
+            .await
+            .ok()
     };
     matches!(timeout(plan.probe_timeout, reach).await, Ok(Some(_)))
 }
 
 /// Probe; if nothing answers, send the packets and probe until the server answers or the plan's
 /// wait runs out. An error when not even the first packet could be sent.
-pub async fn wake(target: &Target, plan: &Plan) -> Result<Outcome, String> {
+pub async fn wake(target: &Target, plan: &Plan, permit: FlightPermit) -> Result<Outcome, String> {
     let start = Instant::now();
-    if answers(target, plan).await {
+    if answers(target, plan, &permit).await {
         return Ok(Outcome::Awake);
     }
     let to = target.wake.destination(plan.port);
     let unsent = |e: std::io::Error| format!("the wake packet to {to} could not be sent: {e}");
-    let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))
+    let socket = crate::socket::WakeSocket::bind(permit.clone())
         .await
         .map_err(unsent)?;
-    crate::socket::limit_send_buffer(
-        &socket2::SockRef::from(&socket),
-        crate::socket::SOCKET_SEND_BUFFER_BYTES,
-    )
-    .map_err(unsent)?;
     socket.set_broadcast(true).map_err(unsent)?;
     let packet = magic_packet(&target.wake.mac);
     socket.send_to(&packet, to).await.map_err(unsent)?;
@@ -219,7 +216,7 @@ pub async fn wake(target: &Target, plan: &Plan) -> Result<Outcome, String> {
     let watch = async {
         loop {
             sleep(plan.probe_every).await;
-            if answers(target, plan).await {
+            if answers(target, plan, &permit).await {
                 return start.elapsed();
             }
         }
@@ -232,6 +229,8 @@ pub async fn wake(target: &Target, plan: &Plan) -> Result<Outcome, String> {
 }
 
 pub type WakeResult = Result<Outcome, String>;
+pub const MAX_WAKE_FLIGHTS: usize = 32;
+pub const BUSY_REASON: &str = "wake flight pool busy";
 /// A database generation and a server id: ids name rows only within one database.
 pub type FlightKey = (u64, i64);
 type Flights = Arc<Mutex<HashMap<FlightKey, watch::Receiver<Option<WakeResult>>>>>;
@@ -241,6 +240,7 @@ type Flights = Arc<Mutex<HashMap<FlightKey, watch::Receiver<Option<WakeResult>>>
 pub struct Wakes {
     plan: Plan,
     flights: Flights,
+    permits: Arc<Semaphore>,
 }
 
 /// Takes a finished, failed or abandoned flight off the table, however its task ends.
@@ -263,6 +263,7 @@ impl Wakes {
         Self {
             plan,
             flights: Arc::default(),
+            permits: Arc::new(Semaphore::new(MAX_WAKE_FLIGHTS)),
         }
     }
 
@@ -273,15 +274,21 @@ impl Wakes {
     /// Join the flight for `key`, or start `work` as it. The work runs in a task of its own, so a
     /// request that goes away ends nothing for the requests that joined it. A joiner's `work` is
     /// dropped unrun.
-    pub async fn join_or_start<F>(&self, key: FlightKey, work: F) -> WakeResult
+    pub async fn join_or_start<F, Fut>(&self, key: FlightKey, work: F) -> WakeResult
     where
-        F: Future<Output = WakeResult> + Send + 'static,
+        F: FnOnce(FlightPermit) -> Fut + Send + 'static,
+        Fut: Future<Output = WakeResult> + Send + 'static,
     {
         let mut answer = {
             let mut flights = self.flights.lock().unwrap_or_else(|p| p.into_inner());
             match flights.get(&key) {
                 Some(rx) => rx.clone(),
                 None => {
+                    let Ok(permit) = Arc::clone(&self.permits).try_acquire_owned() else {
+                        tracing::warn!(?key, reason = BUSY_REASON, "wake refused");
+                        return Err(BUSY_REASON.into());
+                    };
+                    let permit = FlightPermit::new(permit);
                     let (tx, rx) = watch::channel(None);
                     flights.insert(key, rx.clone());
                     let landing = Landing {
@@ -289,8 +296,9 @@ impl Wakes {
                         key,
                     };
                     tokio::spawn(async move {
-                        let result = work.await;
+                        let result = work(permit.clone()).await;
                         drop(landing);
+                        drop(permit);
                         let _ = tx.send(Some(result));
                     });
                     rx
@@ -402,7 +410,7 @@ mod tests {
             let (wakes, runs) = (Arc::clone(&wakes), Arc::clone(&runs));
             tokio::spawn(async move {
                 wakes
-                    .join_or_start((0, 1), async move {
+                    .join_or_start((0, 1), move |_| async move {
                         let _ = released.await;
                         work(runs).await
                     })
@@ -415,7 +423,7 @@ mod tests {
         }
         let second = {
             let (wakes, runs) = (Arc::clone(&wakes), Arc::clone(&runs));
-            tokio::spawn(async move { wakes.join_or_start((0, 1), work(runs)).await })
+            tokio::spawn(async move { wakes.join_or_start((0, 1), move |_| work(runs)).await })
         };
         tokio::task::yield_now().await;
         release.send(()).unwrap();
@@ -424,10 +432,82 @@ mod tests {
         assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert!(wakes.flights.lock().unwrap().is_empty());
         // Landed, the next request starts a wake of its own.
+        let later_runs = Arc::clone(&runs);
         assert_eq!(
-            wakes.join_or_start((0, 1), work(Arc::clone(&runs))).await,
+            wakes.join_or_start((0, 1), move |_| work(later_runs)).await,
             Ok(Outcome::Awake)
         );
         assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn thirty_two_abandoned_flights_keep_the_pool_and_refuse_a_distinct_wake() {
+        let sink = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let plan = Plan {
+            probe_timeout: Duration::from_millis(30),
+            probe_every: Duration::from_millis(30),
+            give_up: Duration::from_secs(2),
+            packets: 1,
+            packet_every: Duration::from_millis(30),
+            port: sink.local_addr().unwrap().port(),
+        };
+        let wakes = Arc::new(Wakes::new(plan));
+        let target = Target {
+            host: "127.0.0.1".into(),
+            port: 1,
+            wake: Wake::parse("02:00:5e:10:20:30", "127.0.0.1")
+                .unwrap()
+                .unwrap(),
+        };
+        let mut requesters = Vec::new();
+        for id in 0..MAX_WAKE_FLIGHTS {
+            let (wakes, target) = (Arc::clone(&wakes), target.clone());
+            requesters.push(tokio::spawn(async move {
+                wakes
+                    .join_or_start((1, id as i64), move |permit| async move {
+                        wake(&target, &plan, permit).await
+                    })
+                    .await
+            }));
+        }
+        let mut packet = [0; 128];
+        for _ in 0..MAX_WAKE_FLIGHTS {
+            tokio::time::timeout(Duration::from_secs(2), sink.recv(&mut packet))
+                .await
+                .unwrap()
+                .unwrap();
+        }
+        for requester in requesters {
+            requester.abort();
+        }
+        assert_eq!(wakes.flights.lock().unwrap().len(), MAX_WAKE_FLIGHTS);
+        assert_eq!(wakes.permits.available_permits(), 0);
+        let started = std::time::Instant::now();
+        let refused = wakes
+            .join_or_start((1, 33), move |permit| async move {
+                wake(&target, &plan, permit).await
+            })
+            .await;
+        assert_eq!(refused, Err(BUSY_REASON.into()));
+        assert!(started.elapsed() < Duration::from_millis(100));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), sink.recv(&mut packet))
+                .await
+                .is_err(),
+            "a refused flight opened a socket"
+        );
+        let joined = wakes
+            .join_or_start((1, 0), |_| async { panic!("a joiner started work") })
+            .await;
+        assert_eq!(joined, Ok(Outcome::NoAnswer(plan.give_up)));
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while !wakes.flights.lock().unwrap().is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("flights remained after their timeouts");
+        assert!(wakes.flights.lock().unwrap().is_empty());
+        assert_eq!(wakes.permits.available_permits(), MAX_WAKE_FLIGHTS);
     }
 }

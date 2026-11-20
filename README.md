@@ -124,7 +124,9 @@ From an elevated prompt in `C:\Program Files\web-access`, with `<config>` usuall
 | `web-access-proxy.exe reset-credentials <config>` | start a credential store nothing can open over |
 | `web-access-proxy.exe local-account <config> <name> [--admin]` | create a local account, or reset its password |
 
-The Windows service runs `web-access-proxy.exe --service <config>`, as `NT AUTHORITY\LocalService`. The proxy counts what each client has acknowledged through the connection's extended TCP statistics, which Windows lets that account and an elevated process turn on; run from a console, it needs an elevated prompt. At start it checks the count over a loopback connection to itself. The five-second deadline includes setup, transfer and readback.
+The Windows service runs `web-access-proxy.exe --service <config>`, as `NT AUTHORITY\LocalService`. The proxy counts what each client has acknowledged through the connection's extended TCP statistics, which Windows lets that account and an elevated process turn on; run from a console, it needs an elevated prompt. At start it checks the count over a loopback connection to itself. The five-second deadline includes setup, transfer and exact-count readback, with the synchronous socket checks on a blocking worker.
+
+The write floor is 16 KiB acknowledged per 10 seconds while bytes wait for a client. From when Q bytes begin to queue, the queue drains or the connection is cut within (Q + 128 KiB + 16 KiB) / the floor rate plus two 250 ms monitor steps: 250.5 s for a full Linux queue and 260.5 s on Windows. The anonymous connection lease can end it sooner. At most 32 distinct Wake-on-LAN flights run at once; requests for a flight already running join it, and a new distinct wake gets a busy response when all 32 places are taken.
 
 ## Local accounts
 
@@ -144,7 +146,7 @@ With `allow_local_accounts = true`, the `[directory]` section may be left out en
 | `admins` | accounts that are always administrators |
 | `data_dir` | database location; defaults to the directory holding the config |
 | `allow_local_accounts` | let local accounts sign in; default false |
-| `max_connections` | connections served at once, 1 to 4096, default 1024; an RDP session's connection counts for the session's whole life. On Linux the process needs 4 x `max_connections` + 64 file descriptors: it raises its soft limit to the hard one, and refuses to start, naming the setting, when that is not enough (`LimitNOFILE=` in a systemd unit) |
+| `max_connections` | connections served at once, 1 to 4096, default 1024; an RDP session's connection counts for the session's whole life. The application-owned socket bound is 4 x `max_connections` + 64 + 2 x 32, or 4,224 at the default. On Linux the process raises its soft descriptor limit to the hard one and refuses to start, naming the setting, when that is not enough (`LimitNOFILE=` in a systemd unit) |
 | `audit_days` | days the activity log keeps an entry, 1 to 1830, default 400 |
 | `[https]` | `cert` (PEM, the server certificate first, then its chain) and `key` (PEM, unencrypted) |
 | `[tls]` | how RDP servers' certificates are checked: `verify = "ca"` with `ca_bundle`, or `"insecure"`. No default |

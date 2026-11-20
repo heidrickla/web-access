@@ -646,7 +646,7 @@ async fn tls_pair(
     let name = ServerName::try_from("localhost").unwrap();
     let (server, client) = tokio::join!(
         test_acceptor().accept(Paced::new(
-            crate::socket::Socket::new(accepted, Default::default()),
+            crate::socket::Socket::new(accepted, crate::socket::Slot::default()),
             pace,
             None
         )),
@@ -2180,7 +2180,7 @@ async fn lossy_link_measurement() {
     .unwrap();
     let (ledger, holders) = (Arc::clone(&watched.ledger), watched.holders.clone());
     let mut paced = Paced::monitored(
-        crate::socket::Socket::new(stream, Default::default()),
+        crate::socket::Socket::new(stream, crate::socket::Slot::default()),
         Pace::STANDARD,
         Some(Arc::clone(&watch)),
         Arc::clone(&ledger),
@@ -2314,7 +2314,7 @@ fn scratch_config(max_connections: usize) -> String {
     path.to_string_lossy().into_owned()
 }
 
-/// Under a hard limit of 512 descriptors, `max_connections = 1024` (4,160 needed) is refused with
+/// Under a hard limit of 512 descriptors, `max_connections = 1024` (4,224 needed) is refused with
 /// the setting named, and 64 (320 needed) starts. Each runs in a child of this test binary, since a
 /// lowered hard limit cannot be raised again.
 #[cfg(unix)]
@@ -2350,7 +2350,7 @@ fn a_descriptor_limit_below_what_max_connections_needs_refuses_to_start() {
         if refused {
             assert!(line.starts_with("CHILD refused"), "{line}");
             assert!(line.contains("max_connections = 1024"), "{line}");
-            assert!(line.contains("4160"), "{line}");
+            assert!(line.contains("4224"), "{line}");
         } else {
             assert_eq!(line, "CHILD started");
         }

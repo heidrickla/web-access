@@ -13,9 +13,11 @@
 //!   floor rate times the time bytes are queued, and never more than `FLOOR_CREDIT_WINDOWS`
 //!   windows' floors (128 KiB at the standard floor). An empty queue forgives any deficit and
 //!   leaves positive credit intact. When the credit falls below `-floor_bytes`, the client
-//!   is a floor behind and the socket is aborted, within a `MONITOR_STEP`. So a client that stops
-//!   taking bytes is released within (what it acknowledged ahead, at most the cap, + `floor_bytes`)
-//!   / the floor rate, and one whose acknowledgements keep up with the rate is never cut.
+//!   is a floor behind and the socket is aborted within a `MONITOR_STEP`. From when Q bytes begin
+//!   to queue, the drain-or-cut bound is (Q + 128 KiB + 16 KiB) / the floor rate plus two
+//!   `MONITOR_STEP` intervals, 250.5 s on Linux and 260.5 s on Windows for a full queue.
+//!   Acknowledgements are credited on every sample, including the one where the queue drains;
+//!   only intervals that began queued incur floor debt.
 //! - At the lease, while no request with a live sign-in has lifted it, the socket is aborted,
 //!   whatever remains to send.
 //! - Once every holder of the stream has let it go, by returning, a hyper error, a panic or an
@@ -176,10 +178,7 @@ impl Monitor {
         let mut gone = false;
         let mut lease_open = true;
         let mut until = *self.lease.borrow_and_update();
-        let mut credit = Credit::new(self.pace);
-        // The previous sample's time and the most the client had acknowledged by then, which the
-        // next sample counts from, whichever path that sample took. At accept nothing is queued.
-        let mut last: (Instant, u64) = (Instant::now(), 0);
+        let mut credit = Credit::new(self.pace, Instant::now());
         // When the FIN went out.
         let mut fin_at: Option<Instant> = None;
         let mut fin_wait_by = None;
@@ -227,12 +226,8 @@ impl Monitor {
             if let Some(watch) = &self.watch {
                 watch.sampled(s.figures.acknowledged, s.queued);
             }
-            // Every sample moves the count's starting point, so no path that skips the floor below
-            // leaves it behind. The highest count seen, so a dip in Windows' figure is not counted
-            // twice.
             let now = Instant::now();
-            let (then, from) = last;
-            last = (now, from.max(s.figures.acknowledged));
+            let standing = credit.observe(s.figures.acknowledged, s.queued, now);
             if s.figures.closed {
                 if gone {
                     return match fin_at {
@@ -253,8 +248,7 @@ impl Monitor {
             }
             if s.queued > 0 {
                 fin_wait_by = None;
-                let taken = s.figures.acknowledged.saturating_sub(from);
-                if !credit.waited(taken, now.saturating_duration_since(then)) {
+                if standing == Standing::Behind {
                     debug!(
                         peer = %self.peer,
                         credit = credit.bytes(),
@@ -265,7 +259,6 @@ impl Monitor {
                 }
                 continue;
             }
-            credit.forgive_deficit();
             if gone {
                 // With no data queued, the FIN has its own deadline to wait for an open window.
                 if s.figures.window == Some(0) {
@@ -305,6 +298,9 @@ pub const MONITOR_STEP: Duration = Duration::from_millis(250);
 /// count `window` each, and each nanosecond of waiting owes `floor_bytes`.
 #[derive(Debug)]
 struct Credit {
+    highest_acknowledged: u64,
+    sampled_at: Instant,
+    was_queued: bool,
     scaled: i128,
     /// `FLOOR_CREDIT_WINDOWS` windows' floors.
     cap: i128,
@@ -314,12 +310,21 @@ struct Credit {
     floor_bytes: i128,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Standing {
+    Within,
+    Behind,
+}
+
 impl Credit {
-    fn new(pace: Pace) -> Self {
+    fn new(pace: Pace, now: Instant) -> Self {
         let window_ns = i128::try_from(pace.window.as_nanos()).unwrap_or(i128::MAX);
         let floor_bytes = i128::try_from(pace.floor_bytes).unwrap_or(i128::MAX);
         let cap = i128::try_from(pace.credit_cap()).unwrap_or(i128::MAX);
         Self {
+            highest_acknowledged: 0,
+            sampled_at: now,
+            was_queued: false,
             scaled: 0,
             cap: cap.saturating_mul(window_ns),
             floor: floor_bytes.saturating_mul(window_ns),
@@ -328,23 +333,34 @@ impl Credit {
         }
     }
 
-    /// A sample with bytes waiting: `taken` acknowledged in the `elapsed` since the previous one.
-    /// Whether the client is still within a floor of the floor rate.
-    fn waited(&mut self, taken: u64, elapsed: Duration) -> bool {
-        let gained = i128::from(taken).saturating_mul(self.window_ns);
-        let nanos = i128::try_from(elapsed.as_nanos()).unwrap_or(i128::MAX);
+    /// Every readable sample credits its new acknowledgements, including a draining sample.
+    /// Only time following a queued sample incurs the floor rate.
+    fn observe(&mut self, acknowledged: u64, queued: u64, now: Instant) -> Standing {
+        let gained = i128::from(acknowledged.saturating_sub(self.highest_acknowledged))
+            .saturating_mul(self.window_ns);
+        let nanos = if self.was_queued {
+            i128::try_from(now.saturating_duration_since(self.sampled_at).as_nanos())
+                .unwrap_or(i128::MAX)
+        } else {
+            0
+        };
         let owed = self.floor_bytes.saturating_mul(nanos);
         self.scaled = self
             .scaled
             .saturating_add(gained)
             .saturating_sub(owed)
             .min(self.cap);
-        self.scaled >= -self.floor
-    }
-
-    /// No bytes are waiting. Clear what was owed and carry what was taken ahead.
-    fn forgive_deficit(&mut self) {
-        self.scaled = self.scaled.max(0);
+        self.highest_acknowledged = self.highest_acknowledged.max(acknowledged);
+        self.sampled_at = now;
+        self.was_queued = queued > 0;
+        if queued == 0 {
+            self.scaled = self.scaled.max(0);
+            Standing::Within
+        } else if self.scaled < -self.floor {
+            Standing::Behind
+        } else {
+            Standing::Within
+        }
     }
 
     /// With no more acknowledgements, how long the carried credit and one floor last.
@@ -386,16 +402,78 @@ fn disconnect(socket: &socket2::Socket) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn observe_accounts_every_queue_transition_once() {
+        let start = Instant::now();
+        let mut credit = Credit::new(Pace::STANDARD, start);
+        let at = |seconds| start + Duration::from_secs(seconds);
+        assert_eq!(credit.observe(0, 1, at(5)), Standing::Within);
+        assert_eq!(credit.bytes(), 0, "the interval before queueing is free");
+        assert_eq!(credit.observe(16 * 1024, 1, at(15)), Standing::Within);
+        assert_eq!(credit.bytes(), 0);
+        assert_eq!(credit.observe(32 * 1024, 0, at(25)), Standing::Within);
+        assert_eq!(
+            credit.bytes(),
+            0,
+            "the draining ACK pays for its queued interval"
+        );
+        assert_eq!(credit.observe(32 * 1024, 1, at(26)), Standing::Within);
+        assert_eq!(credit.observe(32 * 1024, 1, at(35)), Standing::Within);
+        assert!(credit.bytes() < 0);
+        assert_eq!(credit.observe(32 * 1024, 0, at(36)), Standing::Within);
+        assert_eq!(credit.bytes(), 0, "an empty queue forgives a deficit");
+        assert_eq!(
+            credit.observe(10 * 1024 * 1024, 0, at(37)),
+            Standing::Within
+        );
+        assert_eq!(credit.bytes(), 128 * 1024, "carry is capped");
+        assert_eq!(credit.observe(1, 1, at(38)), Standing::Within);
+        assert_eq!(
+            credit.bytes(),
+            128 * 1024,
+            "a count regression adds nothing"
+        );
+        assert_eq!(credit.observe(1, 1, at(128)), Standing::Within);
+        assert_eq!(credit.bytes(), -16 * 1024);
+        assert_eq!(
+            credit.observe(1, 1, at(128) + Duration::from_nanos(1)),
+            Standing::Behind
+        );
+        assert_eq!(credit.observe(1, 0, at(129)), Standing::Within);
+        assert_eq!(credit.bytes(), 0);
+        assert_eq!(
+            credit.observe(10 * 1024 * 1024, 1, at(130)),
+            Standing::Within
+        );
+        assert_eq!(
+            credit.bytes(),
+            0,
+            "an old high count is never credited twice"
+        );
+    }
+
     /// At the standard pace a client that takes nothing for one window, in forty samples a
     /// `MONITOR_STEP` apart, owes exactly one floor and is kept; a nanosecond more and it is cut.
     #[test]
     fn a_client_exactly_a_floor_behind_is_kept_and_a_nanosecond_more_is_cut() {
-        let mut credit = Credit::new(Pace::STANDARD);
-        for _ in 0..40 {
-            assert!(credit.waited(0, MONITOR_STEP));
+        let start = Instant::now();
+        let mut credit = Credit::new(Pace::STANDARD, start);
+        assert_eq!(credit.observe(0, 1, start), Standing::Within);
+        for sample in 1..=40 {
+            assert_eq!(
+                credit.observe(0, 1, start + MONITOR_STEP * sample),
+                Standing::Within
+            );
         }
         assert_eq!(credit.bytes(), -16 * 1024);
-        assert!(!credit.waited(0, Duration::from_nanos(1)));
+        assert_eq!(
+            credit.observe(
+                0,
+                1,
+                start + Pace::STANDARD.window + Duration::from_nanos(1)
+            ),
+            Standing::Behind
+        );
     }
 
     /// What a client takes ahead is carried up to the cap and no further: after 10 MiB at once, a
@@ -403,25 +481,47 @@ mod tests {
     /// with the queue empty keeps that credit and forgives any deficit.
     #[test]
     fn the_credit_carries_at_most_the_cap_and_an_empty_queue_forgives_a_deficit() {
-        let mut credit = Credit::new(Pace::STANDARD);
-        assert!(credit.waited(10 * 1024 * 1024, Duration::ZERO));
-        credit.forgive_deficit();
+        let start = Instant::now();
+        let mut credit = Credit::new(Pace::STANDARD, start);
+        assert_eq!(credit.observe(10 * 1024 * 1024, 0, start), Standing::Within);
         assert_eq!(credit.bytes(), 128 * 1024);
-        assert!(credit.waited(0, Duration::from_secs(90)));
+        assert_eq!(credit.observe(10 * 1024 * 1024, 1, start), Standing::Within);
+        assert_eq!(
+            credit.observe(10 * 1024 * 1024, 1, start + Duration::from_secs(90)),
+            Standing::Within
+        );
         assert_eq!(credit.bytes(), -16 * 1024);
-        assert!(!credit.waited(0, Duration::from_nanos(1)));
-        credit.forgive_deficit();
+        assert_eq!(
+            credit.observe(
+                10 * 1024 * 1024,
+                1,
+                start + Duration::from_secs(90) + Duration::from_nanos(1)
+            ),
+            Standing::Behind
+        );
+        assert_eq!(
+            credit.observe(10 * 1024 * 1024, 0, start + Duration::from_secs(91)),
+            Standing::Within
+        );
         assert_eq!(credit.bytes(), 0);
-        assert!(credit.waited(0, Pace::STANDARD.window));
+        assert_eq!(
+            credit.observe(10 * 1024 * 1024, 1, start + Duration::from_secs(101)),
+            Standing::Within
+        );
     }
 
     #[test]
     fn a_window_acknowledged_before_an_empty_sample_covers_the_next_gap() {
-        let mut credit = Credit::new(Pace::STANDARD);
-        assert!(credit.waited(72 * 1024, Duration::ZERO));
-        credit.forgive_deficit();
+        let start = Instant::now();
+        let mut credit = Credit::new(Pace::STANDARD, start);
+        assert_eq!(credit.observe(72 * 1024, 0, start), Standing::Within);
+        assert_eq!(credit.observe(72 * 1024, 1, start), Standing::Within);
         for sample in 1..=41 {
-            assert!(credit.waited(0, MONITOR_STEP), "cut at sample {sample}");
+            assert_eq!(
+                credit.observe(72 * 1024, 1, start + MONITOR_STEP * sample),
+                Standing::Within,
+                "cut at sample {sample}"
+            );
         }
         assert_eq!(credit.bytes(), 56_934);
     }

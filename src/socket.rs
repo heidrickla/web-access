@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::net::{TcpListener, TcpStream, ToSocketAddrs};
+use tokio::net::{TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
 use tokio::sync::OwnedSemaphorePermit;
 
 /// The largest send buffer the kernel may report for a proxy socket.
@@ -19,22 +19,72 @@ pub const SOCKET_SEND_BUFFER_BYTES: usize = 256 * 1024;
 pub const WRITE_CHUNK_BYTES: usize = 16 * 1024;
 
 /// The charge for every socket opened by one accepted connection.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct Slot {
-    _permit: Option<Arc<OwnedSemaphorePermit>>,
+    _permit: Arc<OwnedSemaphorePermit>,
 }
 
 impl Slot {
     pub fn new(permit: OwnedSemaphorePermit) -> Self {
         Self {
-            _permit: Some(Arc::new(permit)),
+            _permit: Arc::new(permit),
         }
     }
 
     pub async fn connect(&self, addr: impl ToSocketAddrs) -> io::Result<Socket> {
-        let stream = connect(addr).await?;
-        abortive_close(&stream)?;
-        Ok(Socket::new(stream, self.clone()))
+        Socket::connect(self.clone(), addr).await
+    }
+}
+
+/// A detached wake owns one pool place until its UDP socket and TCP probe have closed.
+#[derive(Clone, Debug)]
+#[allow(dead_code)]
+pub struct FlightPermit(Arc<OwnedSemaphorePermit>);
+
+impl FlightPermit {
+    pub fn new(permit: OwnedSemaphorePermit) -> Self {
+        Self(Arc::new(permit))
+    }
+}
+
+/// Named allowance for sockets whose lifetime belongs to the service rather than a connection.
+#[derive(Clone, Copy, Debug)]
+pub struct FixedPermit;
+
+#[derive(Debug)]
+#[allow(dead_code)]
+pub enum SocketPermit {
+    Connection(Slot),
+    Flight(FlightPermit),
+    Fixed(FixedPermit),
+}
+
+impl From<Slot> for SocketPermit {
+    fn from(slot: Slot) -> Self {
+        Self::Connection(slot)
+    }
+}
+
+impl From<FlightPermit> for SocketPermit {
+    fn from(permit: FlightPermit) -> Self {
+        Self::Flight(permit)
+    }
+}
+
+impl From<FixedPermit> for SocketPermit {
+    fn from(permit: FixedPermit) -> Self {
+        Self::Fixed(permit)
+    }
+}
+
+#[cfg(test)]
+impl Default for Slot {
+    fn default() -> Self {
+        Self::new(
+            Arc::new(tokio::sync::Semaphore::new(1))
+                .try_acquire_owned()
+                .unwrap(),
+        )
     }
 }
 
@@ -43,7 +93,7 @@ impl Slot {
 pub struct Socket {
     stream: TcpStream,
     // Fields drop in order so the kernel handle closes before the charge returns.
-    _slot: Slot,
+    _permit: SocketPermit,
     #[cfg(target_os = "linux")]
     queue_retry: Option<(Pin<Box<tokio::time::Sleep>>, Duration)>,
     #[cfg(all(test, any(target_os = "linux", windows)))]
@@ -51,15 +101,26 @@ pub struct Socket {
 }
 
 impl Socket {
-    pub fn new(stream: TcpStream, slot: Slot) -> Self {
+    pub fn new(stream: TcpStream, permit: impl Into<SocketPermit>) -> Self {
         Self {
             stream,
-            _slot: slot,
+            _permit: permit.into(),
             #[cfg(target_os = "linux")]
             queue_retry: None,
             #[cfg(all(test, any(target_os = "linux", windows)))]
             write_counts: None,
         }
+    }
+
+    pub async fn connect(
+        permit: impl Into<SocketPermit>,
+        addr: impl ToSocketAddrs,
+    ) -> io::Result<Self> {
+        let permit = permit.into();
+        let stream = TcpStream::connect(addr).await?;
+        limit_send_buffer(&SockRef::from(&stream), SOCKET_SEND_BUFFER_BYTES)?;
+        abortive_close(&stream)?;
+        Ok(Self::new(stream, permit))
     }
 
     pub fn raw(&self) -> &TcpStream {
@@ -224,16 +285,65 @@ pub fn limit_send_buffer(socket: &socket2::Socket, limit: usize) -> io::Result<(
     Ok(())
 }
 
-pub async fn listen(addr: impl ToSocketAddrs) -> io::Result<TcpListener> {
-    let listener = TcpListener::bind(addr).await?;
-    limit_send_buffer(&SockRef::from(&listener), SOCKET_SEND_BUFFER_BYTES)?;
-    Ok(listener)
+pub struct Listener {
+    listener: TcpListener,
+    _permit: FixedPermit,
 }
 
-pub async fn connect(addr: impl ToSocketAddrs) -> io::Result<TcpStream> {
-    let stream = TcpStream::connect(addr).await?;
-    limit_send_buffer(&SockRef::from(&stream), SOCKET_SEND_BUFFER_BYTES)?;
-    Ok(stream)
+impl std::ops::Deref for Listener {
+    type Target = TcpListener;
+    fn deref(&self) -> &Self::Target {
+        &self.listener
+    }
+}
+
+pub trait AcceptListener {
+    fn socket(&self) -> &TcpListener;
+}
+
+impl AcceptListener for Listener {
+    fn socket(&self) -> &TcpListener {
+        &self.listener
+    }
+}
+
+#[cfg(test)]
+impl AcceptListener for TcpListener {
+    fn socket(&self) -> &TcpListener {
+        self
+    }
+}
+
+pub async fn listen(permit: FixedPermit, addr: impl ToSocketAddrs) -> io::Result<Listener> {
+    let listener = TcpListener::bind(addr).await?;
+    limit_send_buffer(&SockRef::from(&listener), SOCKET_SEND_BUFFER_BYTES)?;
+    Ok(Listener {
+        listener,
+        _permit: permit,
+    })
+}
+
+pub struct WakeSocket {
+    socket: UdpSocket,
+    _permit: FlightPermit,
+}
+
+impl std::ops::Deref for WakeSocket {
+    type Target = UdpSocket;
+    fn deref(&self) -> &Self::Target {
+        &self.socket
+    }
+}
+
+impl WakeSocket {
+    pub async fn bind(permit: FlightPermit) -> io::Result<Self> {
+        let socket = UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, 0)).await?;
+        limit_send_buffer(&SockRef::from(&socket), SOCKET_SEND_BUFFER_BYTES)?;
+        Ok(Self {
+            socket,
+            _permit: permit,
+        })
+    }
 }
 
 /// Ending an outbound session drops any payload the peer has yet to take.

@@ -5,7 +5,7 @@ use crate::app::App;
 use crate::config::Config;
 use crate::monitor::{Holders, Lease, Monitor, Watched};
 use crate::pace::{figures, Acks, EnableAcks, Ledger, Pace, Paced, Pacing, Watch};
-use crate::socket::{self, Slot, Socket, SOCKET_SEND_BUFFER_BYTES};
+use crate::socket::{self, FixedPermit, Slot, Socket, SOCKET_SEND_BUFFER_BYTES};
 use crate::store::now;
 use crate::web::{Peer, SignedIn};
 
@@ -117,7 +117,7 @@ pub async fn run(
 
     let limits = Limits::new(app.cfg.max_connections);
     let router = crate::web::router(Arc::clone(&app));
-    let listener = socket::listen(&listen)
+    let listener = socket::listen(FixedPermit, &listen)
         .await
         .map_err(|e| format!("listening on {listen}: {e}"))?;
     info!(%listen, https = acceptor.is_some(), max_connections = limits.max_connections, "listening");
@@ -207,7 +207,7 @@ impl Limits {
 pub const ACCEPT_ERROR_PAUSE: Duration = Duration::from_millis(100);
 
 pub async fn accept_loop(
-    listener: tokio::net::TcpListener,
+    listener: impl socket::AcceptListener,
     acceptor: Option<TlsAcceptor>,
     router: Router,
     limits: Limits,
@@ -230,7 +230,7 @@ pub async fn accept_loop(
                 info!("shutdown requested; no longer accepting connections");
                 return;
             }
-            accepted = listener.accept() => {
+            accepted = listener.socket().accept() => {
                 let (stream, peer) = match accepted {
                     Ok(pair) => pair,
                     Err(e) => {
@@ -437,6 +437,9 @@ pub const ACKS_CHECK_BYTES: usize = 100_000;
 
 /// The deadline for the whole start-up check, including loopback setup.
 pub const ACKS_CHECK_DEADLINE: Duration = Duration::from_secs(5);
+/// A timed-out system call retains this one blocking worker until it returns.
+static STARTUP_WORKERS: std::sync::LazyLock<Arc<tokio::sync::Semaphore>> =
+    std::sync::LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(1)));
 
 /// What the start-up check names when it fails.
 #[cfg(windows)]
@@ -453,7 +456,7 @@ const ACKS_NEEDED: &str = "the proxy counts each client's acknowledged bytes thr
 /// are written and read at the other end, and the count must read back exactly that within
 /// `ACKS_CHECK_DEADLINE`. A refusal, or any other figure, refuses to start, naming what is needed.
 pub async fn check_acks(enable: EnableAcks) -> Result<(), String> {
-    check_acks_with(enable, socket::connect).await
+    check_acks_with(enable, |addr| Socket::connect(FixedPermit, addr)).await
 }
 
 async fn check_acks_with<F>(
@@ -461,15 +464,28 @@ async fn check_acks_with<F>(
     connect: impl FnOnce(SocketAddr) -> F,
 ) -> Result<(), String>
 where
-    F: std::future::Future<Output = std::io::Result<tokio::net::TcpStream>>,
+    F: std::future::Future<Output = std::io::Result<Socket>>,
+{
+    check_acks_with_read(enable, connect, figures, ACKS_CHECK_DEADLINE).await
+}
+
+async fn check_acks_with_read<F>(
+    enable: EnableAcks,
+    connect: impl FnOnce(SocketAddr) -> F,
+    read_acks: fn(&socket2::Socket, &Acks) -> Option<crate::pace::Figures>,
+    budget: Duration,
+) -> Result<(), String>
+where
+    F: std::future::Future<Output = std::io::Result<Socket>>,
 {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let failed =
         |what: String| format!("the start-up check of acknowledged bytes: {what}; {ACKS_NEEDED}");
     let local = |e: std::io::Error| failed(format!("a loopback connection: {e}"));
-    let deadline = tokio::time::Instant::now() + ACKS_CHECK_DEADLINE;
-    let (server, acks) = tokio::time::timeout_at(deadline, async {
-        let listener = socket::listen((std::net::Ipv4Addr::LOCALHOST, 0))
+    let deadline = tokio::time::Instant::now() + budget;
+    let deadline_error = || failed(String::from("the five-second deadline expired"));
+    let checked = tokio::time::timeout_at(deadline, async {
+        let listener = socket::listen(FixedPermit, (std::net::Ipv4Addr::LOCALHOST, 0))
             .await
             .map_err(local)?;
         let addr = listener.local_addr().map_err(local)?;
@@ -477,8 +493,29 @@ where
             tokio::try_join!(connect(addr), listener.accept()).map_err(local)?;
         socket::limit_send_buffer(&socket2::SockRef::from(&server), SOCKET_SEND_BUFFER_BYTES)
             .map_err(local)?;
-        let acks = enable(&server).map_err(|e| failed(format!("{e}")))?;
-        let mut server = Socket::new(server, Slot::default());
+        let server = Socket::new(server, FixedPermit);
+        let permit =
+            tokio::time::timeout_at(deadline, Arc::clone(&STARTUP_WORKERS).acquire_owned())
+                .await
+                .map_err(|_| deadline_error())?
+                .map_err(|_| deadline_error())?;
+        if tokio::time::Instant::now() >= deadline {
+            return Err(deadline_error());
+        }
+        let mut worker = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let enabled = enable(server.raw());
+            (server, enabled)
+        });
+        let (returned, enabled) = tokio::time::timeout_at(deadline, &mut worker)
+            .await
+            .map_err(|_| deadline_error())?
+            .map_err(|e| failed(format!("acknowledgement setup worker: {e}")))?;
+        if tokio::time::Instant::now() >= deadline {
+            return Err(deadline_error());
+        }
+        let mut server = returned;
+        let acks = enabled.map_err(|e| failed(format!("{e}")))?;
         let mut got = vec![0u8; ACKS_CHECK_BYTES];
         tokio::try_join!(
             server.write_all(&[7u8; ACKS_CHECK_BYTES]),
@@ -488,27 +525,42 @@ where
         Ok::<_, String>((server, acks))
     })
     .await
-    .map_err(|_| {
-        failed(String::from(
-            "the loopback setup or transfer did not finish",
-        ))
-    })??;
+    .map_err(|_| deadline_error())?;
+    if tokio::time::Instant::now() >= deadline {
+        return Err(deadline_error());
+    }
+    let (mut server, mut acks) = checked?;
     let want = ACKS_CHECK_BYTES as u64;
-    let socket = socket2::SockRef::from(server.raw());
     loop {
-        let read = figures(&socket, &acks).map(|f| f.acknowledged);
+        let permit =
+            tokio::time::timeout_at(deadline, Arc::clone(&STARTUP_WORKERS).acquire_owned())
+                .await
+                .map_err(|_| deadline_error())?
+                .map_err(|_| deadline_error())?;
+        if tokio::time::Instant::now() >= deadline {
+            return Err(deadline_error());
+        }
+        let worker = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let read =
+                read_acks(&socket2::SockRef::from(server.raw()), &acks).map(|f| f.acknowledged);
+            (server, acks, read)
+        });
+        let (returned, returned_acks, read) = tokio::time::timeout_at(deadline, worker)
+            .await
+            .map_err(|_| deadline_error())?
+            .map_err(|e| failed(format!("acknowledgement readback worker: {e}")))?;
+        server = returned;
+        acks = returned_acks;
+        if tokio::time::Instant::now() >= deadline {
+            return Err(deadline_error());
+        }
         match read {
             Some(n) if n == want => return Ok(()),
             Some(n) if n > want => {
                 return Err(failed(format!(
                     "it read {n} acknowledged after {want} were sent"
                 )))
-            }
-            _ if tokio::time::Instant::now() >= deadline => {
-                return Err(failed(match read {
-                    Some(n) => format!("it read {n} acknowledged after {want} were received"),
-                    None => String::from("it could not be read"),
-                }))
             }
             _ => {
                 let next = tokio::time::Instant::now() + Duration::from_millis(10);
@@ -518,18 +570,16 @@ where
     }
 }
 
-/// Descriptors the process holds besides its connections: the listener, the database and its
-/// journal, the log files and the runtime's own, with room to spare.
+/// Fixed service overhead: the listener, one transient accepted socket, the startup check's
+/// loopback pair and listener, one periodic account-check socket, database, logs and runtime.
 #[cfg_attr(not(unix), allow(dead_code))]
 pub const FIXED_DESCRIPTORS: u64 = 64;
 
-/// The file descriptors `max_connections` needs: four for each slot, and `FIXED_DESCRIPTORS`. A
-/// connection holds two, its stream and its monitor's duplicate, and at most one outbound
-/// connection more (a domain controller for a sign-in, the RDP server for a session), so three of a
-/// slot's four. An established session keeps its connection's slot, so it is one of them.
+/// Application-owned descriptors: four per connection, two per bounded wake flight, and fixed
+/// overhead. Each connection has a stream, a monitor duplicate and at most one outbound socket.
 #[cfg_attr(not(unix), allow(dead_code))]
 pub fn descriptors_needed(max_connections: usize) -> u64 {
-    4 * max_connections as u64 + FIXED_DESCRIPTORS
+    4 * max_connections as u64 + FIXED_DESCRIPTORS + 2 * crate::wake::MAX_WAKE_FLIGHTS as u64
 }
 
 /// The process's descriptor limit is raised to its hard limit, and serving is refused, naming
@@ -569,9 +619,10 @@ pub fn check_descriptors(max_connections: usize) -> Result<(), String> {
         return Err(format!(
             "max_connections = {max_connections} needs {need} file descriptors (four for each \
              connection: its stream, its monitor's handle, an outbound connection and one to \
-             spare; and {FIXED_DESCRIPTORS} for the listener, database and logs), but this process may open \
+             spare; {FIXED_DESCRIPTORS} for fixed overhead and two for each of {} wake flights), but this process may open \
              {have} (RLIMIT_NOFILE, hard limit {}); raise the limit, for example LimitNOFILE= in \
              the service unit, or lower max_connections",
+            crate::wake::MAX_WAKE_FLIGHTS,
             limit.rlim_max
         ));
     }
@@ -948,6 +999,46 @@ mod tests {
             wrong.contains(&format!("it read {} acknowledged", ACKS_CHECK_BYTES + 1)),
             "{wrong}"
         );
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    #[tokio::test]
+    async fn delayed_exact_readback_fails_at_the_startup_deadline() {
+        fn delayed(socket: &socket2::Socket, acks: &Acks) -> Option<crate::pace::Figures> {
+            std::thread::sleep(Duration::from_millis(400));
+            figures(socket, acks)
+        }
+        let started = std::time::Instant::now();
+        let error = check_acks_with_read(
+            Acks::enable,
+            |addr| Socket::connect(FixedPermit, addr),
+            delayed,
+            Duration::from_millis(100),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.contains("deadline"), "{error}");
+        assert!(started.elapsed() < Duration::from_millis(300));
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    #[tokio::test]
+    async fn delayed_synchronous_setup_fails_at_the_startup_deadline() {
+        fn delayed(stream: &tokio::net::TcpStream) -> std::io::Result<Acks> {
+            std::thread::sleep(Duration::from_millis(400));
+            Acks::enable(stream)
+        }
+        let started = std::time::Instant::now();
+        let error = check_acks_with_read(
+            delayed,
+            |addr| Socket::connect(FixedPermit, addr),
+            figures,
+            Duration::from_millis(100),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.contains("deadline"), "{error}");
+        assert!(started.elapsed() < Duration::from_millis(300));
     }
 
     /// The installer runs the service as `NT AUTHORITY\LocalService`, the account Windows was

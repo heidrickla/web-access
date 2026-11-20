@@ -5,7 +5,7 @@
 //! account, which is what makes revoking the account in AD revoke access here.
 
 use crate::config::DirectoryConfig;
-use crate::socket::Slot;
+use crate::socket::{FixedPermit, Slot, SocketPermit};
 use ldap3::{Ldap, LdapConnAsync, Scope, SearchEntry};
 use rustls::ClientConnection;
 use rustls_pki_types::pem::PemObject;
@@ -419,7 +419,11 @@ impl Directory {
     /// Connect to the first domain controller that answers, starting with the last one that did.
     /// Each is given its share of what is left before `until`, split among those not yet tried,
     /// and at most `timeout_secs`.
-    async fn connect(&self, slot: &Slot, until: Instant) -> Result<(LdapConnAsync, Ldap)> {
+    async fn connect(
+        &self,
+        slot: &(impl Clone + Into<SocketPermit>),
+        until: Instant,
+    ) -> Result<(LdapConnAsync, Ldap)> {
         let mut last = String::from("no domain controller configured");
         let order = try_order(self.cfg.urls.len(), self.preferred.load(Ordering::Relaxed));
         let count = order.len();
@@ -461,7 +465,7 @@ impl Directory {
 
     async fn open_controller(
         &self,
-        slot: &Slot,
+        slot: &(impl Clone + Into<SocketPermit>),
         url: &str,
         deadline: Instant,
     ) -> std::result::Result<(LdapConnAsync, Ldap), Box<dyn std::error::Error + Send + Sync>> {
@@ -477,9 +481,11 @@ impl Directory {
             Some(url::Host::Ipv6(ip)) => ServerName::from(ip),
             _ => ServerName::try_from(host.to_owned())?,
         };
-        let socket = slot
-            .connect(format!("{host}:{}", url.port().unwrap_or(636)))
-            .await?;
+        let socket = crate::socket::Socket::connect(
+            slot.clone(),
+            format!("{host}:{}", url.port().unwrap_or(636)),
+        )
+        .await?;
         let tls = self.handshake(name, socket, deadline).await?;
         Ok(LdapConnAsync::from_rustls_stream(tls))
     }
@@ -658,7 +664,7 @@ impl Directory {
     /// failure fails the whole call.
     pub async fn lookup_many(
         &self,
-        slot: &Slot,
+        slot: &(impl Clone + Into<SocketPermit>),
         service_password: &str,
         usernames: &[String],
     ) -> Result<Vec<(String, Option<Account>)>> {
@@ -712,14 +718,14 @@ impl Directory {
         service_password: &str,
         accounts: &[(String, Option<String>)],
     ) -> Result<Vec<(String, Result<Option<Account>>)>> {
-        self.lookup_within(&Slot::default(), service_password, accounts, None)
+        self.lookup_within(&FixedPermit, service_password, accounts, None)
             .await
     }
 
     /// `lookup_each`, all of it before `until` when one is given.
     async fn lookup_within(
         &self,
-        slot: &Slot,
+        slot: &(impl Clone + Into<SocketPermit>),
         service_password: &str,
         accounts: &[(String, Option<String>)],
         until: Option<Instant>,

@@ -289,7 +289,7 @@ mod cli {
                 };
                 let pass = prompt::secret(&format!("Password for {account}: "))?;
                 let probe = crate::directory::normalize_username(account).unwrap_or_default();
-                directory.lookup_many(&crate::socket::Slot::default(), &pass, &[probe]).await?;
+                directory.lookup_many(&crate::socket::FixedPermit, &pass, &[probe]).await?;
                 app.set_directory_password(&pass)?;
                 app.store.audit("console", "directory.password", "");
                 println!("service account password verified and stored");

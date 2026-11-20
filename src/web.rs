@@ -1232,8 +1232,8 @@ async fn wake_server(
     };
     let work = {
         let app = Arc::clone(&app);
-        async move {
-            let result = crate::wake::wake(&target, app.wakes.plan()).await;
+        move |permit| async move {
+            let result = crate::wake::wake(&target, app.wakes.plan(), permit).await;
             record_wake(
                 &app,
                 generation,
@@ -1250,7 +1250,16 @@ async fn wake_server(
         .wakes
         .join_or_start((generation, server_id), work)
         .await
-        .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, e))?;
+        .map_err(|e| {
+            ApiError::new(
+                if e == crate::wake::BUSY_REASON {
+                    StatusCode::SERVICE_UNAVAILABLE
+                } else {
+                    StatusCode::BAD_GATEWAY
+                },
+                e,
+            )
+        })?;
     Ok(Json(
         json!({ "state": outcome.state(), "secs": outcome.secs() }),
     ))
