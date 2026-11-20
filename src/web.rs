@@ -1230,28 +1230,22 @@ async fn wake_server(
         port: server.port,
         wake,
     };
+    let record = {
+        let app = Arc::clone(&app);
+        let target = target.clone();
+        let username = user.username.clone();
+        let server = server.name.clone();
+        move |result| async move {
+            record_wake(&app, generation, &username, &server, &target, &result).await;
+        }
+    };
     let work = {
         let app = Arc::clone(&app);
-        move |permit| async move {
-            let result = crate::wake::wake(&target, app.wakes.plan(), permit).await;
-            let recorded = result.clone();
-            tokio::spawn(async move {
-                record_wake(
-                    &app,
-                    generation,
-                    &user.username,
-                    &server.name,
-                    &target,
-                    &recorded,
-                )
-                .await;
-            });
-            result
-        }
+        move |permit| async move { crate::wake::wake(&target, app.wakes.plan(), permit).await }
     };
     let outcome = app
         .wakes
-        .join_or_start((generation, server_id), work)
+        .join_or_start_with((generation, server_id), work, record)
         .await
         .map_err(|e| {
             ApiError::new(
@@ -3057,12 +3051,23 @@ pub mod tests {
         let import = tokio::time::timeout(Duration::from_secs(1), app.gate.write())
             .await
             .expect("an import waited on a wake");
-        let response = tokio::time::timeout(Duration::from_secs(5), waking)
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while app.wakes.places_and_flights() != (crate::wake::MAX_WAKE_FLIGHTS, 0) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the completed network wake retained its flight place");
+        assert!(
+            !waking.is_finished(),
+            "the response preceded its Activity record"
+        );
+        drop(import);
+        let response = tokio::time::timeout(Duration::from_secs(2), waking)
             .await
-            .expect("the completed wake waited for its Activity record")
+            .expect("the Activity record did not finish after the import")
             .unwrap();
         assert_eq!(response.1["state"], "no_answer");
-        drop(import);
         assert_eq!(wake_entries_after(&app, 1).await.len(), 1);
     }
 }

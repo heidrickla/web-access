@@ -271,6 +271,14 @@ impl Wakes {
         &self.plan
     }
 
+    #[cfg(test)]
+    pub fn places_and_flights(&self) -> (usize, usize) {
+        (
+            self.permits.available_permits(),
+            self.flights.lock().unwrap_or_else(|p| p.into_inner()).len(),
+        )
+    }
+
     /// Join the flight for `key`, or start `work` as it. The work runs in a task of its own, so a
     /// request that goes away ends nothing for the requests that joined it. A joiner's `work` is
     /// dropped unrun.
@@ -278,6 +286,23 @@ impl Wakes {
     where
         F: FnOnce(FlightPermit) -> Fut + Send + 'static,
         Fut: Future<Output = WakeResult> + Send + 'static,
+    {
+        self.join_or_start_with(key, work, |_| async {}).await
+    }
+
+    /// Finish the network flight and return its pool place before recording its result. The
+    /// result is delivered after `record` completes, including when every requester has left.
+    pub async fn join_or_start_with<F, Fut, R, RFut>(
+        &self,
+        key: FlightKey,
+        work: F,
+        record: R,
+    ) -> WakeResult
+    where
+        F: FnOnce(FlightPermit) -> Fut + Send + 'static,
+        Fut: Future<Output = WakeResult> + Send + 'static,
+        R: FnOnce(WakeResult) -> RFut + Send + 'static,
+        RFut: Future<Output = ()> + Send + 'static,
     {
         let mut answer = {
             let mut flights = self.flights.lock().unwrap_or_else(|p| p.into_inner());
@@ -299,6 +324,7 @@ impl Wakes {
                         let result = work(permit.clone()).await;
                         drop(landing);
                         drop(permit);
+                        record(result.clone()).await;
                         let _ = tx.send(Some(result));
                     });
                     rx
