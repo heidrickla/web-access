@@ -43,10 +43,12 @@ const CLIENT_RCVBUF: u32 = 4096;
 /// 4,609,840 bytes, sent as it is when the request takes no gzip.
 const WASM: &str = "/ironrdp_web_bg.wasm";
 
+/// Runs a test under `WATCHDOG`, then says which count of acknowledged bytes its timings ran on.
 async fn watchdog<F: std::future::Future<Output = ()>>(test: F) {
     tokio::time::timeout(WATCHDOG, test)
         .await
         .expect("the test outran its watchdog");
+    println!("{}", crate::pace::ack_source());
 }
 
 /// A PEM pair made for the tests with openssl; it protects nothing.
@@ -912,6 +914,11 @@ async fn a_relay_whose_server_stops_reading_is_ended() {
             .expect("the proxy kept the server's connection open")
             .unwrap();
         println!("the server read {read} bytes, then the close");
+        // The browser's connection keeps its slot until its monitor has closed it.
+        assert!(
+            p.watch.until(SLACK, |w| w.ended() >= 1).await,
+            "the browser's connection was not closed"
+        );
         assert_eq!(p.watch.slots(), Some((1, 1)));
         assert!(served(&p).await);
         sender.abort();
@@ -951,6 +958,168 @@ async fn a_relay_whose_server_reads_above_the_floor_is_kept() {
             "the server's side closed"
         );
         sender.abort();
+    })
+    .await;
+}
+
+/// An established relay session keeps its connection's slot for its whole life, so with
+/// `max_connections` = 1 a second session and an anonymous client are closed on accept, and what
+/// the kernel holds on the proxy's browser-side sockets stays within one send buffer.
+#[tokio::test]
+async fn an_established_session_keeps_its_slot() {
+    watchdog(async {
+        let app = crate::web::tests::build_app(
+            [9; 32],
+            "testhost",
+            "",
+            true,
+            "[scan]\nscanner = \"off\"\n",
+        );
+        let p = start_with(
+            Arc::new(app),
+            false,
+            Limits {
+                pace: Pace::STANDARD,
+                anonymous_lease: Duration::from_secs(1000),
+                ..limits(1)
+            },
+        )
+        .await;
+        let server = fake_server().await;
+        let ws = relay(&p, server.port).await;
+        let mut ports = vec![ws.get_ref().local_addr().unwrap().port()];
+        assert!(
+            p.watch
+                .until(Duration::from_secs(20), |w| w.stalled() >= 1)
+                .await,
+            "the relay never filled the browser's socket"
+        );
+        assert_eq!(p.app.live.count(), 1);
+        assert_eq!(
+            p.watch.slots(),
+            Some((0, 1)),
+            "the established session gave its slot back"
+        );
+        // A second session's upgrade and an anonymous request: both closed unanswered.
+        let second = fake_server().await;
+        for (what, request) in [
+            ("a second session", String::from("GET /ws HTTP/1.1\r\nHost: proxy.test\r\n\r\n")),
+            ("an anonymous client", get(WASM, false)),
+        ] {
+            let mut c = tcp(p.addr, Some(CLIENT_RCVBUF)).await.unwrap();
+            ports.push(c.local_addr().unwrap().port());
+            let _ = c.write_all(request.as_bytes()).await;
+            let mut answer = Vec::new();
+            let read = tokio::time::timeout(SLACK, c.read_to_end(&mut answer)).await;
+            assert!(read.is_ok(), "{what} was kept open past the limit");
+            assert!(answer.is_empty(), "{what} was answered past the limit");
+        }
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let rows = kernel_rows(p.addr.port(), &ports);
+        let total: usize = rows.iter().map(|r| r.2).sum();
+        let buffer = kernel_send_buffer().await;
+        println!(
+            "slots {:?}, live sessions {}; the proxy's browser-side sockets {rows:?}, {total} bytes queued against one send buffer of {buffer}",
+            p.watch.slots(),
+            p.app.live.count()
+        );
+        let holding = rows.iter().filter(|r| HOLDING.contains(&r.1.as_str())).count();
+        assert_eq!(holding, 1, "{rows:?}");
+        assert!(total <= buffer, "{total} queued past one send buffer, {buffer}");
+        assert_eq!(p.watch.slots(), Some((0, 1)));
+        drop((ws, second));
+    })
+    .await;
+}
+
+/// Signed-in requests every 100 ms, faster than a `MONITOR_STEP`, each moving the lease, from a
+/// client that reads none of the answers: the monitor samples on its own clock all the same, and
+/// cuts the client within a step of falling a floor behind, counted from when its kernel stopped
+/// taking bytes, with what it took carried. The window is long enough that the step is the
+/// standard 250 ms.
+#[tokio::test]
+async fn a_client_asking_faster_than_a_step_is_still_cut_a_floor_behind() {
+    const STEPPED: Pace = Pace {
+        floor_bytes: 8 * 1024,
+        window: Duration::from_millis(2500),
+        teardown: Duration::from_secs(1),
+    };
+    assert_eq!(MONITOR_STEP.min(STEPPED.window / 10), MONITOR_STEP);
+    watchdog(async {
+        let app = test_app();
+        let (_, cookie) = signed_in(&app, "jdoe");
+        let p = start_with(
+            app,
+            false,
+            Limits {
+                pace: STEPPED,
+                ..limits(1)
+            },
+        )
+        .await;
+        let mut c = tcp(p.addr, Some(CLIENT_RCVBUF)).await.unwrap();
+        let raw = raw_handle(&c);
+        let request =
+            format!("GET /api/me HTTP/1.1\r\nHost: proxy.test\r\nCookie: {cookie}\r\n\r\n");
+        let started = Instant::now();
+        let mut tick = tokio::time::interval(Duration::from_millis(100));
+        // The most the client's kernel took, and when it first had.
+        let (mut took, mut full) = (0u64, started);
+        let mut asked = 0usize;
+        while started.elapsed() < Duration::from_secs(20) && p.watch.cut() == 0 {
+            tick.tick().await;
+            if c.write_all(request.as_bytes()).await.is_err() {
+                break;
+            }
+            asked += 1;
+            let now = received(raw);
+            if now > took {
+                (took, full) = (now, Instant::now());
+            }
+        }
+        let cut = p.watch.until(SLACK, |w| w.cut() >= 1).await;
+        let at = started.elapsed();
+        let bound = (full - started) + floor_release(STEPPED, took) + SLACK;
+        println!(
+            "{asked} signed-in requests at 100 ms: cut {cut} at {at:?}; the client's kernel took {took} bytes by {:?}, so the bound is {bound:?}",
+            full - started
+        );
+        assert!(cut, "not cut in {at:?} of requests faster than a step");
+        assert!(at <= bound, "cut at {at:?}, past {bound:?}");
+        assert_eq!(p.watch.cut(), 1);
+        assert!(p.watch.until(SLACK, |w| w.ended() >= 1).await);
+        assert!(served(&p).await, "the next client was not served");
+    })
+    .await;
+}
+
+/// A connection whose count of acknowledged bytes cannot be turned on is closed unserved, never
+/// judged on another figure, and its slot comes straight back: three in a row through one slot.
+#[tokio::test]
+async fn a_connection_whose_count_is_refused_is_closed_unserved() {
+    watchdog(async {
+        let p = start(
+            false,
+            Limits {
+                enable_acks: crate::pace::Acks::refuse,
+                ..limits(1)
+            },
+        )
+        .await;
+        for i in 0..3 {
+            let mut c = tcp(p.addr, None).await.unwrap();
+            let _ = c.write_all(get("/theme.js", true).as_bytes()).await;
+            let mut answer = Vec::new();
+            let read = tokio::time::timeout(SLACK, c.read_to_end(&mut answer)).await;
+            assert!(read.is_ok(), "connection {i} was kept open");
+            assert!(
+                answer.is_empty(),
+                "connection {i} was served: {}",
+                String::from_utf8_lossy(&answer)
+            );
+        }
+        assert_eq!(p.watch.slots(), Some((1, 1)));
+        assert_eq!(p.watch.ended(), 0, "a monitor ran for a refused connection");
     })
     .await;
 }
@@ -1788,6 +1957,7 @@ async fn lossy_link_measurement() {
     let watch = Arc::new(Watch::default());
     let (monitor, watched) = Monitor::new(
         &stream,
+        crate::pace::Acks::enable(&stream).unwrap(),
         crate::web::ConnectionPermit::default(),
         None,
         Pace::STANDARD,

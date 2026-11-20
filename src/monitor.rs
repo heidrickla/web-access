@@ -4,7 +4,9 @@
 //! The resource it guards is the kernel's send queue for the socket, which lives from the first
 //! byte written until the socket is gone, whatever hyper, the lease or the serving task are doing.
 //! So the monitor reads the kernel's figures for the socket through its own handle every
-//! `MONITOR_STEP`, for the connection's whole life:
+//! `MONITOR_STEP`, on a fixed clock that nothing the connection does moves, for the connection's
+//! whole life. What the client acknowledged is the kernel's exact count (`pace::Acks`); a
+//! connection whose count cannot be read is aborted, never judged on another figure:
 //!
 //! - While bytes are queued for the client, the client must keep up with the floor rate,
 //!   `floor_bytes` per `window`, as a running count: its credit is what it acknowledged less the
@@ -27,7 +29,7 @@
 //! reset. The slot is given back only after that, or after the graceful close, so a connection's
 //! slot covers its kernel send buffer on every exit path.
 
-use crate::pace::{figures, Figures, Hold, Ledger, Pace, Watch};
+use crate::pace::{figures, Acks, Figures, Hold, Ledger, Pace, Watch};
 use crate::web::ConnectionPermit;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
@@ -75,10 +77,15 @@ pub enum Ended {
     CloseCut,
     /// No figures to judge by on this platform: closed as the holders let it go.
     Unmeasured,
+    /// Aborted: the socket's figures could not be read.
+    Unreadable,
 }
 
 pub struct Monitor {
     socket: socket2::Socket,
+    acks: Acks,
+    /// The connection's place under `max_connections`, held here alone and given back when the
+    /// monitor ends, an upgraded WebSocket's session included.
     slot: ConnectionPermit,
     lease: watch::Receiver<Option<Instant>>,
     let_go: oneshot::Receiver<()>,
@@ -105,10 +112,12 @@ struct Sample {
 }
 
 impl Monitor {
-    /// A monitor for `stream`, through a duplicate of its handle, leased until `lease` (none: not
-    /// leased), and what the stream's other holders keep of it.
+    /// A monitor for `stream`, through a duplicate of its handle and its count of acknowledged
+    /// bytes, leased until `lease` (none: not leased), and what the stream's other holders keep of
+    /// it.
     pub fn new(
         stream: &tokio::net::TcpStream,
+        acks: Acks,
         slot: ConnectionPermit,
         lease: Option<Instant>,
         pace: Pace,
@@ -126,6 +135,7 @@ impl Monitor {
         };
         let monitor = Self {
             socket,
+            acks,
             slot,
             lease: lease.subscribe(),
             let_go,
@@ -139,7 +149,7 @@ impl Monitor {
     }
 
     fn sample(&self) -> Option<Sample> {
-        let figures = figures(&self.socket)?;
+        let figures = figures(&self.socket, &self.acks)?;
         // Where the kernel does not report its queue, it is what was written less what was
         // acknowledged.
         let queued = figures
@@ -153,7 +163,7 @@ impl Monitor {
         let ended = self.watch_over().await;
         debug!(peer = %self.peer, ?ended, "connection closed");
         drop(self.socket);
-        drop(self.slot.take());
+        drop(self.slot);
         if let Some(w) = &self.watch {
             if matches!(ended, Ended::Floor | Ended::CloseCut) {
                 w.connection_cut();
@@ -173,6 +183,10 @@ impl Monitor {
         let mut last: (Instant, u64) = (Instant::now(), 0);
         // When the FIN went out.
         let mut fin_at: Option<Instant> = None;
+        // Samples on a fixed clock: a lease moved by every request, faster than a step, must not
+        // put them off.
+        let mut clock = tokio::time::interval_at(Instant::now() + step, step);
+        clock.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             let expiry = async move {
                 match until {
@@ -191,21 +205,23 @@ impl Monitor {
                     }
                     continue;
                 }
-                () = tokio::time::sleep(step) => {}
+                _ = clock.tick() => {}
             }
             if gone && self.ledger.was_cut() {
                 return self.abort(Ended::CloseCut, gone).await;
             }
             let Some(s) = self.sample() else {
+                // On Linux and Windows a socket whose figures cannot be read is aborted, so no
+                // floor runs blind and nothing it holds outlives the slot; a platform with no
+                // figures closes as the holders let go.
+                if cfg!(any(target_os = "linux", windows)) {
+                    debug!(peer = %self.peer, "the connection's figures cannot be read");
+                    return self.abort(Ended::Unreadable, gone).await;
+                }
                 if !gone {
                     continue;
                 }
-                // A platform with no figures closes as the holders let go; on Linux and Windows a
-                // socket that cannot be read is aborted, so nothing it holds outlives the slot.
-                return match cfg!(any(target_os = "linux", windows)) {
-                    true => self.abort(Ended::ByClient, gone).await,
-                    false => Ended::Unmeasured,
-                };
+                return Ended::Unmeasured;
             };
             // Every sample moves the count's starting point, so no path that skips the floor below
             // leaves it behind. The highest count seen, so a dip in Windows' figure is not counted

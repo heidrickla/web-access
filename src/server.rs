@@ -4,7 +4,7 @@
 use crate::app::App;
 use crate::config::Config;
 use crate::monitor::{Holders, Lease, Monitor, Watched};
-use crate::pace::{Ledger, Pace, Paced, Pacing, Watch};
+use crate::pace::{figures, Acks, EnableAcks, Ledger, Pace, Paced, Pacing, Watch};
 use crate::store::now;
 use crate::web::{ConnectionPermit, Peer, SignedIn};
 
@@ -82,6 +82,7 @@ pub async fn run(
         .into());
     }
     check_descriptors(cfg.max_connections)?;
+    check_acks(Acks::enable).await?;
     let listen = cfg.listen.clone();
     let certificate = match &cfg.https {
         Some(h) => Some(crate::https::Certificate::open(h)?),
@@ -171,8 +172,8 @@ pub const SOCKET_SEND_BUFFER_BYTES: usize = 256 * 1024;
 #[derive(Debug, Clone)]
 pub struct Limits {
     /// Connections served at once, each from accept until its monitor has seen the socket closed
-    /// with nothing queued, or has aborted it, or, for a WebSocket, until its RDP session is
-    /// established. A connection over the limit is closed on accept.
+    /// with nothing queued, or has aborted it, an established WebSocket session included. A
+    /// connection over the limit is closed on accept.
     pub max_connections: usize,
     pub tls_handshake: Duration,
     /// `HEAD_DEADLINE`.
@@ -185,6 +186,9 @@ pub struct Limits {
     pub send_buffer: usize,
     /// Counters a test reads; none in service.
     pub watch: Option<Arc<Watch>>,
+    /// What turns each accepted connection's count of acknowledged bytes on, `Acks::enable`; a
+    /// test may refuse.
+    pub enable_acks: EnableAcks,
 }
 
 impl Limits {
@@ -198,6 +202,7 @@ impl Limits {
             pace: Pace::STANDARD,
             send_buffer: SOCKET_SEND_BUFFER_BYTES,
             watch: None,
+            enable_acks: Acks::enable,
         }
     }
 }
@@ -217,9 +222,11 @@ pub async fn accept_loop(
         w.set_slots(Arc::clone(&permits), limits.max_connections);
     }
     let failures = Arc::new(crate::https::HandshakeLog::default());
-    // A flood of connections over the limit, or of accept errors, is one line a minute each.
+    // A flood of connections over the limit, of accept errors, or of connections whose count of
+    // acknowledged bytes is refused, is one line a minute each.
     let over_limit = crate::https::HandshakeLog::default();
     let accept_errors = crate::https::HandshakeLog::default();
+    let uncounted = crate::https::HandshakeLog::default();
     tokio::pin!(shutdown);
     loop {
         tokio::select! {
@@ -250,12 +257,30 @@ pub async fn accept_loop(
                     continue;
                 };
                 tune_accepted(&stream, limits.send_buffer);
-                // The monitor gives the slot back, once the socket is closed; an established
-                // WebSocket session gives it back earlier.
-                let slot = ConnectionPermit::new(permit);
+                // The client's acknowledged bytes are counted from before the first byte is
+                // written, exactly, or the connection is not served: no floor runs on a figure
+                // that can run ahead of the client.
+                let acks = match (limits.enable_acks)(&stream) {
+                    Ok(acks) => acks,
+                    Err(e) => {
+                        if let Some(skipped) = uncounted.admit(std::time::Instant::now()) {
+                            error!(
+                                %peer,
+                                error = %e,
+                                earlier_unlogged = skipped,
+                                "acknowledged bytes cannot be counted on this connection; closing it"
+                            );
+                        }
+                        drop(stream);
+                        continue;
+                    }
+                };
+                // The monitor alone holds the slot, and gives it back once the socket is closed
+                // with nothing queued, or aborted, an established WebSocket session included.
                 let (monitor, watched) = match Monitor::new(
                     &stream,
-                    slot.clone(),
+                    acks,
+                    ConnectionPermit::new(permit),
                     Some(tokio::time::Instant::now() + limits.anonymous_lease),
                     limits.pace,
                     limits.watch.clone(),
@@ -282,7 +307,6 @@ pub async fn accept_loop(
                 );
                 let accepted = Accepted {
                     peer,
-                    slot,
                     router: router.clone(),
                     limits: limits.clone(),
                     lease,
@@ -320,7 +344,6 @@ pub fn tune_accepted(stream: &tokio::net::TcpStream, send_buffer: usize) {
 /// stream's ledger, all shared with its monitor.
 struct Accepted {
     peer: SocketAddr,
-    slot: ConnectionPermit,
     router: Router,
     limits: Limits,
     /// When the monitor closes the connection, whatever it is doing; none while lifted.
@@ -377,7 +400,6 @@ where
 {
     let Accepted {
         peer,
-        slot,
         router,
         limits,
         lease,
@@ -394,7 +416,6 @@ where
         // A lifted lease starts again from this request, unless it shows a sign-in.
         marker.request_began(anonymous_lease);
         req.extensions_mut().insert(Peer(peer));
-        req.extensions_mut().insert(slot.clone());
         req.extensions_mut().insert(marker.clone());
         req.extensions_mut().insert(pacing.clone());
         req.extensions_mut().insert(holders.clone());
@@ -411,18 +432,81 @@ where
     }
 }
 
+/// Bytes the start-up check writes over loopback and must read back as acknowledged.
+pub const ACKS_CHECK_BYTES: usize = 100_000;
+
+/// How long the start-up check waits for the loopback client's acknowledgements.
+pub const ACKS_CHECK_DEADLINE: Duration = Duration::from_secs(5);
+
+/// What the start-up check names when it fails.
+#[cfg(windows)]
+const ACKS_NEEDED: &str = "the proxy counts each client's acknowledged bytes through the \
+    connection's extended statistics (SetPerTcpConnectionEStats), which Windows allows the \
+    service's account, NT AUTHORITY\\LocalService, and an elevated process, and refuses to a \
+    normal user; run it as the installed service, or elevated";
+#[cfg(not(windows))]
+const ACKS_NEEDED: &str = "the proxy counts each client's acknowledged bytes through TCP_INFO's \
+    tcpi_bytes_acked, which needs Linux 4.1 or later";
+
+/// Before serving, the count every connection's floor runs on is shown to work on this host: it is
+/// turned on with `enable` for a loopback connection the proxy makes to itself, `ACKS_CHECK_BYTES`
+/// are written and read at the other end, and the count must read back exactly that within
+/// `ACKS_CHECK_DEADLINE`. A refusal, or any other figure, refuses to start, naming what is needed.
+pub async fn check_acks(enable: EnableAcks) -> Result<(), String> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let failed =
+        |what: String| format!("the start-up check of acknowledged bytes: {what}; {ACKS_NEEDED}");
+    let local = |e: std::io::Error| failed(format!("a loopback connection: {e}"));
+    let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .await
+        .map_err(local)?;
+    let addr = listener.local_addr().map_err(local)?;
+    let (client, accepted) = tokio::join!(tokio::net::TcpStream::connect(addr), listener.accept());
+    let (mut client, (mut server, _)) = (client.map_err(local)?, accepted.map_err(local)?);
+    let acks = enable(&server).map_err(|e| failed(format!("{e}")))?;
+    let mut got = vec![0u8; ACKS_CHECK_BYTES];
+    let (wrote, read) = tokio::time::timeout(ACKS_CHECK_DEADLINE, async {
+        tokio::join!(
+            server.write_all(&[7u8; ACKS_CHECK_BYTES]),
+            client.read_exact(&mut got)
+        )
+    })
+    .await
+    .map_err(|_| failed(String::from("the loopback transfer did not finish")))?;
+    wrote.map_err(local)?;
+    read.map_err(local)?;
+    let want = ACKS_CHECK_BYTES as u64;
+    let socket = socket2::SockRef::from(&server);
+    let deadline = tokio::time::Instant::now() + ACKS_CHECK_DEADLINE;
+    loop {
+        let read = figures(&socket, &acks).map(|f| f.acknowledged);
+        match read {
+            Some(n) if n == want => return Ok(()),
+            Some(n) if n > want => {
+                return Err(failed(format!(
+                    "it read {n} acknowledged after {want} were sent"
+                )))
+            }
+            _ if tokio::time::Instant::now() >= deadline => {
+                return Err(failed(match read {
+                    Some(n) => format!("it read {n} acknowledged after {want} were received"),
+                    None => String::from("it could not be read"),
+                }))
+            }
+            _ => tokio::time::sleep(Duration::from_millis(10)).await,
+        }
+    }
+}
+
 /// Descriptors the process holds besides its connections: the listener, the database and its
 /// journal, the log files and the runtime's own, with room to spare.
 #[cfg_attr(not(unix), allow(dead_code))]
 pub const FIXED_DESCRIPTORS: u64 = 64;
 
 /// The file descriptors `max_connections` needs: four for each slot, and `FIXED_DESCRIPTORS`. A
-/// connection holds two, its stream and its monitor's duplicate, and while it has a slot at most
-/// one outbound connection more (a domain controller for a sign-in, the RDP server while a session
-/// sets up), so three of a slot's four. An established session holds three, the browser's stream,
-/// its monitor's duplicate and the RDP server's socket, and no slot; the fourth descriptor of each
-/// slot covers them, so the figure holds every slot in use and established sessions up to a third
-/// of `max_connections` besides.
+/// connection holds two, its stream and its monitor's duplicate, and at most one outbound
+/// connection more (a domain controller for a sign-in, the RDP server for a session), so three of a
+/// slot's four. An established session keeps its connection's slot, so it is one of them.
 #[cfg_attr(not(unix), allow(dead_code))]
 pub fn descriptors_needed(max_connections: usize) -> u64 {
     4 * max_connections as u64 + FIXED_DESCRIPTORS
@@ -463,10 +547,9 @@ pub fn check_descriptors(max_connections: usize) -> Result<(), String> {
     let have = limit.rlim_cur;
     if have < need {
         return Err(format!(
-            "max_connections = {max_connections} needs {need} file descriptors (three for each \
-             connection: its stream, its monitor's handle and an outbound connection; one more per \
-             connection for established sessions at three each; and {FIXED_DESCRIPTORS} for the \
-             listener, database and logs), but this process may open \
+            "max_connections = {max_connections} needs {need} file descriptors (four for each \
+             connection: its stream, its monitor's handle, an outbound connection and one to \
+             spare; and {FIXED_DESCRIPTORS} for the listener, database and logs), but this process may open \
              {have} (RLIMIT_NOFILE, hard limit {}); raise the limit, for example LimitNOFILE= in \
              the service unit, or lower max_connections",
             limit.rlim_max
@@ -796,6 +879,56 @@ mod tests {
 
     fn hash_of(cookie: &str) -> Vec<u8> {
         crate::auth::token_hash(cookie.split_once('=').unwrap().1)
+    }
+
+    /// The start-up check passes on this host: the count turned on for a loopback connection
+    /// reads back exactly the bytes written.
+    #[tokio::test]
+    async fn the_start_check_reads_back_what_was_written() {
+        let checked = check_acks(Acks::enable).await;
+        println!("{checked:?}; {}", crate::pace::ack_source());
+        checked.unwrap();
+    }
+
+    /// A host that refuses the count does not start, and says what it needs.
+    #[tokio::test]
+    async fn the_start_check_refuses_a_host_that_refuses_the_count() {
+        let refused = check_acks(Acks::refuse).await.unwrap_err();
+        println!("{refused}");
+        assert!(refused.contains("refused by the test"), "{refused}");
+        #[cfg(windows)]
+        assert!(refused.contains("NT AUTHORITY\\LocalService"), "{refused}");
+    }
+
+    /// A count that reads back anything but the bytes written does not start either.
+    #[tokio::test]
+    async fn the_start_check_refuses_a_count_that_reads_back_wrong() {
+        let wrong = check_acks(Acks::enable_skewed).await.unwrap_err();
+        println!("{wrong}");
+        assert!(
+            wrong.contains(&format!("it read {} acknowledged", ACKS_CHECK_BYTES + 1)),
+            "{wrong}"
+        );
+    }
+
+    /// The installer runs the service as `NT AUTHORITY\LocalService`, the account Windows was
+    /// measured to let enable each connection's count of acknowledged bytes; another account may
+    /// be refused it, and the service would not start.
+    #[test]
+    fn the_installed_service_runs_as_local_service() {
+        let wxs = include_str!("../installer/web-access-proxy.wxs");
+        let at = wxs
+            .find("<ServiceInstall ")
+            .expect("the installer installs a service");
+        let element = &wxs[at..at + wxs[at..].find('>').unwrap()];
+        let accounts: Vec<&str> = element
+            .split(" Account=\"")
+            .skip(1)
+            .map(|rest| &rest[..rest.find('"').unwrap()])
+            .collect();
+        assert_eq!(accounts, ["NT AUTHORITY\\LocalService"], "{element}");
+        assert_eq!(wxs.matches("<ServiceInstall ").count(), 1);
+        assert!(!element.contains("Password="), "{element}");
     }
 
     #[tokio::test]

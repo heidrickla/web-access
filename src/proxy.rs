@@ -108,9 +108,6 @@ pub struct Session<'a> {
     pub peer: SocketAddr,
     /// This connection's entry in the live registry, made at upgrade.
     pub live_id: u64,
-    /// The connection's place under `max_connections`, kept while it sets up and released once the
-    /// session is established, when established sessions stop counting.
-    pub setup_permit: crate::web::ConnectionPermit,
     /// The browser connection's pace, which the leg to the server is held to as well.
     pub pacing: Pacing,
 }
@@ -317,7 +314,6 @@ impl Session<'_> {
 
         // 5. Bytes, both ways, until someone stops.
         self.app.live.set_established(self.live_id);
-        drop(self.setup_permit.take());
         match self.app.scan.clone() {
             None => Self::relay_raw(ws, tls).await,
             Some(scan) => {
@@ -566,6 +562,12 @@ impl Session<'_> {
             Err(_) => return Err(timed_out("connecting to the server")),
         };
         tune(&tcp);
+        // The leg's count of acknowledged bytes, on before its first byte; a host that refuses it
+        // ends the session rather than guard the leg on another figure.
+        if let Err(e) = crate::pace::Acks::enable(&tcp) {
+            warn!(%addr, error = %e, "acknowledged bytes cannot be counted on the server's connection; refused");
+            return Err(Box::new((RDCleanPathPdu::new_general_error(), e.into())));
+        }
         // The same write guard as the browser's leg: a server that stops reading ends the relay.
         let mut tcp = Paced::new(tcp, self.pacing.pace, self.pacing.watch.clone());
         let confirm = match timeout(SERVER_HANDSHAKE, async {
@@ -1099,7 +1101,6 @@ mod tests {
                 token_hash: &hash,
                 peer: "127.0.0.1:1".parse().unwrap(),
                 live_id: 0,
-                setup_permit: Default::default(),
                 pacing: Pacing::default(),
             };
             let mut ends = Ends {
@@ -1218,7 +1219,6 @@ mod tests {
             token_hash: &hash,
             peer: "127.0.0.1:1".parse().unwrap(),
             live_id,
-            setup_permit: Default::default(),
             pacing: Pacing::default(),
         };
         let ticket = app.tickets.issue(uid, s);
@@ -1244,7 +1244,6 @@ mod tests {
             token_hash: &hash,
             peer: "127.0.0.1:1".parse().unwrap(),
             live_id,
-            setup_permit: Default::default(),
             pacing: Pacing::default(),
         };
         let ticket = app.tickets.issue(uid, s);
@@ -1273,7 +1272,6 @@ mod tests {
             token_hash: &hash,
             peer: "127.0.0.1:1".parse().unwrap(),
             live_id,
-            setup_permit: Default::default(),
             pacing: Pacing::default(),
         };
         let theirs = app.tickets.issue(other, s);
@@ -1307,7 +1305,6 @@ mod tests {
             token_hash: &hash,
             peer: "127.0.0.1:1".parse().unwrap(),
             live_id,
-            setup_permit: Default::default(),
             pacing: Pacing::default(),
         };
         app.bump_generation();
@@ -1415,7 +1412,6 @@ mod tests {
             token_hash: &hash,
             peer: "127.0.0.1:1".parse().unwrap(),
             live_id,
-            setup_permit: Default::default(),
             pacing: Pacing::default(),
         };
         let addr: SocketAddr = "127.0.0.1:3389".parse().unwrap();
@@ -1435,53 +1431,6 @@ mod tests {
             "an opening was recorded across an import"
         );
         assert_eq!(opened(&app), 1);
-    }
-
-    /// A connection still setting up keeps its place under max_connections.
-    #[tokio::test]
-    async fn a_pending_connection_holds_its_connection_permit() {
-        let app = test_app();
-        let (uid, cookie) = signed_in(&app, "jdoe");
-        let user = app.store.user_by_id(uid).unwrap().unwrap();
-        let hash = hash_of(&cookie);
-        let permits = Arc::new(tokio::sync::Semaphore::new(1));
-        let permit = Arc::clone(&permits).try_acquire_owned().unwrap();
-        let (client, server) = tokio::io::duplex(4096);
-        let ws = WebSocketStream::from_raw_socket(
-            server,
-            tokio_tungstenite::tungstenite::protocol::Role::Server,
-            None,
-        )
-        .await;
-        let _client = client;
-        let (live_id, ended) = app.live.register(uid, hash.clone(), app.generation());
-        let session = Session {
-            app: &app,
-            user: &user,
-            token_hash: &hash,
-            peer: "127.0.0.1:1".parse().unwrap(),
-            live_id,
-            setup_permit: crate::web::ConnectionPermit::new(permit),
-            pacing: Pacing::default(),
-        };
-        let app2 = Arc::clone(&app);
-        let permits2 = Arc::clone(&permits);
-        let probe = tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(200)).await;
-            let held = permits2.available_permits() == 0;
-            app2.live.end_user(uid);
-            held
-        });
-        timeout(Duration::from_secs(5), session.run(ws, ended))
-            .await
-            .unwrap()
-            .ok();
-        assert!(
-            probe.await.unwrap(),
-            "the pending connection gave up its place"
-        );
-        drop(session);
-        assert_eq!(permits.available_permits(), 1);
     }
 
     /// A connection that never sends its request is ended by revocation while it waits.
@@ -1506,7 +1455,6 @@ mod tests {
             token_hash: &hash,
             peer: "127.0.0.1:1".parse().unwrap(),
             live_id,
-            setup_permit: Default::default(),
             pacing: Pacing::default(),
         };
         let app2 = Arc::clone(&app);

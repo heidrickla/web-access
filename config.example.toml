@@ -15,7 +15,7 @@ admins = ["jdoe"]
 # Where the database lives. Defaults to the directory holding this file.
 # data_dir = 'C:\ProgramData\web-access'
 
-# Connections served at once, 1 to 4096. A WebSocket counts until its RDP session is connected.
+# Connections served at once, 1 to 4096. An RDP session's connection counts for the session's whole life.
 # max_connections = 1024
 
 # Days the activity log keeps an entry, 1 to 1830.

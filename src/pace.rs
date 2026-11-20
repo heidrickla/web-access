@@ -124,9 +124,11 @@ pub trait Delivered {
     fn abort(&self) {}
 }
 
+/// The relay's leg to the RDP server, whose count was enabled when it connected (`Acks::enable`).
 impl Delivered for tokio::net::TcpStream {
     fn delivered(&self) -> Option<u64> {
-        figures(&socket2::SockRef::from(self)).map(|f| f.acknowledged)
+        let acks = Acks::of(self).ok()?;
+        figures(&socket2::SockRef::from(self), &acks).map(|f| f.acknowledged)
     }
 
     fn abort(&self) {
@@ -160,8 +162,124 @@ pub struct Figures {
 /// Above TLS nothing is measured, only the close's deadline.
 impl<S> Delivered for tokio_rustls::server::TlsStream<S> {}
 
+/// How a connection's acknowledged bytes are read, set up before its first byte is written. On
+/// Windows it is the connection's RFC 4898 extended statistics (EStats): collection is enabled for
+/// the connection, and ThruBytesAcked, which counts from then, is read. Windows refuses to enable
+/// it to a normal user's process; the service's account, `NT AUTHORITY\LocalService`, and an
+/// elevated process may. On Linux it is TCP_INFO's `tcpi_bytes_acked`, which needs nothing.
+pub struct Acks {
+    #[cfg(windows)]
+    row: estats::Row,
+    /// The highest count read: once a connection is closing or closed, Windows may no longer give
+    /// its statistics, and the monitor then judges the FIN, not the count.
+    #[cfg(windows)]
+    seen: AtomicU64,
+    /// Test builds only: added to every reading, so a check that reads back wrong can be shown.
+    #[cfg(test)]
+    skew: u64,
+}
+
+impl std::fmt::Debug for Acks {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Acks").finish_non_exhaustive()
+    }
+}
+
+/// What turns a connection's count on at accept: `Acks::enable`, or in a test one that refuses.
+pub type EnableAcks = fn(&tokio::net::TcpStream) -> io::Result<Acks>;
+
+impl Acks {
+    /// The count for `stream`, enabled now, before the first byte is written to it.
+    pub fn enable(stream: &tokio::net::TcpStream) -> io::Result<Self> {
+        let acks = Self::of(stream)?;
+        #[cfg(windows)]
+        match acks.row.enable() {
+            0 => {}
+            #[cfg(test)]
+            estats::ACCESS_DENIED if estats::test_fallback() => estats::refused_in_tests(),
+            rc => {
+                let e = io::Error::from_raw_os_error(rc as i32);
+                return Err(io::Error::new(
+                    e.kind(),
+                    format!("SetPerTcpConnectionEStats: {e}"),
+                ));
+            }
+        }
+        Ok(acks)
+    }
+
+    /// The count for `stream`, whose collection was enabled when it was accepted or connected.
+    pub fn of(stream: &tokio::net::TcpStream) -> io::Result<Self> {
+        #[cfg(not(windows))]
+        let _ = stream;
+        Ok(Self {
+            #[cfg(windows)]
+            row: estats::Row::of(stream.local_addr()?, stream.peer_addr()?)?,
+            #[cfg(windows)]
+            seen: AtomicU64::new(0),
+            #[cfg(test)]
+            skew: 0,
+        })
+    }
+
+    /// The count read, as a test may have skewed it.
+    fn reading(&self, acknowledged: u64) -> u64 {
+        #[cfg(test)]
+        let skew = self.skew;
+        #[cfg(not(test))]
+        let skew = 0;
+        acknowledged.saturating_add(skew)
+    }
+}
+
+#[cfg(test)]
+impl Acks {
+    /// An enabler that refuses, as Windows does a normal user's process.
+    pub fn refuse(_: &tokio::net::TcpStream) -> io::Result<Self> {
+        Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "SetPerTcpConnectionEStats: refused by the test",
+        ))
+    }
+
+    /// An enabler whose count reads one byte more than was acknowledged.
+    pub fn enable_skewed(stream: &tokio::net::TcpStream) -> io::Result<Self> {
+        let mut acks = Self::enable(stream)?;
+        acks.skew = 1;
+        Ok(acks)
+    }
+}
+
+/// What Windows reports for a connection, from which its acknowledged count is chosen: SIO_TCP_INFO
+/// version 0's byte counts, which only the test suite's own path reads, and one read of the
+/// connection's EStats Data.
+#[derive(Debug, Clone, Copy)]
+#[cfg(any(windows, test))]
+#[cfg_attr(not(all(windows, test)), allow(dead_code))]
+pub struct WindowsReading {
+    pub bytes_out: u64,
+    pub bytes_retrans: u64,
+    pub bytes_in_flight: u64,
+    /// GetPerTcpConnectionEStats' result, 0 for success.
+    pub estats_rc: u32,
+    /// The read's EnableCollection.
+    pub estats_on: bool,
+    pub thru_bytes_acked: u64,
+}
+
+/// The acknowledged count Windows gives exactly: ThruBytesAcked, read with collection on. A read
+/// with collection off still succeeds, with undefined values, so that is no count. BytesOut less
+/// BytesRetrans and BytesInFlight is not one either: when a zero window reopens to a size that is
+/// not a whole number of segments, Windows adds the whole window to BytesOut but sends only the
+/// whole segments, and counts the held-back tail again when it goes, so that figure runs ahead of
+/// what the client received by up to a segment at each reopening.
+#[cfg(any(windows, test))]
+pub fn windows_acknowledged(r: &WindowsReading) -> Option<u64> {
+    (r.estats_rc == 0 && r.estats_on).then_some(r.thru_bytes_acked)
+}
+
 #[cfg(target_os = "linux")]
-pub fn figures(socket: &socket2::Socket) -> Option<Figures> {
+pub fn figures(socket: &socket2::Socket, acks: &Acks) -> Option<Figures> {
     use std::os::fd::AsRawFd;
     let fd = socket.as_raw_fd();
     // SAFETY: tcp_info is plain data, for which all zeroes is a valid value.
@@ -189,7 +307,7 @@ pub fn figures(socket: &socket2::Socket) -> Option<Figures> {
     let has_window = len as usize >= std::mem::offset_of!(libc::tcp_info, tcpi_snd_wnd) + 4;
     // The kernel's states: 5 FIN_WAIT2, 6 TIME_WAIT, 7 CLOSE.
     Some(Figures {
-        acknowledged: info.tcpi_bytes_acked,
+        acknowledged: acks.reading(info.tcpi_bytes_acked),
         queued: (q == 0).then(|| u64::try_from(queued).unwrap_or(0)),
         window: has_window.then_some(u64::from(info.tcpi_snd_wnd)),
         closed: info.tcpi_state == 7,
@@ -198,46 +316,245 @@ pub fn figures(socket: &socket2::Socket) -> Option<Figures> {
 }
 
 #[cfg(windows)]
-pub fn figures(socket: &socket2::Socket) -> Option<Figures> {
-    use std::os::windows::io::AsRawSocket;
+pub fn figures(socket: &socket2::Socket, acks: &Acks) -> Option<Figures> {
     use windows_sys::Win32::Networking::WinSock::{
-        TCP_INFO_v0, WSAIoctl, SIO_TCP_INFO, TCPSTATE_CLOSED, TCPSTATE_FIN_WAIT_2,
+        TCPSTATE_CLOSED, TCPSTATE_CLOSE_WAIT, TCPSTATE_ESTABLISHED, TCPSTATE_FIN_WAIT_2,
         TCPSTATE_TIME_WAIT,
     };
-    let version: u32 = 0;
-    let mut info = TCP_INFO_v0::default();
-    let mut returned = 0u32;
-    // SAFETY: the input is the 4-byte version and the output a TCP_INFO_v0 of the size given; the
-    // call is synchronous, with no overlapped structure.
-    let rc = unsafe {
-        WSAIoctl(
-            socket.as_raw_socket() as usize,
-            SIO_TCP_INFO,
-            std::ptr::from_ref(&version).cast(),
-            4,
-            std::ptr::from_mut(&mut info).cast(),
-            std::mem::size_of::<TCP_INFO_v0>() as u32,
-            &mut returned,
-            std::ptr::null_mut(),
-            None,
-        )
+    let info = estats::tcp_info(socket)?;
+    let closed = info.State == TCPSTATE_CLOSED;
+    // Bytes wait for the client only while the connection is established or the client alone has
+    // closed; after the proxy's FIN the monitor judges the FIN, not the count.
+    let open = [TCPSTATE_ESTABLISHED, TCPSTATE_CLOSE_WAIT].contains(&info.State);
+    let reading = acks.row.read(&info);
+    let acknowledged = match windows_acknowledged(&reading) {
+        Some(n) => {
+            acks.seen.fetch_max(n, Ordering::SeqCst);
+            estats::read_in_tests();
+            n
+        }
+        None if !open => acks.seen.load(Ordering::SeqCst),
+        #[cfg(test)]
+        None if estats::test_fallback() => estats::fallback_in_tests(&reading),
+        None => return None,
     };
-    // BytesOut counts every transmission, a resend included, so what the peer acknowledged is it
-    // less what was sent again and what is still in flight.
-    (rc == 0).then(|| Figures {
-        acknowledged: info
-            .BytesOut
-            .saturating_sub(u64::from(info.BytesRetrans) + u64::from(info.BytesInFlight)),
+    Some(Figures {
+        acknowledged: acks.reading(acknowledged),
         queued: None,
         window: Some(u64::from(info.SndWnd)),
-        closed: info.State == TCPSTATE_CLOSED,
+        closed,
         fin_acked: [TCPSTATE_CLOSED, TCPSTATE_FIN_WAIT_2, TCPSTATE_TIME_WAIT].contains(&info.State),
     })
 }
 
 #[cfg(not(any(target_os = "linux", windows)))]
-pub fn figures(_: &socket2::Socket) -> Option<Figures> {
+pub fn figures(_: &socket2::Socket, _: &Acks) -> Option<Figures> {
     None
+}
+
+/// RFC 4898 extended statistics for one connection, through the IP Helper API.
+#[cfg(windows)]
+mod estats {
+    use super::WindowsReading;
+    use std::io;
+    use std::net::SocketAddr;
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        GetPerTcp6ConnectionEStats, GetPerTcpConnectionEStats, SetPerTcp6ConnectionEStats,
+        SetPerTcpConnectionEStats, TCP_ESTATS_DATA_ROD_v0, TcpConnectionEstatsData, MIB_TCP6ROW,
+        MIB_TCPROW_LH, MIB_TCP_STATE_ESTAB,
+    };
+    use windows_sys::Win32::Networking::WinSock::{TCP_INFO_v0, WSAIoctl, SIO_TCP_INFO};
+
+    /// ERROR_ACCESS_DENIED: what SetPerTcpConnectionEStats returns to a normal user's process.
+    #[cfg(test)]
+    pub const ACCESS_DENIED: u32 = 5;
+
+    /// The connection as the IP Helper API names it, by its family's table.
+    #[derive(Clone, Copy)]
+    pub enum Row {
+        V4(MIB_TCPROW_LH),
+        V6(MIB_TCP6ROW),
+    }
+
+    impl Row {
+        pub fn of(local: SocketAddr, peer: SocketAddr) -> io::Result<Self> {
+            match (local, peer) {
+                (SocketAddr::V4(l), SocketAddr::V4(r)) => {
+                    let mut row = MIB_TCPROW_LH::default();
+                    row.Anonymous.State = MIB_TCP_STATE_ESTAB;
+                    row.dwLocalAddr = u32::from_ne_bytes(l.ip().octets());
+                    row.dwLocalPort = u32::from(l.port().to_be());
+                    row.dwRemoteAddr = u32::from_ne_bytes(r.ip().octets());
+                    row.dwRemotePort = u32::from(r.port().to_be());
+                    Ok(Self::V4(row))
+                }
+                (SocketAddr::V6(l), SocketAddr::V6(r)) => {
+                    let mut row = MIB_TCP6ROW {
+                        State: MIB_TCP_STATE_ESTAB,
+                        dwLocalScopeId: l.scope_id(),
+                        dwLocalPort: u32::from(l.port().to_be()),
+                        dwRemoteScopeId: r.scope_id(),
+                        dwRemotePort: u32::from(r.port().to_be()),
+                        ..MIB_TCP6ROW::default()
+                    };
+                    row.LocalAddr.u.Byte = l.ip().octets();
+                    row.RemoteAddr.u.Byte = r.ip().octets();
+                    Ok(Self::V6(row))
+                }
+                _ => Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "the connection's two addresses are of different families",
+                )),
+            }
+        }
+
+        /// SetPerTcp(6)ConnectionEStats turning collection of the Data statistics on: 0, or the
+        /// error.
+        pub fn enable(&self) -> u32 {
+            // TCP_ESTATS_DATA_RW_v0 is one BOOLEAN, EnableCollection.
+            let on: u8 = 1;
+            // SAFETY: the row is a whole MIB_TCP(6)ROW and the RW one byte, of the size given;
+            // the call reads both and keeps neither.
+            unsafe {
+                match self {
+                    Self::V4(r) => {
+                        SetPerTcpConnectionEStats(r, TcpConnectionEstatsData, &on, 0, 1, 0)
+                    }
+                    Self::V6(r) => {
+                        SetPerTcp6ConnectionEStats(r, TcpConnectionEstatsData, &on, 0, 1, 0)
+                    }
+                }
+            }
+        }
+
+        /// One read of the Data statistics, with SIO_TCP_INFO's counts beside it.
+        pub fn read(&self, info: &TCP_INFO_v0) -> WindowsReading {
+            let mut on: u8 = 0;
+            let mut rod = TCP_ESTATS_DATA_ROD_v0::default();
+            let size = std::mem::size_of::<TCP_ESTATS_DATA_ROD_v0>() as u32;
+            let out: *mut u8 = std::ptr::from_mut(&mut rod).cast();
+            // SAFETY: the RW out is one byte and the ROD a TCP_ESTATS_DATA_ROD_v0 of the size
+            // given, with no ROS; the call writes at most those sizes and is synchronous.
+            let rc = unsafe {
+                match self {
+                    Self::V4(r) => GetPerTcpConnectionEStats(
+                        r,
+                        TcpConnectionEstatsData,
+                        &mut on,
+                        0,
+                        1,
+                        std::ptr::null_mut(),
+                        0,
+                        0,
+                        out,
+                        0,
+                        size,
+                    ),
+                    Self::V6(r) => GetPerTcp6ConnectionEStats(
+                        r,
+                        TcpConnectionEstatsData,
+                        &mut on,
+                        0,
+                        1,
+                        std::ptr::null_mut(),
+                        0,
+                        0,
+                        out,
+                        0,
+                        size,
+                    ),
+                }
+            };
+            WindowsReading {
+                bytes_out: info.BytesOut,
+                bytes_retrans: u64::from(info.BytesRetrans),
+                bytes_in_flight: u64::from(info.BytesInFlight),
+                estats_rc: rc,
+                estats_on: on != 0,
+                thru_bytes_acked: rod.ThruBytesAcked,
+            }
+        }
+    }
+
+    /// SIO_TCP_INFO version 0: the connection's state and the peer's window.
+    pub fn tcp_info(socket: &socket2::Socket) -> Option<TCP_INFO_v0> {
+        use std::os::windows::io::AsRawSocket;
+        let version: u32 = 0;
+        let mut info = TCP_INFO_v0::default();
+        let mut returned = 0u32;
+        // SAFETY: the input is the 4-byte version and the output a TCP_INFO_v0 of the size given;
+        // the call is synchronous, with no overlapped structure.
+        let rc = unsafe {
+            WSAIoctl(
+                socket.as_raw_socket() as usize,
+                SIO_TCP_INFO,
+                std::ptr::from_ref(&version).cast(),
+                4,
+                std::ptr::from_mut(&mut info).cast(),
+                std::mem::size_of::<TCP_INFO_v0>() as u32,
+                &mut returned,
+                std::ptr::null_mut(),
+                None,
+            )
+        };
+        (rc == 0).then_some(info)
+    }
+
+    #[cfg(test)]
+    pub use tests_only::*;
+    #[cfg(not(test))]
+    pub fn read_in_tests() {}
+
+    /// The test suite's own path, for a test process Windows will not let enable EStats (a normal
+    /// user's): the count is then SIO_TCP_INFO's BytesOut less BytesRetrans and BytesInFlight,
+    /// which matches over loopback, where segments are 64 KiB, and runs ahead on a real link. Every
+    /// read is counted by its source, and `ack_source` says which a test ran on.
+    /// WEB_ACCESS_TEST_REQUIRE_ESTATS turns it off, so the test process runs as the service does.
+    #[cfg(test)]
+    mod tests_only {
+        use super::WindowsReading;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        pub static REFUSED: AtomicUsize = AtomicUsize::new(0);
+        pub static ESTATS_READS: AtomicUsize = AtomicUsize::new(0);
+        pub static FALLBACK_READS: AtomicUsize = AtomicUsize::new(0);
+
+        pub fn test_fallback() -> bool {
+            std::env::var_os("WEB_ACCESS_TEST_REQUIRE_ESTATS").is_none()
+        }
+
+        pub fn refused_in_tests() {
+            REFUSED.fetch_add(1, Ordering::SeqCst);
+        }
+
+        pub fn read_in_tests() {
+            ESTATS_READS.fetch_add(1, Ordering::SeqCst);
+        }
+
+        pub fn fallback_in_tests(r: &WindowsReading) -> u64 {
+            FALLBACK_READS.fetch_add(1, Ordering::SeqCst);
+            r.bytes_out
+                .saturating_sub(r.bytes_retrans + r.bytes_in_flight)
+        }
+    }
+}
+
+/// Which source this test process read acknowledged bytes from, for a test's output.
+#[cfg(test)]
+pub fn ack_source() -> String {
+    #[cfg(windows)]
+    {
+        use estats::{ESTATS_READS, FALLBACK_READS, REFUSED};
+        format!(
+            "acknowledged bytes: EStats reads {}, SIO_TCP_INFO fallback reads {} (EStats refused to \
+             this process on {} connections)",
+            ESTATS_READS.load(Ordering::SeqCst),
+            FALLBACK_READS.load(Ordering::SeqCst),
+            REFUSED.load(Ordering::SeqCst)
+        )
+    }
+    #[cfg(not(windows))]
+    String::from("acknowledged bytes: TCP_INFO tcpi_bytes_acked")
 }
 
 /// What one connection's stream has handed to the kernel, and whether its close was cut above
@@ -664,5 +981,72 @@ impl<S: AsyncWrite + Delivered + Unpin> AsyncWrite for Paced<S> {
         }
         let polled = Pin::new(&mut this.io).poll_shutdown(cx);
         this.paced(cx, polled, |()| 0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Review 4's LAN case, recorded on a Windows server with Linux clients reading at 0.75 and 0.9
+    /// of the standard floor: each line is SIO_TCP_INFO version 0's BytesOut, BytesRetrans and
+    /// BytesInFlight, the EStats Data read's result, EnableCollection and ThruBytesAcked, and the
+    /// client's own count of bytes received (tcpi_bytes_received) at the same moment.
+    const RECORDED: [(u64, u64, u64, u32, bool, u64, u64); 5] = [
+        // Plain, 0.75x, default receive buffer, at 242.0 s and 279.6 s.
+        (399_755, 1_510, 1, 0, true, 386_292, 386_292),
+        (447_935, 1_522, 1, 0, true, 432_884, 432_884),
+        // Plain, 0.9x, at 279.4 s.
+        (500_717, 1_532, 1, 0, true, 485_732, 485_732),
+        // TLS, 0.75x and 0.9x, at 279.3 s and 279.1 s.
+        (451_148, 70, 0, 0, true, 433_670, 433_670),
+        (520_377, 85, 0, 0, true, 503_816, 503_816),
+    ];
+
+    /// On Windows the count is the client's own: on every recorded line the figure chosen equals
+    /// what the client received, where BytesOut less BytesRetrans and BytesInFlight, the figure
+    /// before this one, ran 11,952 to 17,408 bytes ahead of it.
+    #[test]
+    fn windows_counts_exactly_what_a_slow_linux_client_received() {
+        for (out, retrans, in_flight, rc, on, thru, received) in RECORDED {
+            let reading = WindowsReading {
+                bytes_out: out,
+                bytes_retrans: retrans,
+                bytes_in_flight: in_flight,
+                estats_rc: rc,
+                estats_on: on,
+                thru_bytes_acked: thru,
+            };
+            let before = out - retrans - in_flight;
+            println!(
+                "received {received}: counted {:?}, the figure before {before} ({} ahead)",
+                windows_acknowledged(&reading),
+                before - received
+            );
+            assert!(before - received >= 11_952);
+            assert_eq!(windows_acknowledged(&reading), Some(received));
+        }
+    }
+
+    /// A read with collection off succeeds with undefined values (recorded: 25,896,178,900,598,896
+    /// after 100,000 bytes), and a failed read gives nothing: neither is a count.
+    #[test]
+    fn a_windows_read_with_collection_off_or_failed_is_no_count() {
+        let off = WindowsReading {
+            bytes_out: 100_000,
+            bytes_retrans: 0,
+            bytes_in_flight: 0,
+            estats_rc: 0,
+            estats_on: false,
+            thru_bytes_acked: 25_896_178_900_598_896,
+        };
+        assert_eq!(windows_acknowledged(&off), None);
+        let failed = WindowsReading {
+            estats_rc: 1168,
+            estats_on: true,
+            thru_bytes_acked: 100_000,
+            ..off
+        };
+        assert_eq!(windows_acknowledged(&failed), None);
     }
 }

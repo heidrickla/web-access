@@ -37,19 +37,19 @@ pub type Shared = Arc<App>;
 #[derive(Debug, Clone, Copy)]
 pub struct Peer(pub SocketAddr);
 
-/// The connection's place under `max_connections`. The connection's monitor gives it back once the
-/// socket is closed; an upgraded WebSocket gives it back earlier, once its RDP session is
-/// established.
-#[derive(Clone, Default)]
-pub struct ConnectionPermit(Arc<std::sync::Mutex<Option<tokio::sync::OwnedSemaphorePermit>>>);
+/// The connection's place under `max_connections`. Only the connection's monitor holds it, and
+/// gives it back once it has seen the socket closed with nothing queued, or has aborted it, an
+/// upgraded WebSocket's established session included.
+#[derive(Default)]
+pub struct ConnectionPermit {
+    _held: Option<tokio::sync::OwnedSemaphorePermit>,
+}
 
 impl ConnectionPermit {
     pub fn new(permit: tokio::sync::OwnedSemaphorePermit) -> Self {
-        Self(Arc::new(std::sync::Mutex::new(Some(permit))))
-    }
-
-    pub fn take(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
-        self.0.lock().unwrap_or_else(|p| p.into_inner()).take()
+        Self {
+            _held: Some(permit),
+        }
     }
 }
 
@@ -75,9 +75,10 @@ impl SignedIn {
         });
     }
 
-    /// This request showed a live sign-in.
+    /// This request showed a live sign-in: the lease is lifted, and a lease already lifted is
+    /// left as it is, with no change sent.
     pub fn mark(&self) {
-        self.0.send_replace(None);
+        self.0.send_if_modified(|until| until.take().is_some());
     }
 }
 
@@ -1446,12 +1447,8 @@ async fn ws_upgrade(
         .cloned()
         .unwrap_or_default();
     let on_upgrade = hyper::upgrade::on(&mut req);
-    // The connection keeps its place under max_connections until its session is established.
-    let permit = req
-        .extensions()
-        .get::<ConnectionPermit>()
-        .cloned()
-        .unwrap_or_default();
+    // The connection's place under max_connections stays with its monitor for the session's whole
+    // life: the browser leg's kernel queue is the monitor's to bound.
     let holders = req.extensions().get::<crate::monitor::Holders>().cloned();
 
     // Registered NOW, before anything is read from the socket, so revocation, sign-out or an import
@@ -1486,7 +1483,6 @@ async fn ws_upgrade(
             token_hash: &token_hash,
             peer,
             live_id,
-            setup_permit: permit,
             pacing,
         };
         if let Err(e) = session.run(ws, ended).await {

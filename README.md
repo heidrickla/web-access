@@ -124,7 +124,7 @@ From an elevated prompt in `C:\Program Files\web-access`, with `<config>` usuall
 | `web-access-proxy.exe reset-credentials <config>` | start a credential store nothing can open over |
 | `web-access-proxy.exe local-account <config> <name> [--admin]` | create a local account, or reset its password |
 
-The Windows service runs `web-access-proxy.exe --service <config>`.
+The Windows service runs `web-access-proxy.exe --service <config>`, as `NT AUTHORITY\LocalService`. The proxy counts what each client has acknowledged through the connection's extended TCP statistics, which Windows lets that account and an elevated process turn on; run from a console, it needs an elevated prompt. At start it checks the count over a loopback connection to itself, and refuses to start, saying why, when the count is refused or reads back wrong.
 
 ## Local accounts
 
@@ -144,7 +144,7 @@ With `allow_local_accounts = true`, the `[directory]` section may be left out en
 | `admins` | accounts that are always administrators |
 | `data_dir` | database location; defaults to the directory holding the config |
 | `allow_local_accounts` | let local accounts sign in; default false |
-| `max_connections` | connections served at once, 1 to 4096, default 1024; a WebSocket counts until its RDP session is connected. On Linux the process needs 4 x `max_connections` + 64 file descriptors: it raises its soft limit to the hard one, and refuses to start, naming the setting, when that is not enough (`LimitNOFILE=` in a systemd unit) |
+| `max_connections` | connections served at once, 1 to 4096, default 1024; an RDP session's connection counts for the session's whole life. On Linux the process needs 4 x `max_connections` + 64 file descriptors: it raises its soft limit to the hard one, and refuses to start, naming the setting, when that is not enough (`LimitNOFILE=` in a systemd unit) |
 | `audit_days` | days the activity log keeps an entry, 1 to 1830, default 400 |
 | `[https]` | `cert` (PEM, the server certificate first, then its chain) and `key` (PEM, unencrypted) |
 | `[tls]` | how RDP servers' certificates are checked: `verify = "ca"` with `ca_bundle`, or `"insecure"`. No default |
@@ -263,7 +263,7 @@ It builds the proxy, takes the version from `Cargo.toml`, stamps the source revi
 | Data directory | `%ProgramData%\web-access`: SYSTEM and Administrators full control, LocalService (the account the service runs as) modify, inherited by the files in it. Each install applies this list again. Kept on uninstall |
 | Config | never replaced by an install or an upgrade, and kept on uninstall |
 | Runtime | nothing to install: the C runtime is linked into the exe |
-| Service | `WebAccessProxy`, auto-start, running as `NT AUTHORITY\LocalService`, restarted a minute after the process ends unexpectedly |
+| Service | `WebAccessProxy`, auto-start, running as `NT AUTHORITY\LocalService`, restarted a minute after the process ends unexpectedly. The service must run as this account (or another Windows lets turn on the per-connection TCP statistics the proxy reads): under a normal user's account it refuses to start |
 | Service arguments | `--service "[ProgramData]\web-access\config.toml"` |
 | First install | the service is not started: the config has to be written first |
 | Upgrade | the new version is installed, then the old one removed; the service is stopped, replaced and started again. A start that fails (a config still to be edited) is in the service log and does not fail the upgrade; an upgrade that fails leaves the old version installed |

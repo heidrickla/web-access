@@ -75,8 +75,9 @@ libc = "0.2"
 [target.'cfg(windows)'.dependencies]
 windows-service = "0.8"
 # DPAPI for the local wrap of the master key, console echo control for passphrase prompts, and
-# what a client has acknowledged (SIO_TCP_INFO).
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_System_Console", "Win32_System_Antimalware", "Win32_System_Registry", "Win32_Networking_WinSock", "Win32_System_IO"] }
+# what a client has acknowledged (RFC 4898 extended statistics through the IP Helper API) and a
+# connection's state (SIO_TCP_INFO).
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_System_Console", "Win32_System_Antimalware", "Win32_System_Registry", "Win32_Networking_WinSock", "Win32_System_IO", "Win32_NetworkManagement_IpHelper"] }
 
 # tools/deny-patched runs the advisory check with the patched crates as their crates.io releases.
 # patches/ holds patched dependencies and tests/client-rsa is built inside an IronRDP clone: neither is a member.
