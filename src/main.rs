@@ -40,6 +40,7 @@ mod saml;
 mod scan;
 mod server;
 mod settings;
+mod socket;
 mod sso;
 mod store;
 mod vault;

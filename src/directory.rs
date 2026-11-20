@@ -5,7 +5,7 @@
 //! account, which is what makes revoking the account in AD revoke access here.
 
 use crate::config::DirectoryConfig;
-use ldap3::{Ldap, LdapConnAsync, LdapConnSettings, Scope, SearchEntry};
+use ldap3::{Ldap, LdapConnAsync, LdapConnSettings, Scope, SearchEntry, StdStream};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::{DigitallySignedStruct, DistinguishedName, SignatureScheme};
 use rustls_pki_types::pem::PemObject;
@@ -450,7 +450,7 @@ impl Directory {
     /// Connect to the first domain controller that answers, starting with the last one that did.
     /// Each is given its share of what is left before `until`, split among those not yet tried,
     /// and at most `timeout_secs`.
-    async fn connect(&self, until: Instant) -> Result<Ldap> {
+    async fn connect(&self, until: Instant) -> Result<(LdapConnAsync, Ldap)> {
         let mut last = String::from("no domain controller configured");
         let order = try_order(self.cfg.urls.len(), self.preferred.load(Ordering::Relaxed));
         let count = order.len();
@@ -462,22 +462,40 @@ impl Directory {
                 break;
             }
             let share = left / u32::try_from(count - tried).unwrap_or(u32::MAX);
-            let settings = LdapConnSettings::new()
-                .set_conn_timeout(self.timeout().min(share))
-                .set_config(Arc::clone(&self.tls));
-            match LdapConnAsync::with_settings(settings, url).await {
-                Ok((conn, ldap)) => {
-                    ldap3::drive!(conn);
+            let opened = tokio::time::timeout(self.timeout().min(share), self.open_controller(url))
+                .await
+                .map_err(Into::into)
+                .and_then(|result| result);
+            match opened {
+                Ok(connection) => {
                     self.preferred.store(index, Ordering::Relaxed);
-                    return Ok(ldap);
+                    return Ok(connection);
                 }
-                Err(e) => {
-                    tracing::warn!(%url, error = %e, "domain controller unreachable");
-                    last = format!("{url}: {e}");
+                Err(error) => {
+                    tracing::warn!(%url, %error, "domain controller unreachable");
+                    last = format!("{url}: {error}");
                 }
             }
         }
         Err(DirError::Unreachable(last))
+    }
+
+    async fn open_controller(
+        &self,
+        url: &str,
+    ) -> std::result::Result<(LdapConnAsync, Ldap), Box<dyn std::error::Error + Send + Sync>> {
+        let url = url::Url::parse(url)?;
+        let host = url
+            .host_str()
+            .filter(|host| !host.is_empty())
+            .unwrap_or("localhost");
+        let stream =
+            crate::socket::connect(format!("{host}:{}", url.port().unwrap_or(636))).await?;
+        crate::socket::abortive_close(&stream)?;
+        let settings = LdapConnSettings::new()
+            .set_config(Arc::clone(&self.tls))
+            .set_std_stream(StdStream::Tcp(stream.into_std()?));
+        Ok(LdapConnAsync::from_url_with_settings(settings, &url).await?)
     }
 
     async fn bind(
@@ -605,27 +623,30 @@ impl Directory {
         let bind_name = self
             .sign_in_name(typed)
             .ok_or(DirError::InvalidCredentials)?;
-        let mut ldap = self.connect(until).await?;
-        let outcome = async {
-            self.bind(&mut ldap, &bind_name, password, until).await?;
-            let (domain, short) = self.whoami(&mut ldap, until).await?;
-            if let (Some(nb), Some(domain)) = (&self.cfg.netbios, &domain) {
-                if !nb.eq_ignore_ascii_case(domain) {
-                    return Err(DirError::OtherDomain(format!("{domain}\\{short}")));
+        let (connection, mut ldap) = self.connect(until).await?;
+        drive(connection, async move {
+            let outcome = async {
+                self.bind(&mut ldap, &bind_name, password, until).await?;
+                let (domain, short) = self.whoami(&mut ldap, until).await?;
+                if let (Some(nb), Some(domain)) = (&self.cfg.netbios, &domain) {
+                    if !nb.eq_ignore_ascii_case(domain) {
+                        return Err(DirError::OtherDomain(format!("{domain}\\{short}")));
+                    }
                 }
+                // An account may read its own entry, so no service account is needed here.
+                let account = self.find(&mut ldap, &short, until).await?.ok_or_else(|| {
+                    DirError::Protocol("bound, but the account's entry was not found".into())
+                })?;
+                if !account.usable() {
+                    return Err(DirError::InvalidCredentials);
+                }
+                Ok(account)
             }
-            // An account may read its own entry, so no service account is needed here.
-            let account = self.find(&mut ldap, &short, until).await?.ok_or_else(|| {
-                DirError::Protocol("bound, but the account's entry was not found".into())
-            })?;
-            if !account.usable() {
-                return Err(DirError::InvalidCredentials);
-            }
-            Ok(account)
-        }
-        .await;
-        let _ = ldap.unbind().await;
-        outcome
+            .await;
+            let _ = ldap.with_timeout(self.wait(until)).unbind().await;
+            outcome
+        })
+        .await
     }
 
     /// Look accounts up with the service account. None for an account that no longer exists. Any
@@ -700,39 +721,58 @@ impl Directory {
             .as_deref()
             .and_then(normalize_username)
             .ok_or_else(|| DirError::Config("no service_account configured".into()))?;
-        let mut ldap = self.connect(opened).await?;
-        let outcome = async {
-            self.bind(
-                &mut ldap,
-                &self.bind_name(&service),
-                service_password,
-                opened,
-            )
-            .await
-            .map_err(|e| match e {
-                DirError::InvalidCredentials => {
-                    DirError::Config("the service account's password was refused".into())
+        let (connection, mut ldap) = self.connect(opened).await?;
+        drive(connection, async move {
+            let outcome = async {
+                self.bind(
+                    &mut ldap,
+                    &self.bind_name(&service),
+                    service_password,
+                    opened,
+                )
+                .await
+                .map_err(|e| match e {
+                    DirError::InvalidCredentials => {
+                        DirError::Config("the service account's password was refused".into())
+                    }
+                    DirError::Refused(r) => DirError::Config(format!(
+                        "the service account was refused: {r} (data {})",
+                        r.code()
+                    )),
+                    other => other,
+                })?;
+                let mut out = Vec::with_capacity(accounts.len());
+                for (name, sid) in accounts {
+                    let search = until.unwrap_or_else(|| Instant::now() + self.timeout());
+                    let found = match sid {
+                        Some(sid) => self.find_sid(&mut ldap, sid, name, search).await,
+                        None => self.find(&mut ldap, name, search).await,
+                    };
+                    out.push((name.clone(), found));
                 }
-                DirError::Refused(r) => DirError::Config(format!(
-                    "the service account was refused: {r} (data {})",
-                    r.code()
-                )),
-                other => other,
-            })?;
-            let mut out = Vec::with_capacity(accounts.len());
-            for (name, sid) in accounts {
-                let search = until.unwrap_or_else(|| Instant::now() + self.timeout());
-                let found = match sid {
-                    Some(sid) => self.find_sid(&mut ldap, sid, name, search).await,
-                    None => self.find(&mut ldap, name, search).await,
-                };
-                out.push((name.clone(), found));
+                Ok(out)
             }
-            Ok(out)
+            .await;
+            let closing = until.unwrap_or_else(|| Instant::now() + self.timeout());
+            let _ = ldap.with_timeout(self.wait(closing)).unbind().await;
+            outcome
+        })
+        .await
+    }
+}
+
+/// Keep the LDAP driver in the same future as its caller so cancellation closes the socket.
+async fn drive<T>(connection: LdapConnAsync, work: impl std::future::Future<Output = T>) -> T {
+    tokio::pin!(work);
+    tokio::select! {
+        biased;
+        outcome = &mut work => outcome,
+        ended = connection.drive() => {
+            if let Err(error) = ended {
+                tracing::warn!(%error, "directory connection ended");
+            }
+            work.await
         }
-        .await;
-        let _ = ldap.unbind().await;
-        outcome
     }
 }
 

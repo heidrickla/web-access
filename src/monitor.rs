@@ -285,8 +285,8 @@ impl Monitor {
     }
 }
 
-/// How often the monitor reads the kernel's figures: a client is cut within this of falling a
-/// floor behind, and a drained connection's slot comes back within it.
+/// How often the monitor reads the kernel's figures. Graceful release needs a sample to send
+/// the FIN and a later sample to see its acknowledgement.
 pub const MONITOR_STEP: Duration = Duration::from_millis(250);
 
 /// The floor as a running count while bytes wait for the client, in bytes times the window's

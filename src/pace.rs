@@ -138,7 +138,7 @@ impl Delivered for tokio::net::TcpStream {
 
 /// SO_LINGER of zero: the close sends a reset and frees the socket's queue.
 fn abort(stream: &tokio::net::TcpStream) {
-    if let Err(e) = socket2::SockRef::from(stream).set_linger(Some(Duration::ZERO)) {
+    if let Err(e) = crate::socket::abortive_close(stream) {
         tracing::debug!(error = %e, "could not make the close abortive");
     }
 }
@@ -893,6 +893,19 @@ impl<S> Drop for Paced<S> {
         if let (Some(w), Some(_)) = (&self.watch, self.since) {
             w.add(&w.stalled, false);
         }
+    }
+}
+
+#[cfg(all(test, any(target_os = "linux", windows)))]
+impl Paced<tokio::net::TcpStream> {
+    pub fn send_buffer_and_queue(&self) -> (usize, u64) {
+        let socket = socket2::SockRef::from(&self.io);
+        let acks = Acks::of(&self.io).unwrap();
+        let sample = figures(&socket, &acks).expect("the server's acknowledgement count");
+        let queued = sample
+            .queued
+            .unwrap_or_else(|| self.ledger.written().saturating_sub(sample.acknowledged));
+        (socket.send_buffer_size().unwrap(), queued)
     }
 }
 

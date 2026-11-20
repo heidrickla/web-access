@@ -4,7 +4,7 @@ Browser-based RDP with no third party in the session. Users sign in with their A
 
 Design record: `docs/architecture.md`.
 
-Availability under a flood is not yet bounded. What an unauthenticated sender can make the proxy hold is bounded (`docs/bounds.md`), but enough senders can still keep other users from being served, so put the proxy on an internal network or behind an authenticating front end until that work on the roadmap is done.
+Run the proxy on an internal network or behind an authenticating front end. The connection, request and send-queue budgets are in [Resource bounds](docs/bounds.md).
 
 ## Shape
 

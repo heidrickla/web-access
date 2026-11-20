@@ -11,7 +11,7 @@ use std::future::Future;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::net::{TcpStream, UdpSocket};
+use tokio::net::UdpSocket;
 use tokio::sync::watch;
 use tokio::time::{sleep, timeout, timeout_at, Instant};
 
@@ -183,7 +183,7 @@ async fn answers(target: &Target, plan: &Plan) -> bool {
         let addr = crate::resolve::resolve_one(&target.host, target.port)
             .await
             .ok()?;
-        TcpStream::connect(addr).await.ok()
+        crate::socket::connect(addr).await.ok()
     };
     matches!(timeout(plan.probe_timeout, reach).await, Ok(Some(_)))
 }
@@ -200,6 +200,11 @@ pub async fn wake(target: &Target, plan: &Plan) -> Result<Outcome, String> {
     let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))
         .await
         .map_err(unsent)?;
+    crate::socket::limit_send_buffer(
+        &socket2::SockRef::from(&socket),
+        crate::socket::SOCKET_SEND_BUFFER_BYTES,
+    )
+    .map_err(unsent)?;
     socket.set_broadcast(true).map_err(unsent)?;
     let packet = magic_packet(&target.wake.mac);
     socket.send_to(&packet, to).await.map_err(unsent)?;

@@ -52,7 +52,7 @@ async fn watchdog<F: std::future::Future<Output = ()>>(test: F) {
 }
 
 /// A PEM pair made for the tests with openssl; it protects nothing.
-fn test_acceptor() -> tokio_rustls::TlsAcceptor {
+pub(crate) fn test_acceptor() -> tokio_rustls::TlsAcceptor {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let certs = CertificateDer::pem_slice_iter(
         include_str!("../tests/fixtures/localhost-cert.pem").as_bytes(),
@@ -534,7 +534,6 @@ async fn a_reader_at_twice_the_standard_floor_keeps_its_connection() {
 /// and the client's end.
 async fn tls_pair(
     pace: Pace,
-    send_buffer: usize,
 ) -> (
     Paced<tokio_rustls::server::TlsStream<Paced<TcpStream>>>,
     tokio_rustls::client::TlsStream<TcpStream>,
@@ -543,7 +542,8 @@ async fn tls_pair(
     let addr = listener.local_addr().unwrap();
     let raw = tcp(addr, Some(CLIENT_RCVBUF)).await.unwrap();
     let (accepted, _) = listener.accept().await.unwrap();
-    tune_accepted(&accepted, send_buffer);
+    // Keep the queue small enough to fill, above the kernel's minimum.
+    tune_accepted(&accepted, 8 * 1024).unwrap();
     let name = ServerName::try_from("localhost").unwrap();
     let (server, client) = tokio::join!(
         test_acceptor().accept(Paced::new(accepted, pace, None)),
@@ -560,7 +560,7 @@ async fn tls_pair(
 #[tokio::test]
 async fn a_close_a_client_never_reads_ends_within_a_window() {
     watchdog(async {
-        let (mut server, _client) = tls_pair(PACE, 4096).await;
+        let (mut server, _client) = tls_pair(PACE).await;
         let n = server.write(&[7u8; 60 * 1024]).await.unwrap();
         let started = Instant::now();
         let e = server
@@ -586,7 +586,7 @@ async fn a_close_ends_at_its_deadline_even_for_a_reader_above_the_floor() {
             floor_bytes: 1024,
             ..PACE
         };
-        let (mut server, mut client) = tls_pair(pace, 4096).await;
+        let (mut server, mut client) = tls_pair(pace).await;
         let n = server.write(&[7u8; 60 * 1024]).await.unwrap();
         // 2 KiB every 250 ms: 8 KiB/s, eight times this floor.
         let reader = tokio::spawn(async move {
@@ -624,11 +624,11 @@ struct FakeServer {
 }
 
 /// An X.224 Connection Confirm selecting TLS.
-const CONFIRM: [u8; 19] = [
+pub(crate) const CONFIRM: [u8; 19] = [
     3, 0, 0, 19, 14, 0xD0, 0, 0, 0x12, 0x34, 0, 2, 0, 8, 0, 1, 0, 0, 0,
 ];
 /// An X.224 Connection Request with no cookie and no negotiation.
-const REQUEST: [u8; 11] = [3, 0, 0, 11, 6, 0xE0, 0, 0, 0, 0, 0];
+pub(crate) const REQUEST: [u8; 11] = [3, 0, 0, 11, 6, 0xE0, 0, 0, 0, 0, 0];
 
 async fn fake_server() -> FakeServer {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -958,6 +958,69 @@ async fn a_relay_whose_server_reads_above_the_floor_is_kept() {
             "the server's side closed"
         );
         sender.abort();
+    })
+    .await;
+}
+
+/// Return a slot after a sample sees the writer gone with data still waiting on loopback.
+#[cfg(any(target_os = "linux", windows))]
+#[tokio::test]
+async fn a_drained_connection_returns_its_slot_within_the_published_bound() {
+    use crate::monitor::Monitor;
+    use crate::pace::Acks;
+    use crate::web::ConnectionPermit;
+    use tokio::sync::Semaphore;
+
+    watchdog(async {
+        let row = include_str!("../docs/bounds.md")
+            .lines()
+            .find(|line| line.starts_with("| connection permits ("))
+            .unwrap();
+        let seconds = row.split_once("`max_connections` / ").unwrap().1;
+        let sampling =
+            Duration::from_secs_f64(seconds.split_once(" s").unwrap().0.parse().unwrap());
+        // Allow for loopback ACKs (including delayed ACK) and timer scheduling.
+        let bound = sampling + Duration::from_millis(100);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut client = tcp(listener.local_addr().unwrap(), Some(CLIENT_RCVBUF))
+            .await
+            .unwrap();
+        let (server, peer) = listener.accept().await.unwrap();
+        server.set_nodelay(true).unwrap();
+        let acks = Acks::enable(&server).unwrap();
+
+        let slots = Arc::new(Semaphore::new(1));
+        let permit = ConnectionPermit::new(Arc::clone(&slots).try_acquire_owned().unwrap());
+        let (monitor, watched) =
+            Monitor::new(&server, acks, permit, None, Pace::STANDARD, None, peer).unwrap();
+        let mut server =
+            Paced::monitored(server, Pace::STANDARD, None, watched.ledger, watched.hold);
+        let payload = vec![7; 32 * 1024];
+        server.write_all(&payload).await.unwrap();
+        assert!(server.send_buffer_and_queue().1 > 0);
+        let monitor = monitor.run();
+        tokio::pin!(monitor);
+        assert!(futures_util::poll!(monitor.as_mut()).is_pending());
+        drop(server);
+        // Let the holder-release sample run while the receive window still holds up the queue.
+        assert!(futures_util::poll!(monitor.as_mut()).is_pending());
+
+        let mut read = vec![0; payload.len()];
+        client.read_exact(&mut read).await.unwrap();
+        let last_read = Instant::now();
+        assert_eq!(read, payload);
+        assert_eq!(slots.available_permits(), 0);
+        tokio::time::timeout(Duration::from_secs(2), monitor)
+            .await
+            .unwrap();
+        let returned = last_read.elapsed();
+        assert_eq!(slots.available_permits(), 1);
+        assert_eq!(client.read(&mut [0]).await.unwrap(), 0);
+        println!("loopback slot returned in {returned:?}; bound with test allowance {bound:?}");
+        assert!(
+            returned <= bound,
+            "slot returned in {returned:?}, past {bound:?}"
+        );
     })
     .await;
 }
@@ -1441,7 +1504,7 @@ async fn kernel_send_buffer() -> usize {
         .await
         .unwrap();
     let (accepted, _) = listener.accept().await.unwrap();
-    tune_accepted(&accepted, crate::server::SOCKET_SEND_BUFFER_BYTES);
+    tune_accepted(&accepted, crate::socket::SOCKET_SEND_BUFFER_BYTES).unwrap();
     socket2::SockRef::from(&accepted)
         .send_buffer_size()
         .unwrap()
@@ -1952,7 +2015,7 @@ async fn lossy_link_measurement() {
         .and_then(|s| s.parse().ok())
         .unwrap_or(90);
     let stream = TcpStream::connect(peer).await.unwrap();
-    tune_accepted(&stream, crate::server::SOCKET_SEND_BUFFER_BYTES);
+    tune_accepted(&stream, crate::socket::SOCKET_SEND_BUFFER_BYTES).unwrap();
     let raw = raw_handle(&stream);
     let watch = Arc::new(Watch::default());
     let (monitor, watched) = Monitor::new(
@@ -2020,18 +2083,18 @@ async fn an_accepted_socket_has_its_send_buffer_set() {
     let before = socket2::SockRef::from(&accepted)
         .send_buffer_size()
         .unwrap();
-    tune_accepted(&accepted, crate::server::SOCKET_SEND_BUFFER_BYTES);
+    tune_accepted(&accepted, crate::socket::SOCKET_SEND_BUFFER_BYTES).unwrap();
     let after = socket2::SockRef::from(&accepted)
         .send_buffer_size()
         .unwrap();
     println!(
         "send buffer: {before} bytes as accepted, {after} once set to {}",
-        crate::server::SOCKET_SEND_BUFFER_BYTES
+        crate::socket::SOCKET_SEND_BUFFER_BYTES
     );
     // What the kernel reports is the published figure, or less where Linux's net.core.wmem_max
     // caps what is set.
     assert_ne!(after, before, "the send buffer was left as accepted");
-    assert!(after <= crate::server::SOCKET_SEND_BUFFER_BYTES, "{after}");
+    assert!(after <= crate::socket::SOCKET_SEND_BUFFER_BYTES, "{after}");
 }
 
 /// What the kernel holds for a client that never reads, measured in the kernel's own table for
@@ -2073,7 +2136,7 @@ async fn a_never_reading_client_holds_at_most_the_send_buffer_in_the_kernel() {
             "the kernel holds {queued} bytes queued for the client (send buffer reported as {reported})"
         );
         assert!(
-            queued <= reported && reported <= crate::server::SOCKET_SEND_BUFFER_BYTES,
+            queued <= reported && reported <= crate::socket::SOCKET_SEND_BUFFER_BYTES,
             "{queued} queued, {reported} reported"
         );
         drop(c);

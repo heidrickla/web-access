@@ -556,12 +556,13 @@ impl Session<'_> {
                 SessionError::Timeout(what),
             ))
         };
-        let tcp = match timeout(SERVER_CONNECT, TcpStream::connect(addr)).await {
+        let tcp = match timeout(SERVER_CONNECT, crate::socket::connect(addr)).await {
             Ok(Ok(tcp)) => tcp,
             Ok(Err(e)) => return Err(Box::new((wsa_error(&e), e.into()))),
             Err(_) => return Err(timed_out("connecting to the server")),
         };
-        tune(&tcp);
+        crate::socket::abortive_close(&tcp).map_err(|e| Box::new((wsa_error(&e), e.into())))?;
+        crate::socket::tune_tcp(&tcp);
         // The leg's count of acknowledged bytes, on before its first byte; a host that refuses it
         // ends the session rather than guard the leg on another figure.
         if let Err(e) = crate::pace::Acks::enable(&tcp) {
@@ -635,27 +636,6 @@ impl Session<'_> {
         }
         let _ = ws.close(None).await;
         Err(error)
-    }
-}
-
-/// Idle time before the first keepalive probe, and the time between probes. With the platform's
-/// retry count (10 on Windows, 9 on Linux) a vanished peer is found in about three minutes.
-const KEEPALIVE_IDLE: Duration = Duration::from_secs(60);
-const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
-
-/// Both legs of a relay, and every accepted connection: an input event waits for nothing, and a
-/// peer that vanished (a laptop closed, a NAT entry dropped) is found instead of holding a
-/// connection slot for good.
-pub fn tune(stream: &TcpStream) {
-    let keepalive = socket2::TcpKeepalive::new()
-        .with_time(KEEPALIVE_IDLE)
-        .with_interval(KEEPALIVE_INTERVAL);
-    let socket = socket2::SockRef::from(stream);
-    if let Err(e) = stream
-        .set_nodelay(true)
-        .and_then(|()| socket.set_tcp_keepalive(&keepalive))
-    {
-        tracing::debug!(error = %e, "could not set TCP options");
     }
 }
 
@@ -1499,9 +1479,93 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let stream = TcpStream::connect(addr).await.unwrap();
-        tune(&stream);
+        crate::socket::tune_tcp(&stream);
         assert!(stream.nodelay().unwrap());
         assert!(socket2::SockRef::from(&stream).keepalive().unwrap());
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    #[tokio::test]
+    async fn the_server_legs_kernel_queue_stays_within_its_send_buffer() {
+        use crate::availability::{test_acceptor, CONFIRM, REQUEST};
+        use crate::pace::WRITE_CHUNK_BYTES;
+        use crate::socket::SOCKET_SEND_BUFFER_BYTES;
+
+        const WARM: usize = 8 * 1024 * 1024;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (drained, warm) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (mut tcp, _) = listener.accept().await.unwrap();
+            let mut request = [0; REQUEST.len()];
+            tcp.read_exact(&mut request).await.unwrap();
+            assert_eq!(request, REQUEST);
+            tcp.write_all(&CONFIRM).await.unwrap();
+            let mut tls = test_acceptor().accept(tcp).await.unwrap();
+            let mut chunk = vec![0; WRITE_CHUNK_BYTES];
+            for _ in 0..WARM / WRITE_CHUNK_BYTES {
+                tls.read_exact(&mut chunk).await.unwrap();
+            }
+            drained.send(()).unwrap();
+            std::future::pending::<()>().await;
+        });
+        let app = crate::web::tests::build_app([9; 32], "testhost", "", true, "");
+        let user = signed_in(&app, "jdoe").0;
+        let user = app.store.user_by_id(user).unwrap().unwrap();
+        let session = Session {
+            app: &app,
+            user: &user,
+            token_hash: &[],
+            peer: addr,
+            live_id: 0,
+            pacing: Pacing::default(),
+        };
+        let (mut tls, _) = session.reach(addr, &REQUEST, "localhost").await.unwrap();
+        let initial = tls.get_ref().0.send_buffer_and_queue().0;
+        let chunk = vec![0; WRITE_CHUNK_BYTES];
+        timeout(Duration::from_secs(15), async {
+            for _ in 0..WARM / WRITE_CHUNK_BYTES {
+                tls.write_all(&chunk).await.unwrap();
+            }
+            tls.flush().await.unwrap();
+            warm.await.unwrap();
+        })
+        .await
+        .expect("the server did not finish reading");
+        // The receiver keeps its socket open and stops reading. Fill the sender until it waits.
+        let mut peak = 0;
+        let blocked = timeout(Duration::from_millis(500), async {
+            loop {
+                tls.write_all(&chunk).await.unwrap();
+                tls.flush().await.unwrap();
+                peak = peak.max(tls.get_ref().0.send_buffer_and_queue().1);
+            }
+        })
+        .await;
+        let (read_back, queued) = tls.get_ref().0.send_buffer_and_queue();
+        peak = peak.max(queued);
+        server.abort();
+        assert!(
+            blocked.is_err() && queued > 0,
+            "the send queue never backed up"
+        );
+        let extra = if cfg!(windows) { WRITE_CHUNK_BYTES } else { 0 };
+        println!(
+            "server leg send buffer {initial} before transfer, {read_back} under load, peak queued {peak}, write allowance {extra}"
+        );
+        println!("{}", crate::pace::ack_source());
+        assert!(
+            peak <= (read_back + extra) as u64,
+            "the queue exceeded the read-back"
+        );
+        assert!(
+            peak <= (SOCKET_SEND_BUFFER_BYTES + extra) as u64,
+            "the queue exceeded the configured bound"
+        );
+        assert_eq!(read_back, initial, "the kernel changed the send buffer");
+        if cfg!(windows) {
+            assert_eq!(initial, SOCKET_SEND_BUFFER_BYTES);
+        }
     }
 
     #[tokio::test]

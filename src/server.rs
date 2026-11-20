@@ -5,6 +5,7 @@ use crate::app::App;
 use crate::config::Config;
 use crate::monitor::{Holders, Lease, Monitor, Watched};
 use crate::pace::{figures, Acks, EnableAcks, Ledger, Pace, Paced, Pacing, Watch};
+use crate::socket::{self, SOCKET_SEND_BUFFER_BYTES};
 use crate::store::now;
 use crate::web::{ConnectionPermit, Peer, SignedIn};
 
@@ -116,7 +117,7 @@ pub async fn run(
 
     let limits = Limits::new(app.cfg.max_connections);
     let router = crate::web::router(Arc::clone(&app));
-    let listener = tokio::net::TcpListener::bind(&listen)
+    let listener = socket::listen(&listen)
         .await
         .map_err(|e| format!("listening on {listen}: {e}"))?;
     info!(%listen, https = acceptor.is_some(), max_connections = limits.max_connections, "listening");
@@ -163,11 +164,6 @@ pub const ANONYMOUS_LEASE: Duration = Duration::from_secs(
         + crate::web::REQUEST_DEADLINE.as_secs()
         + crate::pace::WRITE_WINDOW.as_secs(),
 );
-
-/// Each accepted socket's kernel send buffer as the kernel reports it, set rather than left to
-/// autotuning: the most the kernel queues for a client that does not read, and about 20 Mbit/s to
-/// a client 100 ms away. Linux doubles what is set, so it is given half.
-pub const SOCKET_SEND_BUFFER_BYTES: usize = 256 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct Limits {
@@ -256,7 +252,13 @@ pub async fn accept_loop(
                     drop(stream);
                     continue;
                 };
-                tune_accepted(&stream, limits.send_buffer);
+                if let Err(e) = tune_accepted(&stream, limits.send_buffer) {
+                    if let Some(skipped) = uncounted.admit(std::time::Instant::now()) {
+                        error!(%peer, error = %e, earlier_unlogged = skipped,
+                            "could not limit the send buffer; closing the connection");
+                    }
+                    continue;
+                }
                 // The client's acknowledged bytes are counted from before the first byte is
                 // written, exactly, or the connection is not served: no floor runs on a figure
                 // that can run ahead of the client.
@@ -328,16 +330,10 @@ pub async fn accept_loop(
 /// The socket options every accepted connection gets: no-delay and keepalive as both relay legs
 /// have, and a send buffer the kernel reports as `send_buffer` bytes, or less where Linux's
 /// `net.core.wmem_max` caps it.
-pub fn tune_accepted(stream: &tokio::net::TcpStream, send_buffer: usize) {
-    crate::proxy::tune(stream);
-    // Linux reserves twice what is set, for its own bookkeeping, and reports that.
-    let set = match cfg!(target_os = "linux") {
-        true => send_buffer / 2,
-        false => send_buffer,
-    };
-    if let Err(e) = socket2::SockRef::from(stream).set_send_buffer_size(set) {
-        debug!(error = %e, "could not set the send buffer");
-    }
+pub fn tune_accepted(stream: &tokio::net::TcpStream, send_buffer: usize) -> std::io::Result<()> {
+    socket::limit_send_buffer(&socket2::SockRef::from(stream), send_buffer)?;
+    socket::tune_tcp(stream);
+    Ok(())
 }
 
 /// One accepted connection's place, router, limits, lease, the tasks holding its stream and its
@@ -457,12 +453,14 @@ pub async fn check_acks(enable: EnableAcks) -> Result<(), String> {
     let failed =
         |what: String| format!("the start-up check of acknowledged bytes: {what}; {ACKS_NEEDED}");
     let local = |e: std::io::Error| failed(format!("a loopback connection: {e}"));
-    let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+    let listener = socket::listen((std::net::Ipv4Addr::LOCALHOST, 0))
         .await
         .map_err(local)?;
     let addr = listener.local_addr().map_err(local)?;
-    let (client, accepted) = tokio::join!(tokio::net::TcpStream::connect(addr), listener.accept());
+    let (client, accepted) = tokio::join!(socket::connect(addr), listener.accept());
     let (mut client, (mut server, _)) = (client.map_err(local)?, accepted.map_err(local)?);
+    socket::limit_send_buffer(&socket2::SockRef::from(&server), SOCKET_SEND_BUFFER_BYTES)
+        .map_err(local)?;
     let acks = enable(&server).map_err(|e| failed(format!("{e}")))?;
     let mut got = vec![0u8; ACKS_CHECK_BYTES];
     let (wrote, read) = tokio::time::timeout(ACKS_CHECK_DEADLINE, async {
