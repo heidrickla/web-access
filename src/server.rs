@@ -945,6 +945,8 @@ mod tests {
     use super::*;
     use crate::web::tests::{signed_in, test_app};
     use rustls_pki_types::pem::PemObject;
+
+    static STARTUP_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     use rustls_pki_types::{CertificateDer, PrivateKeyDer};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -956,6 +958,7 @@ mod tests {
     /// reads back exactly the bytes written.
     #[tokio::test]
     async fn the_start_check_reads_back_what_was_written() {
+        let _test = STARTUP_TESTS.lock().await;
         let checked = check_acks(Acks::enable).await;
         println!("{checked:?}; {}", crate::pace::ack_source());
         checked.unwrap();
@@ -964,6 +967,7 @@ mod tests {
     /// A host that refuses the count does not start, and says what it needs.
     #[tokio::test]
     async fn the_start_check_refuses_a_host_that_refuses_the_count() {
+        let _test = STARTUP_TESTS.lock().await;
         let refused = check_acks(Acks::refuse).await.unwrap_err();
         println!("{refused}");
         assert!(refused.contains("refused by the test"), "{refused}");
@@ -993,6 +997,7 @@ mod tests {
     /// A count that reads back anything but the bytes written does not start either.
     #[tokio::test]
     async fn the_start_check_refuses_a_count_that_reads_back_wrong() {
+        let _test = STARTUP_TESTS.lock().await;
         let wrong = check_acks(Acks::enable_skewed).await.unwrap_err();
         println!("{wrong}");
         assert!(
@@ -1004,6 +1009,7 @@ mod tests {
     #[cfg(any(target_os = "linux", windows))]
     #[tokio::test]
     async fn delayed_exact_readback_fails_at_the_startup_deadline() {
+        let _test = STARTUP_TESTS.lock().await;
         static READS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         fn delayed(socket: &socket2::Socket, acks: &Acks) -> Option<crate::pace::Figures> {
             let exact = figures(socket, acks);
@@ -1028,11 +1034,16 @@ mod tests {
         assert!(error.contains("deadline"), "{error}");
         assert!(started.elapsed() < Duration::from_millis(1500));
         assert_eq!(READS.load(std::sync::atomic::Ordering::SeqCst), 1);
+        tokio::time::timeout(Duration::from_secs(3), STARTUP_WORKERS.acquire())
+            .await
+            .expect("the delayed readback worker did not return")
+            .unwrap();
     }
 
     #[cfg(any(target_os = "linux", windows))]
     #[tokio::test]
     async fn delayed_synchronous_setup_fails_at_the_startup_deadline() {
+        let _test = STARTUP_TESTS.lock().await;
         static SETUPS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         fn delayed(stream: &tokio::net::TcpStream) -> std::io::Result<Acks> {
             SETUPS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -1052,11 +1063,16 @@ mod tests {
         assert!(error.contains("deadline"), "{error}");
         assert!(started.elapsed() < Duration::from_millis(1500));
         assert_eq!(SETUPS.load(std::sync::atomic::Ordering::SeqCst), 1);
+        tokio::time::timeout(Duration::from_secs(3), STARTUP_WORKERS.acquire())
+            .await
+            .expect("the delayed setup worker did not return")
+            .unwrap();
     }
 
     #[cfg(any(target_os = "linux", windows))]
     #[tokio::test]
     async fn blocking_setup_obeys_the_published_five_second_deadline() {
+        let _test = STARTUP_TESTS.lock().await;
         fn delayed(stream: &tokio::net::TcpStream) -> std::io::Result<Acks> {
             std::thread::sleep(ACKS_CHECK_DEADLINE + Duration::from_millis(400));
             Acks::enable(stream)
@@ -1068,6 +1084,10 @@ mod tests {
             started.elapsed() < ACKS_CHECK_DEADLINE + Duration::from_millis(200),
             "the synchronous setup held startup past its deadline"
         );
+        tokio::time::timeout(Duration::from_secs(2), STARTUP_WORKERS.acquire())
+            .await
+            .expect("the timed-out startup worker did not return")
+            .unwrap();
     }
 
     /// The installer runs the service as `NT AUTHORITY\LocalService`, the account Windows was
