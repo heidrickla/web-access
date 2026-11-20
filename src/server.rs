@@ -1034,7 +1034,7 @@ mod tests {
         assert!(error.contains("deadline"), "{error}");
         assert!(started.elapsed() < Duration::from_millis(1500));
         assert_eq!(READS.load(std::sync::atomic::Ordering::SeqCst), 1);
-        tokio::time::timeout(Duration::from_secs(3), STARTUP_WORKERS.acquire())
+        let _worker_done = tokio::time::timeout(Duration::from_secs(3), STARTUP_WORKERS.acquire())
             .await
             .expect("the delayed readback worker did not return")
             .unwrap();
@@ -1063,7 +1063,7 @@ mod tests {
         assert!(error.contains("deadline"), "{error}");
         assert!(started.elapsed() < Duration::from_millis(1500));
         assert_eq!(SETUPS.load(std::sync::atomic::Ordering::SeqCst), 1);
-        tokio::time::timeout(Duration::from_secs(3), STARTUP_WORKERS.acquire())
+        let _worker_done = tokio::time::timeout(Duration::from_secs(3), STARTUP_WORKERS.acquire())
             .await
             .expect("the delayed setup worker did not return")
             .unwrap();
@@ -1084,7 +1084,7 @@ mod tests {
             started.elapsed() < ACKS_CHECK_DEADLINE + Duration::from_millis(200),
             "the synchronous setup held startup past its deadline"
         );
-        tokio::time::timeout(Duration::from_secs(2), STARTUP_WORKERS.acquire())
+        let _worker_done = tokio::time::timeout(Duration::from_secs(2), STARTUP_WORKERS.acquire())
             .await
             .expect("the timed-out startup worker did not return")
             .unwrap();
