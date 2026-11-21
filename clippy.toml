@@ -1,0 +1,16 @@
+# Sockets are opened only in src/socket.rs, each against its permit (docs/architecture.md).
+disallowed-methods = [
+    { path = "tokio::net::TcpStream::connect", reason = "open sockets through src/socket.rs, which charges a permit" },
+    { path = "tokio::net::TcpStream::from_std", reason = "open sockets through src/socket.rs, which charges a permit" },
+    { path = "tokio::net::TcpListener::bind", reason = "open sockets through src/socket.rs, which charges a permit" },
+    { path = "tokio::net::TcpListener::from_std", reason = "open sockets through src/socket.rs, which charges a permit" },
+    { path = "tokio::net::UdpSocket::bind", reason = "open sockets through src/socket.rs, which charges a permit" },
+    { path = "tokio::net::UdpSocket::from_std", reason = "open sockets through src/socket.rs, which charges a permit" },
+    { path = "tokio::net::TcpSocket::new_v4", reason = "open sockets through src/socket.rs, which charges a permit" },
+    { path = "tokio::net::TcpSocket::new_v6", reason = "open sockets through src/socket.rs, which charges a permit" },
+    { path = "std::net::TcpStream::connect", reason = "open sockets through src/socket.rs, which charges a permit" },
+    { path = "std::net::TcpStream::connect_timeout", reason = "open sockets through src/socket.rs, which charges a permit" },
+    { path = "std::net::TcpListener::bind", reason = "open sockets through src/socket.rs, which charges a permit" },
+    { path = "std::net::UdpSocket::bind", reason = "open sockets through src/socket.rs, which charges a permit" },
+    { path = "socket2::Socket::new", reason = "open sockets through src/socket.rs, which charges a permit" },
+]

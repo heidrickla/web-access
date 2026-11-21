@@ -14,6 +14,9 @@
 //!     web-access-proxy local-account <config.toml> <name> [--admin]   create a local account, or
 //!                                                             reset its password
 
+// Tests open fixture sockets directly; production code opens them only in socket.rs (clippy.toml).
+#![cfg_attr(test, allow(clippy::disallowed_methods))]
+
 mod admin;
 mod app;
 mod auth;

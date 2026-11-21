@@ -1,4 +1,6 @@
 //! Send-buffer limits for the proxy's sockets, before they carry application data.
+// The one module that opens sockets (clippy.toml).
+#![allow(clippy::disallowed_methods)]
 
 use socket2::{SockRef, TcpKeepalive};
 #[cfg(target_os = "linux")]
