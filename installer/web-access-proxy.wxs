@@ -63,7 +63,10 @@
 
         <!-- LocalService, not LocalSystem. The proxy opens sockets and reads and writes its data
              directory; directory binds use the signing-in user's own credentials or the configured
-             service account, never the machine's identity. -->
+             service account, never the machine's identity. Windows lets LocalService turn on
+             each connection's extended TCP statistics, the exact count of acknowledged bytes the
+             write floor runs on; under a normal user's account the proxy refuses to start. A test
+             (the_installed_service_runs_as_local_service) holds this account. -->
         <ServiceInstall Id="ServiceInstall"
                         Name="WebAccessProxy"
                         DisplayName="web-access RDP proxy"

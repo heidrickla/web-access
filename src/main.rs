@@ -14,9 +14,14 @@
 //!     web-access-proxy local-account <config.toml> <name> [--admin]   create a local account, or
 //!                                                             reset its password
 
+// Tests open fixture sockets directly; production code opens them only in socket.rs (clippy.toml).
+#![cfg_attr(test, allow(clippy::disallowed_methods))]
+
 mod admin;
 mod app;
 mod auth;
+#[cfg(test)]
+mod availability;
 mod bodies;
 mod config;
 mod directory;
@@ -25,9 +30,38 @@ mod heap;
 mod https;
 mod live;
 // Used by the Windows service; built and tested everywhere.
+#[cfg(feature = "guard-directory-fixed-owner")]
+mod guard_directory_fixed_owner;
+#[cfg(feature = "guard-fixed-acquire")]
+mod guard_fixed_acquire;
+#[cfg(feature = "guard-fixed-allowance")]
+mod guard_fixed_allowance;
+#[cfg(feature = "guard-fixed-owner")]
+mod guard_fixed_owner;
+#[cfg(feature = "guard-fixed-permit")]
+mod guard_fixed_permit;
+#[cfg(feature = "guard-flight-owner")]
+mod guard_flight_owner;
+#[cfg(feature = "guard-flight-permit")]
+mod guard_flight_permit;
+#[cfg(feature = "guard-main-fixed-owner")]
+mod guard_main_fixed_owner;
+#[cfg(feature = "guard-slot")]
+mod guard_slot;
+#[cfg(feature = "guard-slot-owner")]
+mod guard_slot_owner;
+#[cfg(feature = "guard-socket-new")]
+mod guard_socket_new;
+#[cfg(feature = "guard-socket-raw-write")]
+mod guard_socket_raw_write;
+#[cfg(feature = "guard-startup-fixed-owner")]
+mod guard_startup_fixed_owner;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod logfile;
+mod main_fixed;
 mod migrate;
+mod monitor;
+mod pace;
 mod policy;
 mod proxy;
 mod refusals;
@@ -36,6 +70,7 @@ mod saml;
 mod scan;
 mod server;
 mod settings;
+mod socket;
 mod sso;
 mod store;
 mod vault;
@@ -114,6 +149,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     ) {
         return server::serve_blocking(
             &config_path_from_args(),
+            main_fixed::process_budget(),
             async {
                 let _ = tokio::signal::ctrl_c().await;
             },
@@ -283,8 +319,10 @@ mod cli {
                     return Err("no service_account is configured in config.toml".into());
                 };
                 let pass = prompt::secret(&format!("Password for {account}: "))?;
-                let probe = crate::directory::normalize_username(account).unwrap_or_default();
-                directory.lookup_many(&pass, &[probe]).await?;
+                crate::main_fixed::verify_directory_password(
+                    directory, crate::main_fixed::process_budget(), account, &pass,
+                )
+                .await?;
                 app.set_directory_password(&pass)?;
                 app.store.audit("console", "directory.password", "");
                 println!("service account password verified and stored");

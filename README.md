@@ -4,7 +4,7 @@ Browser-based RDP with no third party in the session. Users sign in with their A
 
 Design record: `docs/architecture.md`.
 
-Availability under a flood is not yet bounded. What an unauthenticated sender can make the proxy hold is bounded (`docs/bounds.md`), but enough senders can still keep other users from being served, so put the proxy on an internal network or behind an authenticating front end until that work on the roadmap is done.
+Run the proxy on an internal network or behind an authenticating front end. A connection slot covers the accepted socket and its RDP or LDAPS leg until both close. The kernel send-queue budget is 512 KiB per slot on Linux and 544 KiB on Windows, or 512 MiB and 544 MiB at the default 1,024 slots and 2 GiB and 2.125 GiB at 4,096. See [Resource bounds](docs/bounds.md).
 
 ## Shape
 
@@ -69,7 +69,7 @@ A server with a MAC address is woken before a connection. The MAC address is wri
 | Probe | TCP to the server's host and port, resolved as a connection resolves it, 1.5 s; an answer is "awake" and nothing is sent |
 | Packets | the magic packet (six 0xFF bytes, then the MAC address 16 times) to UDP port 9 at the wake address, three times a second apart |
 | Wait | the port tried every 2 s for up to 90 s: "woke" with the seconds taken, or "did not answer" |
-| Record | one `server.wake` Activity entry for each wake that sent packets; requests for a server already being woken wait for that wake |
+| Record | one `server.wake` Activity entry for each wake that sent packets, recorded after its network flight without holding a flight place; requests for a server already being woken wait for that wake |
 
 The magic packet is a layer-2 broadcast. It reaches a server from a proxy with a network interface in the server's subnet, or through a router that forwards directed broadcasts to that subnet. Many routers do not: a UniFi gateway drops a directed broadcast routed from another VLAN while it passes routed unicast to the same host. The users' pages are told only whether a server is woken, never its MAC address.
 
@@ -124,7 +124,9 @@ From an elevated prompt in `C:\Program Files\web-access`, with `<config>` usuall
 | `web-access-proxy.exe reset-credentials <config>` | start a credential store nothing can open over |
 | `web-access-proxy.exe local-account <config> <name> [--admin]` | create a local account, or reset its password |
 
-The Windows service runs `web-access-proxy.exe --service <config>`.
+The Windows service runs `web-access-proxy.exe --service <config>`, as `NT AUTHORITY\LocalService`. The proxy counts what each client has acknowledged through the connection's extended TCP statistics, which Windows lets that account and an elevated process turn on; run from a console, it needs an elevated prompt. At start it checks the count over a loopback connection to itself. The five-second deadline includes setup, transfer and exact-count readback, with the synchronous socket checks on a blocking worker.
+
+The write floor is 16 KiB acknowledged per 10 seconds while bytes wait for a client. If no further writes add to Q, then from when Q bytes begin to queue, the queue drains or the connection is cut within (Q + 128 KiB + 16 KiB) / the floor rate plus two 250 ms monitor steps: 250.5 s for a full Linux queue and 260.5 s on Windows. The anonymous connection lease can end it sooner. At most 32 distinct Wake-on-LAN flights run at once; requests for a flight already running join it, and a new distinct wake gets a busy response when all 32 places are taken.
 
 ## Local accounts
 
@@ -144,7 +146,7 @@ With `allow_local_accounts = true`, the `[directory]` section may be left out en
 | `admins` | accounts that are always administrators |
 | `data_dir` | database location; defaults to the directory holding the config |
 | `allow_local_accounts` | let local accounts sign in; default false |
-| `max_connections` | connections served at once, 1 to 4096, default 1024; a WebSocket counts until its RDP session is connected |
+| `max_connections` | connections served at once, 1 to 4096, default 1024; an RDP session's connection counts for the session's whole life. The application-owned socket bound is 4 x `max_connections` + 64 + 2 x 32, or 4,224 at the default. On Linux the process raises its soft descriptor limit to the hard one and refuses to start, naming the setting, when that is not enough (`LimitNOFILE=` in a systemd unit) |
 | `audit_days` | days the activity log keeps an entry, 1 to 1830, default 400 |
 | `[https]` | `cert` (PEM, the server certificate first, then its chain) and `key` (PEM, unencrypted) |
 | `[tls]` | how RDP servers' certificates are checked: `verify = "ca"` with `ca_bundle`, or `"insecure"`. No default |
@@ -263,7 +265,7 @@ It builds the proxy, takes the version from `Cargo.toml`, stamps the source revi
 | Data directory | `%ProgramData%\web-access`: SYSTEM and Administrators full control, LocalService (the account the service runs as) modify, inherited by the files in it. Each install applies this list again. Kept on uninstall |
 | Config | never replaced by an install or an upgrade, and kept on uninstall |
 | Runtime | nothing to install: the C runtime is linked into the exe |
-| Service | `WebAccessProxy`, auto-start, running as `NT AUTHORITY\LocalService`, restarted a minute after the process ends unexpectedly |
+| Service | `WebAccessProxy`, auto-start, running as `NT AUTHORITY\LocalService`, restarted a minute after the process ends unexpectedly. The service must run as this account (or another Windows lets turn on the per-connection TCP statistics the proxy reads): under a normal user's account it refuses to start |
 | Service arguments | `--service "[ProgramData]\web-access\config.toml"` |
 | First install | the service is not started: the config has to be written first |
 | Upgrade | the new version is installed, then the old one removed; the service is stopped, replaced and started again. A start that fails (a config still to be edited) is in the service log and does not fail the upgrade; an upgrade that fails leaves the old version installed |

@@ -11,6 +11,7 @@ use crate::migrate::MigrateError;
 use crate::policy::{self, PolicyError};
 use crate::proxy::Session;
 use crate::settings;
+use crate::socket::Slot;
 use crate::store::{now, StoreError, StoredCredential, User};
 use crate::vault::{credential_aad, Vault, VaultError};
 
@@ -37,18 +38,47 @@ pub type Shared = Arc<App>;
 #[derive(Debug, Clone, Copy)]
 pub struct Peer(pub SocketAddr);
 
-/// The connection's place under `max_connections`. The accept loop owns it for the HTTP cycle; a
-/// WebSocket upgrade takes it over until its RDP session is established.
-#[derive(Clone)]
-pub struct ConnectionPermit(Arc<std::sync::Mutex<Option<tokio::sync::OwnedSemaphorePermit>>>);
+impl<S: Send + Sync> FromRequestParts<S> for Slot {
+    type Rejection = axum::extract::rejection::ExtensionRejection;
 
-impl ConnectionPermit {
-    pub fn new(permit: tokio::sync::OwnedSemaphorePermit) -> Self {
-        Self(Arc::new(std::sync::Mutex::new(Some(permit))))
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        // Router-only tests have no accepted socket and need no connection charge.
+        #[cfg(test)]
+        if parts.extensions.get::<Self>().is_none() {
+            return Ok(Self::default());
+        }
+        let axum::Extension(slot) =
+            axum::Extension::<Self>::from_request_parts(parts, state).await?;
+        Ok(slot)
+    }
+}
+
+/// The connection's lease, as the accept loop keeps it: when the connection is closed, or none.
+/// A request that shows a live sign-in lifts it (`CurrentUser` marks it); the next request that
+/// does not starts it again from that request.
+#[derive(Clone)]
+pub struct SignedIn(Arc<tokio::sync::watch::Sender<Option<tokio::time::Instant>>>);
+
+impl SignedIn {
+    pub fn new(lease: Arc<tokio::sync::watch::Sender<Option<tokio::time::Instant>>>) -> Self {
+        Self(lease)
     }
 
-    pub fn take(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
-        self.0.lock().unwrap_or_else(|p| p.into_inner()).take()
+    /// A request began: a lifted lease runs again from now, `lease` long.
+    pub fn request_began(&self, lease: std::time::Duration) {
+        self.0.send_if_modified(|until| {
+            let lifted = until.is_none();
+            if lifted {
+                *until = Some(tokio::time::Instant::now() + lease);
+            }
+            lifted
+        });
+    }
+
+    /// This request showed a live sign-in: the lease is lifted, and a lease already lifted is
+    /// left as it is, with no change sent.
+    pub fn mark(&self) {
+        self.0.send_if_modified(|until| until.take().is_some());
     }
 }
 
@@ -265,6 +295,9 @@ impl FromRequestParts<Shared> for CurrentUser {
             .ok_or_else(|| ApiError::new(StatusCode::UNAUTHORIZED, "sign in"))?;
         let token_hash = auth::token_hash(token);
         let user = session_of(app, &token_hash)?;
+        if let Some(connection) = parts.extensions.get::<SignedIn>() {
+            connection.mark();
+        }
         Ok(Self { user, token_hash })
     }
 }
@@ -731,6 +764,7 @@ enum Checked {
 async fn login(
     State(app): State<Shared>,
     peer: Option<axum::Extension<Peer>>,
+    slot: Slot,
     Json(req): Json<LoginRequest>,
 ) -> ApiResult<Response> {
     app.refusals.start(&app);
@@ -760,7 +794,15 @@ async fn login(
         }
         None => {
             let client = client_key(peer.map(|p| p.0 .0));
-            check_directory(&app, &client, &req.username, &username, &req.password).await?
+            check_directory(
+                &app,
+                &slot,
+                &client,
+                &req.username,
+                &username,
+                &req.password,
+            )
+            .await?
         }
     };
 
@@ -943,6 +985,7 @@ fn guessed_wrong(result: &Result<crate::directory::Account, DirError>) -> bool {
 
 async fn check_directory(
     app: &App,
+    slot: &Slot,
     client: &str,
     typed: &str,
     username: &str,
@@ -956,7 +999,7 @@ async fn check_directory(
     if !app.address_throttle.take(client) {
         return Ok(Checked::Refused(THROTTLED_ADDRESS));
     }
-    let result = directory.authenticate(typed, password).await;
+    let result = directory.authenticate(slot, typed, password).await;
     if !guessed_wrong(&result) {
         app.address_throttle.refund(client);
     }
@@ -1187,27 +1230,33 @@ async fn wake_server(
         port: server.port,
         wake,
     };
+    let record = {
+        let app = Arc::clone(&app);
+        let target = target.clone();
+        let username = user.username.clone();
+        let server = server.name.clone();
+        move |result| async move {
+            record_wake(&app, generation, &username, &server, &target, &result).await;
+        }
+    };
     let work = {
         let app = Arc::clone(&app);
-        async move {
-            let result = crate::wake::wake(&target, app.wakes.plan()).await;
-            record_wake(
-                &app,
-                generation,
-                &user.username,
-                &server.name,
-                &target,
-                &result,
-            )
-            .await;
-            result
-        }
+        move |permit| async move { crate::wake::wake(&target, app.wakes.plan(), permit).await }
     };
     let outcome = app
         .wakes
-        .join_or_start((generation, server_id), work)
+        .join_or_start_with((generation, server_id), work, record)
         .await
-        .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, e))?;
+        .map_err(|e| {
+            ApiError::new(
+                if e == crate::wake::BUSY_REASON {
+                    StatusCode::SERVICE_UNAVAILABLE
+                } else {
+                    StatusCode::BAD_GATEWAY
+                },
+                e,
+            )
+        })?;
     Ok(Json(
         json!({ "state": outcome.state(), "secs": outcome.secs() }),
     ))
@@ -1382,6 +1431,7 @@ async fn forget_credential(
 async fn ws_upgrade(
     State(app): State<Shared>,
     current: CurrentUser,
+    slot: Slot,
     mut req: Request,
 ) -> ApiResult<Response> {
     let headers = req.headers();
@@ -1408,12 +1458,14 @@ async fn ws_upgrade(
         .get::<Peer>()
         .map(|p| p.0)
         .unwrap_or_else(|| SocketAddr::from(([0, 0, 0, 0], 0)));
-    let on_upgrade = hyper::upgrade::on(&mut req);
-    // The connection keeps its place under max_connections until its session is established.
-    let permit = req
+    let pacing = req
         .extensions()
-        .get::<ConnectionPermit>()
-        .and_then(ConnectionPermit::take);
+        .get::<crate::pace::Pacing>()
+        .cloned()
+        .unwrap_or_default();
+    let on_upgrade = hyper::upgrade::on(&mut req);
+    // The monitor can abort the upgraded browser leg as well as the HTTP task.
+    let holders = req.extensions().get::<crate::monitor::Holders>().cloned();
 
     // Registered NOW, before anything is read from the socket, so revocation, sign-out or an import
     // reaches a connection that is still setting up. The guard removes the entry however the task
@@ -1424,7 +1476,7 @@ async fn ws_upgrade(
         .live
         .register(user.id, token_hash.clone(), app.generation());
     let guard = crate::live::LiveGuard::new(Arc::clone(&app), live_id);
-    tokio::spawn(async move {
+    let session = tokio::spawn(async move {
         let _guard = guard;
         let upgraded = tokio::select! {
             r = tokio::time::timeout(UPGRADE_DEADLINE, on_upgrade) => match r {
@@ -1442,17 +1494,23 @@ async fn ws_upgrade(
         };
         let ws = WebSocketStream::from_raw_socket(TokioIo::new(upgraded), Role::Server, None).await;
         let session = Session {
+            slot,
             app: &app,
             user: &user,
             token_hash: &token_hash,
             peer,
             live_id,
-            setup_permit: std::sync::Mutex::new(permit),
+            pacing,
         };
         if let Err(e) = session.run(ws, ended).await {
             tracing::warn!(%peer, user = %user.username, error = %e, "session ended");
         }
     });
+    // The session holds the connection's stream from the upgrade on, so the monitor's abort must
+    // reach it.
+    if let Some(holders) = holders {
+        holders.add(session.abort_handle());
+    }
 
     Response::builder()
         .status(StatusCode::SWITCHING_PROTOCOLS)
@@ -1497,7 +1555,13 @@ pub mod tests {
     }
 
     /// `extra` follows the directory section, so its first keys are the directory's.
-    fn build_app(key: [u8; 32], host: &str, top: &str, with_directory: bool, extra: &str) -> App {
+    pub(crate) fn build_app(
+        key: [u8; 32],
+        host: &str,
+        top: &str,
+        with_directory: bool,
+        extra: &str,
+    ) -> App {
         let dir =
             std::env::temp_dir().join(format!("web-access-test-{}", &auth::random_token()[..12]));
         std::fs::create_dir_all(&dir).unwrap();
@@ -2783,6 +2847,20 @@ pub mod tests {
             .collect()
     }
 
+    async fn wake_entries_after(app: &App, count: usize) -> Vec<String> {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let entries = wake_entries(app);
+                if entries.len() >= count {
+                    return entries;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the completed wake was not recorded")
+    }
+
     fn wake_path(id: i64) -> String {
         format!("/api/me/servers/{id}/wake")
     }
@@ -2907,7 +2985,7 @@ pub mod tests {
         assert_eq!(s, StatusCode::OK);
         assert_eq!(v["state"], "woke", "{v}");
         assert!(v["secs"].as_u64().unwrap() < 20, "{v}");
-        let entries = wake_entries(&app);
+        let entries = wake_entries_after(&app, 1).await;
         assert_eq!(entries.len(), 1, "{entries:?}");
         assert!(entries[0].starts_with("ws-01: woke after "), "{entries:?}");
     }
@@ -2928,7 +3006,10 @@ pub mod tests {
         let packets = received(&udp, Duration::from_millis(300)).await;
         assert_eq!(packets.len(), 3);
         assert!(packets.iter().all(|p| p.len() == 102));
-        assert_eq!(wake_entries(&app), ["ws-01: did not answer after 0 s"]);
+        assert_eq!(
+            wake_entries_after(&app, 1).await,
+            ["ws-01: did not answer after 0 s"]
+        );
     }
 
     #[tokio::test]
@@ -2949,7 +3030,7 @@ pub mod tests {
             );
         }
         assert_eq!(received(&udp, Duration::from_millis(300)).await.len(), 3);
-        assert_eq!(wake_entries(&app).len(), 1);
+        assert_eq!(wake_entries_after(&app, 1).await.len(), 1);
     }
 
     #[tokio::test]
@@ -2967,9 +3048,26 @@ pub mod tests {
         // The first packet is out: the wake has passed its checks and is waiting.
         let mut buf = [0u8; 512];
         udp.recv(&mut buf).await.unwrap();
-        let import = tokio::time::timeout(Duration::from_secs(1), app.gate.write()).await;
-        assert!(import.is_ok(), "an import waited on a wake");
+        let import = tokio::time::timeout(Duration::from_secs(1), app.gate.write())
+            .await
+            .expect("an import waited on a wake");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while app.wakes.places_and_flights() != (crate::wake::MAX_WAKE_FLIGHTS, 0) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the completed network wake retained its flight place");
+        assert!(
+            !waking.is_finished(),
+            "the response preceded its Activity record"
+        );
         drop(import);
-        assert_eq!(waking.await.unwrap().1["state"], "no_answer");
+        let response = tokio::time::timeout(Duration::from_secs(2), waking)
+            .await
+            .expect("the Activity record did not finish after the import")
+            .unwrap();
+        assert_eq!(response.1["state"], "no_answer");
+        assert_eq!(wake_entries_after(&app, 1).await.len(), 1);
     }
 }

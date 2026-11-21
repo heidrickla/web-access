@@ -3,8 +3,11 @@
 
 use crate::app::App;
 use crate::config::Config;
+use crate::monitor::{Holders, Lease, Monitor, Watched};
+use crate::pace::{Acks, EnableAcks, Ledger, Pace, Paced, Pacing, Watch};
+use crate::socket::{self, FixedPermit, FixedSocketBudget, Slot, Socket, SOCKET_SEND_BUFFER_BYTES};
 use crate::store::now;
-use crate::web::{ConnectionPermit, Peer};
+use crate::web::{Peer, SignedIn};
 
 use axum::Router;
 use hyper_util::rt::{TokioIo, TokioTimer};
@@ -13,16 +16,39 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::sync::Semaphore;
 use tokio_rustls::TlsAcceptor;
 use tower::ServiceExt;
 use tracing::{debug, error, info, warn};
 
+pub(crate) struct SlotAuthority {
+    _private: (),
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct ServingFixedAuthority {
+    _private: (),
+}
+#[derive(Clone, Copy)]
+pub(crate) struct StartupFixedAuthority {
+    _private: (),
+}
+fn serving_fixed() -> ServingFixedAuthority {
+    ServingFixedAuthority { _private: () }
+}
+fn startup_fixed() -> StartupFixedAuthority {
+    StartupFixedAuthority { _private: () }
+}
+
 /// Serve until `shutdown` resolves, on a runtime of its own. The serving lock is taken before the
-/// runtime is built and released after the runtime has shut down; the shutdown waits for blocking
-/// work still running, an import's swap among it, so that work is covered too. `ready` is called
+/// runtime is built and released after normal runtime shutdown; that shutdown waits for blocking
+/// work still running, an import's swap among it, so that work is covered too. A startup deadline
+/// failure may leave its one blocked acknowledgement worker, so that failure shuts the runtime
+/// down without waiting for the worker. `ready` is called
 /// once the listener is bound, so a service reports running only when it is.
 pub fn serve_blocking(
     config_path: &str,
+    fixed: &FixedSocketBudget,
     shutdown: impl Future<Output = ()>,
     ready: impl FnOnce(),
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -37,14 +63,39 @@ pub fn serve_blocking(
         warn!(%key, path = %config_path, "config key is not one the proxy reads; check its spelling");
     }
     let lock = ServingLock::acquire(&cfg)?;
+    let startup_worker = startup_worker();
     let runtime = tokio::runtime::Runtime::new()?;
     let outcome = runtime.block_on(async {
         install_crypto_provider()?;
-        run(config_path, cfg, &lock, shutdown, ready).await
+        run(
+            config_path,
+            cfg,
+            &lock,
+            fixed,
+            &startup_worker,
+            shutdown,
+            ready,
+        )
+        .await
     });
-    drop(runtime);
+    shut_down_after(runtime, &outcome, &startup_worker);
     drop(lock);
     outcome
+}
+
+fn shut_down_after<T, E>(
+    runtime: tokio::runtime::Runtime,
+    outcome: &Result<T, E>,
+    startup_worker: &Semaphore,
+) {
+    if outcome.is_err() && startup_worker.available_permits() == 0 {
+        // The acknowledgement check precedes all serving work. Its deadline can leave one
+        // synchronous setup or figure read running; waiting for it here would undo that deadline.
+        runtime.shutdown_timeout(Duration::ZERO);
+    } else {
+        // A serving runtime must finish blocking work before the serving lock is released.
+        drop(runtime);
+    }
 }
 
 /// Proof that this process is the one serving a data directory.
@@ -64,10 +115,12 @@ impl ServingLock {
 }
 
 /// Serve `cfg`, which must be the configuration `serving` was taken for.
-pub async fn run(
+async fn run(
     config_path: &str,
     cfg: Config,
     serving: &ServingLock,
+    fixed: &FixedSocketBudget,
+    startup_worker: &Arc<Semaphore>,
     shutdown: impl Future<Output = ()>,
     ready: impl FnOnce(),
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -79,6 +132,8 @@ pub async fn run(
         )
         .into());
     }
+    check_descriptors(cfg.max_connections)?;
+    check_acks(fixed, startup_worker, Acks::enable_socket).await?;
     let listen = cfg.listen.clone();
     let certificate = match &cfg.https {
         Some(h) => Some(crate::https::Certificate::open(h)?),
@@ -104,23 +159,20 @@ pub async fn run(
     );
 
     tokio::spawn(session_checks(Arc::clone(&app)));
-    tokio::spawn(directory_checks(Arc::clone(&app)));
+    tokio::spawn(directory_checks(Arc::clone(&app), fixed.clone()));
     tokio::spawn(audit_retention(Arc::clone(&app)));
     if let Some(scan) = app.scan.clone() {
         tokio::spawn(scan_checks(Arc::clone(&app), scan));
     }
 
-    let limits = Limits {
-        max_connections: app.cfg.max_connections,
-        tls_handshake: TLS_HANDSHAKE,
-    };
+    let limits = Limits::new(app.cfg.max_connections);
     let router = crate::web::router(Arc::clone(&app));
-    let listener = tokio::net::TcpListener::bind(&listen)
+    let listener = socket::listen(FixedPermit::acquire(fixed, serving_fixed())?, &listen)
         .await
         .map_err(|e| format!("listening on {listen}: {e}"))?;
     info!(%listen, https = acceptor.is_some(), max_connections = limits.max_connections, "listening");
     ready();
-    accept_loop(listener, acceptor, router, limits, shutdown).await;
+    accept_loop(listener, fixed.clone(), acceptor, router, limits, shutdown).await;
     Ok(())
 }
 
@@ -147,38 +199,109 @@ fn serving_lock(data_dir: &std::path::Path) -> Result<std::fs::File, Box<dyn std
 /// A client that has not finished its TLS handshake by now is dropped.
 pub const TLS_HANDSHAKE: Duration = Duration::from_secs(10);
 
-#[derive(Debug, Clone, Copy)]
+/// A request head must arrive whole within this, or the connection is closed. Hyper starts the
+/// timer when it begins reading a head, which on a kept-alive connection is as soon as the previous
+/// response is written, so it is also the longest a connection waits idle between requests.
+pub const HEAD_DEADLINE: Duration = Duration::from_secs(10);
+
+/// The longest a connection is served without a live sign-in: a handshake, a head, one request's
+/// own deadline and one write window, 150 s, from accept. A request that shows a sign-in lifts it;
+/// a request that does not, after one that did, starts it again. Progress does not renew it, and at
+/// its end the connection is aborted, whatever it still has to send.
+pub const ANONYMOUS_LEASE: Duration = Duration::from_secs(
+    TLS_HANDSHAKE.as_secs()
+        + HEAD_DEADLINE.as_secs()
+        + crate::web::REQUEST_DEADLINE.as_secs()
+        + crate::pace::WRITE_WINDOW.as_secs(),
+);
+
+#[derive(Debug, Clone)]
 pub struct Limits {
-    /// Connections served at once, each from accept until its request cycle ends or, for a
-    /// WebSocket, until its RDP session is established. A connection over the limit is closed on
-    /// accept.
+    /// Connections served at once, each from accept until its monitor has seen the socket closed
+    /// with nothing queued, or has aborted it, an established WebSocket session included. A
+    /// connection over the limit is closed on accept.
     pub max_connections: usize,
     pub tls_handshake: Duration,
+    /// `HEAD_DEADLINE`.
+    pub head: Duration,
+    /// `ANONYMOUS_LEASE`.
+    pub anonymous_lease: Duration,
+    /// The write floor and the close's deadline, `Pace::STANDARD`.
+    pub pace: Pace,
+    /// `SOCKET_SEND_BUFFER_BYTES`.
+    pub send_buffer: usize,
+    /// Counters a test reads; none in service.
+    pub watch: Option<Arc<Watch>>,
+    /// What turns each accepted connection's count of acknowledged bytes on, `Acks::enable`; a
+    /// test may refuse.
+    pub enable_acks: EnableAcks,
 }
 
-/// How long the accept loop waits after accept fails, 100 ms.
+impl Limits {
+    /// The service's limits, with `max_connections` from the config.
+    pub fn new(max_connections: usize) -> Self {
+        Self {
+            max_connections,
+            tls_handshake: TLS_HANDSHAKE,
+            head: HEAD_DEADLINE,
+            anonymous_lease: ANONYMOUS_LEASE,
+            pace: Pace::STANDARD,
+            send_buffer: SOCKET_SEND_BUFFER_BYTES,
+            watch: None,
+            enable_acks: Acks::enable_socket,
+        }
+    }
+}
+
+/// How long the accept loop waits after a fixed-budget refusal or accept error.
 pub const ACCEPT_ERROR_PAUSE: Duration = Duration::from_millis(100);
 
 pub async fn accept_loop(
-    listener: tokio::net::TcpListener,
+    listener: impl socket::AcceptListener,
+    fixed: FixedSocketBudget,
     acceptor: Option<TlsAcceptor>,
     router: Router,
     limits: Limits,
     shutdown: impl Future<Output = ()>,
 ) {
     let permits = Arc::new(tokio::sync::Semaphore::new(limits.max_connections));
+    if let Some(w) = &limits.watch {
+        w.set_slots(Arc::clone(&permits), limits.max_connections);
+    }
     let failures = Arc::new(crate::https::HandshakeLog::default());
-    // A flood of connections over the limit, or of accept errors, is one line a minute each.
+    // A flood of connections over the limit, of accept errors, or of connections whose count of
+    // acknowledged bytes is refused, is one line a minute each.
     let over_limit = crate::https::HandshakeLog::default();
     let accept_errors = crate::https::HandshakeLog::default();
+    let uncounted = crate::https::HandshakeLog::default();
+    let mut fixed_refused = false;
     tokio::pin!(shutdown);
     loop {
+        let transient = match FixedPermit::acquire(&fixed, serving_fixed()) {
+            Ok(permit) => {
+                fixed_refused = false;
+                permit
+            }
+            Err(error) => {
+                if !fixed_refused {
+                    error!(%error, "accept socket has no fixed socket allowance; waiting to retry");
+                    fixed_refused = true;
+                }
+                tokio::select! {
+                    _ = &mut shutdown => {
+                        info!("shutdown requested; no longer accepting connections");
+                        return;
+                    }
+                    _ = tokio::time::sleep(ACCEPT_ERROR_PAUSE) => continue,
+                }
+            }
+        };
         tokio::select! {
             _ = &mut shutdown => {
                 info!("shutdown requested; no longer accepting connections");
                 return;
             }
-            accepted = listener.accept() => {
+            accepted = listener.accept(transient) => {
                 let (stream, peer) = match accepted {
                     Ok(pair) => pair,
                     Err(e) => {
@@ -200,31 +323,140 @@ pub async fn accept_loop(
                     drop(stream);
                     continue;
                 };
-                crate::proxy::tune(&stream);
-                let router = router.clone();
+                let slot = Slot::new(permit, SlotAuthority { _private: () });
+                let stream = match stream.admit(slot.clone()) {
+                    Ok(stream) => stream,
+                    Err(error) => {
+                        error!(%peer, %error, "could not admit the connection");
+                        continue;
+                    }
+                };
+                if let Err(e) = stream.tune(limits.send_buffer) {
+                    if let Some(skipped) = uncounted.admit(std::time::Instant::now()) {
+                        error!(%peer, error = %e, earlier_unlogged = skipped,
+                            "could not limit the send buffer; closing the connection");
+                    }
+                    continue;
+                }
+                // The client's acknowledged bytes are counted from before the first byte is
+                // written, exactly, or the connection is not served: no floor runs on a figure
+                // that can run ahead of the client.
+                let acks = match (limits.enable_acks)(&stream) {
+                    Ok(acks) => acks,
+                    Err(e) => {
+                        if let Some(skipped) = uncounted.admit(std::time::Instant::now()) {
+                            error!(
+                                %peer,
+                                error = %e,
+                                earlier_unlogged = skipped,
+                                "acknowledged bytes cannot be counted on this connection; closing it"
+                            );
+                        }
+                        drop(stream);
+                        continue;
+                    }
+                };
+                let (monitor, watched) = match Monitor::new(
+                    &stream,
+                    acks,
+                    Some(tokio::time::Instant::now() + limits.anonymous_lease),
+                    limits.pace,
+                    limits.watch.clone(),
+                    peer,
+                ) {
+                    Ok(m) => m,
+                    Err(e) => {
+                        warn!(%peer, error = %e, "could not watch the connection; closing it");
+                        continue;
+                    }
+                };
+                let Watched {
+                    lease,
+                    holders,
+                    ledger,
+                    hold,
+                } = watched;
+                let stream = Paced::monitored(
+                    stream,
+                    limits.pace,
+                    limits.watch.clone(),
+                    Arc::clone(&ledger),
+                    hold,
+                );
+                let accepted = Accepted {
+                    slot,
+                    peer,
+                    router: router.clone(),
+                    limits: limits.clone(),
+                    lease,
+                    holders: holders.clone(),
+                    ledger,
+                };
                 let acceptor = acceptor.clone();
                 let failures = Arc::clone(&failures);
-                tokio::spawn(async move {
-                    // Held for the HTTP cycle; a WebSocket upgrade takes it over.
-                    let slot = ConnectionPermit::new(permit);
-                    match acceptor {
-                        Some(acceptor) => {
-                            match tokio::time::timeout(limits.tls_handshake, acceptor.accept(stream)).await {
-                                Ok(Ok(tls)) => serve(tls, peer, slot, router).await,
-                                // A browser that does not trust the certificate fails here, so this
-                                // is worth seeing, but a scanner can produce a stream of them.
-                                Ok(Err(e)) => match failures.admit(std::time::Instant::now()) {
-                                    Some(skipped) => info!(%peer, error = %e, earlier_unlogged = skipped, "TLS handshake failed"),
-                                    None => debug!(%peer, error = %e, "TLS handshake failed"),
-                                },
-                                Err(_) => debug!(%peer, "TLS handshake timed out"),
-                            }
-                        }
-                        None => serve(stream, peer, slot, router).await,
-                    }
+                let task = tokio::spawn(async move {
+                    connection(stream, acceptor, accepted, &failures).await;
                 });
+                holders.add(task.abort_handle());
+                tokio::spawn(monitor.run());
             }
         }
+    }
+}
+
+/// The socket options every accepted connection gets: no-delay and keepalive as both relay legs
+/// have, and a send buffer the kernel reports as `send_buffer` bytes, or less where Linux's
+/// `net.core.wmem_max` caps it.
+#[cfg(test)]
+pub fn tune_accepted(stream: &tokio::net::TcpStream, send_buffer: usize) -> std::io::Result<()> {
+    socket::limit_send_buffer(&socket2::SockRef::from(stream), send_buffer)?;
+    socket::tune_tcp(stream);
+    Ok(())
+}
+
+/// One accepted connection's place, router, limits, lease, the tasks holding its stream and its
+/// stream's ledger, all shared with its monitor.
+struct Accepted {
+    slot: Slot,
+    peer: SocketAddr,
+    router: Router,
+    limits: Limits,
+    /// When the monitor closes the connection, whatever it is doing; none while lifted.
+    lease: Arc<Lease>,
+    holders: Holders,
+    ledger: Arc<Ledger>,
+}
+
+/// The transport, then HTTP, on the monitored stream: below TLS, so every byte hyper, rustls and an
+/// upgraded relay write passes it; above TLS the close keeps its deadline.
+async fn connection(
+    stream: Paced<Socket>,
+    acceptor: Option<TlsAcceptor>,
+    accepted: Accepted,
+    failures: &crate::https::HandshakeLog,
+) {
+    let peer = accepted.peer;
+    let pace = accepted.limits.pace;
+    match acceptor {
+        Some(acceptor) => {
+            let handshake = accepted.limits.tls_handshake;
+            match tokio::time::timeout(handshake, acceptor.accept(stream)).await {
+                Ok(Ok(tls)) => {
+                    let ledger = Arc::clone(&accepted.ledger);
+                    serve(Paced::closing(tls, pace, ledger), accepted).await;
+                }
+                // A browser that does not trust the certificate fails here, so this is worth
+                // seeing, but a scanner can produce a stream of them.
+                Ok(Err(e)) => match failures.admit(std::time::Instant::now()) {
+                    Some(skipped) => {
+                        info!(%peer, error = %e, earlier_unlogged = skipped, "TLS handshake failed");
+                    }
+                    None => debug!(%peer, error = %e, "TLS handshake failed"),
+                },
+                Err(_) => debug!(%peer, "TLS handshake timed out"),
+            }
+        }
+        None => serve(stream, accepted).await,
     }
 }
 
@@ -234,26 +466,246 @@ pub async fn accept_loop(
 /// so 816 KiB, `max_connections` times over.
 pub const CONNECTION_BUFFER_BYTES: usize = 64 * 1024;
 
-/// HTTP/1.1 on one connection, with upgrades so the WebSocket can take it over.
-async fn serve<S>(stream: S, peer: SocketAddr, permit: ConnectionPermit, router: Router)
+/// HTTP/1.1 on one connection, with upgrades so the WebSocket can take it over. The lease follows
+/// the latest request: lifted by one that shows a live sign-in, started again from one that does
+/// not; the monitor closes the connection when it ends.
+async fn serve<S>(stream: S, accepted: Accepted)
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    let Accepted {
+        slot,
+        peer,
+        router,
+        limits,
+        lease,
+        holders,
+        ledger: _,
+    } = accepted;
+    let marker = SignedIn::new(lease);
+    let anonymous_lease = limits.anonymous_lease;
+    let pacing = Pacing {
+        pace: limits.pace,
+        watch: limits.watch.clone(),
+    };
     let svc = hyper::service::service_fn(move |mut req: hyper::Request<hyper::body::Incoming>| {
+        // A lifted lease starts again from this request, unless it shows a sign-in.
+        marker.request_began(anonymous_lease);
         req.extensions_mut().insert(Peer(peer));
-        req.extensions_mut().insert(permit.clone());
+        req.extensions_mut().insert(marker.clone());
+        req.extensions_mut().insert(pacing.clone());
+        req.extensions_mut().insert(holders.clone());
+        req.extensions_mut().insert(slot.clone());
         router.clone().oneshot(req.map(axum::body::Body::new))
     });
-    let result = hyper::server::conn::http1::Builder::new()
+    let connection = hyper::server::conn::http1::Builder::new()
         .timer(TokioTimer::new())
-        .header_read_timeout(Duration::from_secs(30))
+        .header_read_timeout(limits.head)
         .max_buf_size(CONNECTION_BUFFER_BYTES)
         .serve_connection(TokioIo::new(stream), svc)
-        .with_upgrades()
-        .await;
-    if let Err(e) = result {
+        .with_upgrades();
+    if let Err(e) = connection.await {
         debug!(%peer, error = %e, "connection ended with an error");
     }
+}
+
+/// Bytes the start-up check writes over loopback and must read back as acknowledged.
+pub const ACKS_CHECK_BYTES: usize = 100_000;
+
+/// The deadline for the whole start-up check, including loopback setup.
+pub const ACKS_CHECK_DEADLINE: Duration = Duration::from_secs(5);
+/// A timed-out system call retains the serving runtime's one startup worker until it returns.
+fn startup_worker() -> Arc<Semaphore> {
+    Arc::new(Semaphore::new(1))
+}
+
+/// What the start-up check names when it fails.
+#[cfg(windows)]
+const ACKS_NEEDED: &str = "the proxy counts each client's acknowledged bytes through the \
+    connection's extended statistics (SetPerTcpConnectionEStats), which Windows allows the \
+    service's account, NT AUTHORITY\\LocalService, and an elevated process, and refuses to a \
+    normal user; run it as the installed service, or elevated";
+#[cfg(not(windows))]
+const ACKS_NEEDED: &str = "the proxy counts each client's acknowledged bytes through TCP_INFO's \
+    tcpi_bytes_acked, which needs Linux 4.1 or later";
+
+/// Before serving, the count every connection's floor runs on is shown to work on this host: it is
+/// turned on with `enable` for a loopback connection the proxy makes to itself, `ACKS_CHECK_BYTES`
+/// are written and read at the other end, and the count must read back exactly that within
+/// `ACKS_CHECK_DEADLINE`. A refusal, or any other figure, refuses to start, naming what is needed.
+async fn check_acks(
+    fixed: &FixedSocketBudget,
+    worker: &Arc<Semaphore>,
+    enable: EnableAcks,
+) -> Result<(), String> {
+    check_acks_with(
+        fixed,
+        worker,
+        enable,
+        socket::StartupTcp::connect,
+        Socket::figures,
+        ACKS_CHECK_DEADLINE,
+    )
+    .await
+}
+
+async fn check_acks_with(
+    fixed: &FixedSocketBudget,
+    startup_worker: &Arc<Semaphore>,
+    enable: EnableAcks,
+    connect: impl FnOnce(FixedPermit, SocketAddr) -> std::io::Result<socket::StartupTcp>
+        + Send
+        + 'static,
+    read_acks: fn(&Socket, &Acks) -> Option<crate::pace::Figures>,
+    budget: Duration,
+) -> Result<(), String> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let failed =
+        |what: String| format!("the start-up check of acknowledged bytes: {what}; {ACKS_NEEDED}");
+    let local = |e: std::io::Error| failed(format!("a loopback connection: {e}"));
+    let deadline = tokio::time::Instant::now() + budget;
+    let deadline_error = || failed(String::from("the five-second deadline expired"));
+    let permit = tokio::time::timeout_at(deadline, Arc::clone(startup_worker).acquire_owned())
+        .await
+        .map_err(|_| deadline_error())?
+        .map_err(|_| deadline_error())?;
+    if tokio::time::Instant::now() >= deadline {
+        return Err(deadline_error());
+    }
+    let handle = tokio::runtime::Handle::current();
+    let fixed = fixed.clone();
+    let worker = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let _entered = handle.enter();
+        let (server, client) = socket::startup_loopback_pair(&fixed, startup_fixed(), connect)?;
+        let acks = enable(&server)?;
+        Ok::<_, std::io::Error>((server, client, acks))
+    });
+    let (mut server, mut client, mut acks) = tokio::time::timeout_at(deadline, worker)
+        .await
+        .map_err(|_| deadline_error())?
+        .map_err(|e| failed(format!("acknowledgement setup worker: {e}")))?
+        .map_err(local)?;
+    if tokio::time::Instant::now() >= deadline {
+        return Err(deadline_error());
+    }
+    let mut got = vec![0u8; ACKS_CHECK_BYTES];
+    tokio::time::timeout_at(deadline, async {
+        tokio::try_join!(
+            server.write_all(&[7u8; ACKS_CHECK_BYTES]),
+            client.read_exact(&mut got),
+        )
+    })
+    .await
+    .map_err(|_| deadline_error())?
+    .map_err(local)?;
+    if tokio::time::Instant::now() >= deadline {
+        return Err(deadline_error());
+    }
+    let _client = client;
+    let want = ACKS_CHECK_BYTES as u64;
+    loop {
+        let permit = tokio::time::timeout_at(deadline, Arc::clone(startup_worker).acquire_owned())
+            .await
+            .map_err(|_| deadline_error())?
+            .map_err(|_| deadline_error())?;
+        if tokio::time::Instant::now() >= deadline {
+            return Err(deadline_error());
+        }
+        let worker = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let read = read_acks(&server, &acks).map(|f| f.acknowledged);
+            (server, acks, read)
+        });
+        let (returned, returned_acks, read) = tokio::time::timeout_at(deadline, worker)
+            .await
+            .map_err(|_| deadline_error())?
+            .map_err(|e| failed(format!("acknowledgement readback worker: {e}")))?;
+        server = returned;
+        acks = returned_acks;
+        if tokio::time::Instant::now() >= deadline {
+            return Err(deadline_error());
+        }
+        match read {
+            Some(n) if n == want => return Ok(()),
+            Some(n) if n > want => {
+                return Err(failed(format!(
+                    "it read {n} acknowledged after {want} were sent"
+                )))
+            }
+            _ => {
+                let next = tokio::time::Instant::now() + Duration::from_millis(10);
+                tokio::time::sleep_until(next.min(deadline)).await;
+            }
+        }
+    }
+}
+
+/// Fixed service overhead: the listener, one transient accepted socket, the startup check's
+/// loopback pair and listener, one periodic account-check socket, database, logs and runtime.
+#[cfg_attr(not(unix), allow(dead_code))]
+pub const FIXED_DESCRIPTORS: u64 = 64;
+
+/// Application-owned descriptors: four per connection, two per bounded wake flight, and fixed
+/// overhead. Each connection has a stream, a monitor duplicate and at most one outbound socket.
+#[cfg_attr(not(unix), allow(dead_code))]
+pub fn descriptors_needed(max_connections: usize) -> u64 {
+    (socket::SLOT_SOCKETS as u64 + 1) * max_connections as u64
+        + FIXED_DESCRIPTORS
+        + socket::FLIGHT_SOCKETS as u64 * crate::wake::MAX_WAKE_FLIGHTS as u64
+}
+
+/// The process's descriptor limit is raised to its hard limit, and serving is refused, naming
+/// `max_connections`, when even that cannot cover what the setting needs.
+#[cfg(unix)]
+pub fn check_descriptors(max_connections: usize) -> Result<(), String> {
+    let need = descriptors_needed(max_connections);
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: getrlimit writes the limits into the struct it is given and nothing else.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } != 0 {
+        return Err(format!(
+            "reading the file descriptor limit: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    if limit.rlim_cur < need && limit.rlim_cur < limit.rlim_max {
+        let raised = libc::rlimit {
+            rlim_cur: limit.rlim_max,
+            rlim_max: limit.rlim_max,
+        };
+        // SAFETY: setrlimit reads the struct it is given; raising the soft limit to the hard one
+        // needs no privilege.
+        if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raised) } == 0 {
+            info!(
+                from = limit.rlim_cur,
+                to = raised.rlim_cur,
+                "file descriptor limit raised to its hard limit"
+            );
+            limit = raised;
+        }
+    }
+    let have = limit.rlim_cur;
+    if have < need {
+        return Err(format!(
+            "max_connections = {max_connections} needs {need} file descriptors (four for each \
+             connection: its stream, its monitor's handle, an outbound connection and one to \
+             spare; {FIXED_DESCRIPTORS} for fixed overhead and two for each of {} wake flights), but this process may open \
+             {have} (RLIMIT_NOFILE, hard limit {}); raise the limit, for example LimitNOFILE= in \
+             the service unit, or lower max_connections",
+            crate::wake::MAX_WAKE_FLIGHTS,
+            limit.rlim_max
+        ));
+    }
+    Ok(())
+}
+
+/// Windows has no per-process limit on sockets: they are bounded by memory and ports.
+#[cfg(not(unix))]
+pub fn check_descriptors(_max_connections: usize) -> Result<(), String> {
+    Ok(())
 }
 
 /// How often connections are checked against the sign-in they were opened under.
@@ -348,7 +800,7 @@ async fn prune_audit(app: &App) -> usize {
 }
 
 /// Accounts the directory no longer allows lose their sessions and connections.
-async fn directory_checks(app: Arc<App>) {
+async fn directory_checks(app: Arc<App>, fixed: FixedSocketBudget) {
     let every = Duration::from_secs(
         app.cfg
             .directory
@@ -359,7 +811,9 @@ async fn directory_checks(app: Arc<App>) {
     let mut tick = tokio::time::interval(every);
     loop {
         tick.tick().await;
-        let outcome = revocation_pass(&app).await.map_err(|e| e.to_string());
+        let outcome = revocation_pass(&app, &fixed)
+            .await
+            .map_err(|e| e.to_string());
         match &outcome {
             Ok(None) => {}
             Ok(Some(pass)) => {
@@ -476,7 +930,10 @@ fn revocation_reason(
 /// said is applied under a hold, only to the database it was asked about, and to each user as they
 /// are by then.
 /// None when no checks are configured: no directory, service account or readable password.
-pub async fn revocation_pass(app: &App) -> Result<Option<Pass>, Box<dyn std::error::Error>> {
+async fn revocation_pass(
+    app: &App,
+    fixed: &FixedSocketBudget,
+) -> Result<Option<Pass>, Box<dyn std::error::Error>> {
     let Some(directory) = app.lookup_directory() else {
         return Ok(None);
     };
@@ -498,7 +955,7 @@ pub async fn revocation_pass(app: &App) -> Result<Option<Pass>, Box<dyn std::err
             (u.username.clone(), sid)
         })
         .collect();
-    let found = directory.lookup_each(&password, &names).await?;
+    let found = directory.lookup_each(fixed, &password, &names).await?;
     apply_lookups(app, generation, &users, found)
         .await
         .map(Some)
@@ -566,11 +1023,248 @@ mod tests {
     use super::*;
     use crate::web::tests::{signed_in, test_app};
     use rustls_pki_types::pem::PemObject;
+
     use rustls_pki_types::{CertificateDer, PrivateKeyDer};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     fn hash_of(cookie: &str) -> Vec<u8> {
         crate::auth::token_hash(cookie.split_once('=').unwrap().1)
+    }
+
+    /// The start-up check passes on this host: the count turned on for a loopback connection
+    /// reads back exactly the bytes written.
+    #[tokio::test]
+    async fn the_start_check_reads_back_what_was_written() {
+        let checked = check_acks(
+            &FixedSocketBudget::for_test(),
+            &startup_worker(),
+            Acks::enable_socket,
+        )
+        .await;
+        println!("{checked:?}; {}", crate::pace::ack_source());
+        checked.unwrap();
+    }
+
+    /// A host that refuses the count does not start, and says what it needs.
+    #[tokio::test]
+    async fn the_start_check_refuses_a_host_that_refuses_the_count() {
+        let refused = check_acks(
+            &FixedSocketBudget::for_test(),
+            &startup_worker(),
+            Acks::refuse,
+        )
+        .await
+        .unwrap_err();
+        println!("{refused}");
+        assert!(refused.contains("refused by the test"), "{refused}");
+        #[cfg(windows)]
+        assert!(refused.contains("NT AUTHORITY\\LocalService"), "{refused}");
+    }
+
+    #[tokio::test]
+    async fn the_start_check_returns_the_loopback_connect_error_at_once() {
+        let before = std::time::Instant::now();
+        let error = tokio::time::timeout(
+            ACKS_CHECK_DEADLINE,
+            check_acks_with(
+                &FixedSocketBudget::for_test(),
+                &startup_worker(),
+                Acks::enable_socket,
+                |_, _| {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::ConnectionRefused,
+                        "test connect refused",
+                    ))
+                },
+                Socket::figures,
+                ACKS_CHECK_DEADLINE,
+            ),
+        )
+        .await
+        .expect("the check waited for an accept after connect failed")
+        .unwrap_err();
+        assert!(error.contains("test connect refused"), "{error}");
+        assert!(before.elapsed() < Duration::from_secs(1));
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    #[tokio::test]
+    async fn delayed_loopback_setup_fails_at_the_startup_deadline() {
+        let started = std::time::Instant::now();
+        let worker = startup_worker();
+        let error = check_acks_with(
+            &FixedSocketBudget::for_test(),
+            &worker,
+            Acks::enable_socket,
+            |permit, addr| {
+                std::thread::sleep(Duration::from_secs(2));
+                socket::StartupTcp::connect(permit, addr)
+            },
+            Socket::figures,
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.contains("deadline"), "{error}");
+        assert!(started.elapsed() < Duration::from_millis(1500));
+        let _worker_done = tokio::time::timeout(Duration::from_secs(3), worker.acquire())
+            .await
+            .expect("the delayed loopback worker did not return")
+            .unwrap();
+    }
+
+    /// A count that reads back anything but the bytes written does not start either.
+    #[tokio::test]
+    async fn the_start_check_refuses_a_count_that_reads_back_wrong() {
+        let wrong = check_acks(
+            &FixedSocketBudget::for_test(),
+            &startup_worker(),
+            Acks::enable_skewed,
+        )
+        .await
+        .unwrap_err();
+        println!("{wrong}");
+        assert!(
+            wrong.contains(&format!("it read {} acknowledged", ACKS_CHECK_BYTES + 1)),
+            "{wrong}"
+        );
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    #[tokio::test]
+    async fn delayed_exact_readback_fails_at_the_startup_deadline() {
+        static READS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        fn delayed(socket: &Socket, acks: &Acks) -> Option<crate::pace::Figures> {
+            let exact = socket.figures(acks);
+            assert_eq!(
+                exact.as_ref().map(|f| f.acknowledged),
+                Some(ACKS_CHECK_BYTES as u64)
+            );
+            READS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            std::thread::sleep(Duration::from_secs(2));
+            exact
+        }
+        READS.store(0, std::sync::atomic::Ordering::SeqCst);
+        let started = std::time::Instant::now();
+        let worker = startup_worker();
+        let error = check_acks_with(
+            &FixedSocketBudget::for_test(),
+            &worker,
+            Acks::enable_socket,
+            socket::StartupTcp::connect,
+            delayed,
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.contains("deadline"), "{error}");
+        assert!(started.elapsed() < Duration::from_millis(1500));
+        assert_eq!(READS.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let _worker_done = tokio::time::timeout(Duration::from_secs(3), worker.acquire())
+            .await
+            .expect("the delayed readback worker did not return")
+            .unwrap();
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    #[tokio::test]
+    async fn delayed_synchronous_setup_fails_at_the_startup_deadline() {
+        static SETUPS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        fn delayed(stream: &Socket) -> std::io::Result<Acks> {
+            SETUPS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            std::thread::sleep(Duration::from_secs(2));
+            Acks::enable_socket(stream)
+        }
+        SETUPS.store(0, std::sync::atomic::Ordering::SeqCst);
+        let started = std::time::Instant::now();
+        let worker = startup_worker();
+        let error = check_acks_with(
+            &FixedSocketBudget::for_test(),
+            &worker,
+            delayed,
+            socket::StartupTcp::connect,
+            Socket::figures,
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.contains("deadline"), "{error}");
+        assert!(started.elapsed() < Duration::from_millis(1500));
+        assert_eq!(SETUPS.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let _worker_done = tokio::time::timeout(Duration::from_secs(3), worker.acquire())
+            .await
+            .expect("the delayed setup worker did not return")
+            .unwrap();
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    #[tokio::test]
+    async fn blocking_setup_obeys_the_published_five_second_deadline() {
+        fn delayed(stream: &Socket) -> std::io::Result<Acks> {
+            std::thread::sleep(ACKS_CHECK_DEADLINE + Duration::from_millis(400));
+            Acks::enable_socket(stream)
+        }
+        let started = std::time::Instant::now();
+        let worker = startup_worker();
+        let error = check_acks(&FixedSocketBudget::for_test(), &worker, delayed)
+            .await
+            .unwrap_err();
+        assert!(error.contains("deadline"), "{error}");
+        assert!(
+            started.elapsed() < ACKS_CHECK_DEADLINE + Duration::from_millis(200),
+            "the synchronous setup held startup past its deadline"
+        );
+        let _worker_done = tokio::time::timeout(Duration::from_secs(2), worker.acquire())
+            .await
+            .expect("the timed-out startup worker did not return")
+            .unwrap();
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    #[test]
+    fn startup_failure_shuts_down_without_waiting_for_its_blocking_worker() {
+        fn delayed(stream: &Socket) -> std::io::Result<Acks> {
+            std::thread::sleep(ACKS_CHECK_DEADLINE + Duration::from_secs(2));
+            Acks::enable_socket(stream)
+        }
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let started = std::time::Instant::now();
+        let worker = startup_worker();
+        let outcome =
+            runtime.block_on(check_acks(&FixedSocketBudget::for_test(), &worker, delayed));
+        assert!(outcome.as_ref().unwrap_err().contains("deadline"));
+        shut_down_after(runtime, &outcome, &worker);
+        assert!(
+            started.elapsed() < ACKS_CHECK_DEADLINE + Duration::from_millis(200),
+            "runtime shutdown waited for the timed-out startup worker"
+        );
+        let release = tokio::runtime::Runtime::new().unwrap();
+        let _worker_done = release.block_on(async {
+            tokio::time::timeout(Duration::from_secs(3), worker.acquire())
+                .await
+                .expect("the timed-out worker did not finish")
+                .unwrap()
+        });
+    }
+
+    /// The installer runs the service as `NT AUTHORITY\LocalService`, the account Windows was
+    /// measured to let enable each connection's count of acknowledged bytes; another account may
+    /// be refused it, and the service would not start.
+    #[test]
+    fn the_installed_service_runs_as_local_service() {
+        let wxs = include_str!("../installer/web-access-proxy.wxs");
+        let at = wxs
+            .find("<ServiceInstall ")
+            .expect("the installer installs a service");
+        let element = &wxs[at..at + wxs[at..].find('>').unwrap()];
+        let accounts: Vec<&str> = element
+            .split(" Account=\"")
+            .skip(1)
+            .map(|rest| &rest[..rest.find('"').unwrap()])
+            .collect();
+        assert_eq!(accounts, ["NT AUTHORITY\\LocalService"], "{element}");
+        assert_eq!(wxs.matches("<ServiceInstall ").count(), 1);
+        assert!(!element.contains("Password="), "{element}");
     }
 
     #[tokio::test]
@@ -706,6 +1400,52 @@ mod tests {
         (l, a)
     }
 
+    #[tokio::test]
+    async fn accepting_resumes_when_a_fixed_socket_place_returns() {
+        let (listener, addr) = loopback().await;
+        let fixed = FixedSocketBudget::for_test();
+        let held: Vec<_> = (0..socket::FIXED_SOCKET_ALLOWANCE)
+            .map(|_| FixedPermit::test_acquire(&fixed).unwrap())
+            .collect();
+        let router = Router::new().route("/", axum::routing::get(|| async { "served" }));
+        let (stop, shutdown) = tokio::sync::oneshot::channel();
+        let serving = accept_loop(listener, fixed, None, router, Limits::new(1), async {
+            let _ = shutdown.await;
+        });
+        tokio::pin!(serving);
+        assert!(
+            futures_util::poll!(&mut serving).is_pending(),
+            "accept loop exited on refusal"
+        );
+
+        let exchange = async {
+            let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+            client
+                .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+            let mut reply = String::new();
+            assert!(
+                tokio::time::timeout(ACCEPT_ERROR_PAUSE * 2, client.read_to_string(&mut reply))
+                    .await
+                    .is_err(),
+                "the loop served a client while all fixed places were held"
+            );
+            drop(held);
+            client.read_to_string(&mut reply).await.unwrap();
+            assert!(
+                reply.starts_with("HTTP/1.1 200 OK") && reply.ends_with("served"),
+                "{reply}"
+            );
+            stop.send(()).unwrap();
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(serving, exchange);
+        })
+        .await
+        .expect("accept loop did not serve again after a fixed place returned");
+    }
+
     /// A PEM pair made for this test with openssl; it protects nothing.
     const TEST_CERT: &str = include_str!("../tests/fixtures/localhost-cert.pem");
     const TEST_KEY: &str = include_str!("../tests/fixtures/localhost-key.pem");
@@ -728,12 +1468,13 @@ mod tests {
     async fn a_silent_tls_client_is_dropped_at_the_handshake_deadline() {
         let (listener, addr) = loopback().await;
         let limits = Limits {
-            max_connections: 8,
             tls_handshake: Duration::from_millis(300),
+            ..Limits::new(8)
         };
         let router = crate::web::router(test_app());
         tokio::spawn(accept_loop(
             listener,
+            FixedSocketBudget::for_test(),
             Some(test_acceptor()),
             router,
             limits,
@@ -753,12 +1494,13 @@ mod tests {
     async fn connections_over_the_limit_are_closed_on_accept() {
         let (listener, addr) = loopback().await;
         let limits = Limits {
-            max_connections: 2,
             tls_handshake: Duration::from_secs(30),
+            ..Limits::new(2)
         };
         let router = crate::web::router(test_app());
         tokio::spawn(accept_loop(
             listener,
+            FixedSocketBudget::for_test(),
             Some(test_acceptor()),
             router,
             limits,
@@ -786,12 +1528,13 @@ mod tests {
     async fn a_connection_buffers_at_most_its_bytes() {
         let (listener, addr) = loopback().await;
         let limits = Limits {
-            max_connections: 8,
             tls_handshake: Duration::from_secs(30),
+            ..Limits::new(8)
         };
         let router = crate::web::router(test_app());
         tokio::spawn(accept_loop(
             listener,
+            FixedSocketBudget::for_test(),
             None,
             router,
             limits,
@@ -865,12 +1608,13 @@ mod tests {
         let text = logged(async {
             let (listener, addr) = loopback().await;
             let limits = Limits {
-                max_connections: 1,
                 tls_handshake: Duration::from_secs(30),
+                ..Limits::new(1)
             };
             let router = crate::web::router(test_app());
             tokio::spawn(accept_loop(
                 listener,
+                FixedSocketBudget::for_test(),
                 Some(test_acceptor()),
                 router,
                 limits,
@@ -915,7 +1659,10 @@ mod tests {
     fn ready_is_reported_only_once_the_port_is_bound() {
         let path = scratch_config();
         let ready = std::cell::Cell::new(false);
-        serve_blocking(&path, async {}, || ready.set(true)).unwrap();
+        serve_blocking(&path, &FixedSocketBudget::for_test(), async {}, || {
+            ready.set(true)
+        })
+        .unwrap();
         assert!(ready.get(), "a bound listener was not reported ready");
 
         let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -925,7 +1672,10 @@ mod tests {
             .replace("127.0.0.1:0", &addr);
         std::fs::write(&path, text).unwrap();
         let ready = std::cell::Cell::new(false);
-        let err = serve_blocking(&path, async {}, || ready.set(true)).unwrap_err();
+        let err = serve_blocking(&path, &FixedSocketBudget::for_test(), async {}, || {
+            ready.set(true)
+        })
+        .unwrap_err();
         assert!(!ready.get(), "a start that could not bind reported ready");
         assert!(
             err.to_string().contains(&addr),
@@ -945,7 +1695,17 @@ mod tests {
         drop(app);
         let cfg = Config::load(&path).unwrap();
         let lock = ServingLock::acquire(&cfg).unwrap();
-        run(&path, cfg, &lock, async {}, || {}).await.unwrap();
+        run(
+            &path,
+            cfg,
+            &lock,
+            &FixedSocketBudget::for_test(),
+            &startup_worker(),
+            async {},
+            || {},
+        )
+        .await
+        .unwrap();
         let app = App::new(Config::load(&path).unwrap()).unwrap();
         assert!(
             !app.frozen(),
@@ -976,6 +1736,8 @@ mod tests {
                 &other,
                 Config::load(&other).unwrap(),
                 &lock,
+                &FixedSocketBudget::for_test(),
+                &startup_worker(),
                 async {},
                 || {}
             )
@@ -985,7 +1747,17 @@ mod tests {
         );
         // The config file now names the other directory.
         std::fs::copy(&other, &path).unwrap();
-        run(&path, cfg, &lock, async {}, || {}).await.unwrap();
+        run(
+            &path,
+            cfg,
+            &lock,
+            &FixedSocketBudget::for_test(),
+            &startup_worker(),
+            async {},
+            || {},
+        )
+        .await
+        .unwrap();
         assert!(b.frozen(), "a directory that was never locked was served");
     }
 
@@ -1002,7 +1774,7 @@ mod tests {
         // The first process, mid-export.
         let first = lock_for(&path).unwrap();
         assert!(
-            serve_blocking(&path, async {}, || {}).is_err(),
+            serve_blocking(&path, &FixedSocketBudget::for_test(), async {}, || {}).is_err(),
             "a second serving process started"
         );
         assert!(
@@ -1011,7 +1783,7 @@ mod tests {
         );
         assert!(app.store.flag(crate::app::META_FREEZE_PENDING).unwrap());
         drop(first);
-        serve_blocking(&path, async {}, || {}).unwrap();
+        serve_blocking(&path, &FixedSocketBudget::for_test(), async {}, || {}).unwrap();
         assert!(
             !app.frozen(),
             "with the first process gone, the stranded freeze stayed"
@@ -1027,6 +1799,7 @@ mod tests {
         let (path2, seen2) = (path.clone(), Arc::clone(&seen));
         serve_blocking(
             &path,
+            &FixedSocketBudget::for_test(),
             async move {
                 tokio::task::spawn_blocking(move || {
                     std::thread::sleep(Duration::from_millis(300));
@@ -1064,12 +1837,13 @@ mod tests {
         let app = test_app();
         let (_, cookie) = signed_in(&app, "jdoe");
         let limits = Limits {
-            max_connections: 1,
             tls_handshake: Duration::from_secs(30),
+            ..Limits::new(1)
         };
         let router = crate::web::router(Arc::clone(&app));
         tokio::spawn(accept_loop(
             listener,
+            FixedSocketBudget::for_test(),
             None,
             router,
             limits,

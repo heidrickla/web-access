@@ -11,8 +11,10 @@
 
 use crate::app::App;
 use crate::config::{Tls, VerifyMode};
+use crate::pace::{Paced, Pacing};
 use crate::policy::{resolve, Denied, PolicyError};
 use crate::resolve::resolve_one;
+use crate::socket::{Slot, Socket};
 use crate::store::{now, Server, User};
 
 use futures_util::{SinkExt, StreamExt};
@@ -24,6 +26,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+#[cfg(test)]
 use tokio::net::TcpStream;
 use tokio::sync::oneshot;
 use tokio::time::timeout;
@@ -100,6 +103,7 @@ impl Refusal {
 
 /// One RDP session for a signed-in user.
 pub struct Session<'a> {
+    pub slot: Slot,
     pub app: &'a App,
     pub user: &'a User,
     /// The sign-in session the WebSocket was opened under, re-checked at admission.
@@ -107,9 +111,8 @@ pub struct Session<'a> {
     pub peer: SocketAddr,
     /// This connection's entry in the live registry, made at upgrade.
     pub live_id: u64,
-    /// The connection's place under `max_connections`, kept while it sets up and released once the
-    /// session is established, when established sessions stop counting.
-    pub setup_permit: std::sync::Mutex<Option<tokio::sync::OwnedSemaphorePermit>>,
+    /// The browser connection's pace, which the leg to the server is held to as well.
+    pub pacing: Pacing,
 }
 
 pub struct TlsSetup {
@@ -314,10 +317,6 @@ impl Session<'_> {
 
         // 5. Bytes, both ways, until someone stops.
         self.app.live.set_established(self.live_id);
-        self.setup_permit
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .take();
         match self.app.scan.clone() {
             None => Self::relay_raw(ws, tls).await,
             Some(scan) => {
@@ -560,12 +559,23 @@ impl Session<'_> {
                 SessionError::Timeout(what),
             ))
         };
-        let mut tcp = match timeout(SERVER_CONNECT, TcpStream::connect(addr)).await {
+        let tcp = match timeout(SERVER_CONNECT, self.slot.connect(addr)).await {
             Ok(Ok(tcp)) => tcp,
             Ok(Err(e)) => return Err(Box::new((wsa_error(&e), e.into()))),
             Err(_) => return Err(timed_out("connecting to the server")),
         };
-        tune(&tcp);
+        if let Err(e) = tcp.tune(crate::socket::SOCKET_SEND_BUFFER_BYTES) {
+            warn!(%addr, error = %e, "could not tune server connection");
+            return Err(Box::new((RDCleanPathPdu::new_general_error(), e.into())));
+        }
+        // The leg's count of acknowledged bytes, on before its first byte; a host that refuses it
+        // ends the session rather than guard the leg on another figure.
+        if let Err(e) = tcp.enable_acks() {
+            warn!(%addr, error = %e, "acknowledged bytes cannot be counted on the server's connection; refused");
+            return Err(Box::new((RDCleanPathPdu::new_general_error(), e.into())));
+        }
+        // The same write guard as the browser's leg: a server that stops reading ends the relay.
+        let mut tcp = Paced::new(tcp, self.pacing.pace, self.pacing.watch.clone());
         let confirm = match timeout(SERVER_HANDSHAKE, async {
             tcp.write_all(x224).await?;
             read_tpkt(&mut tcp).await
@@ -634,27 +644,7 @@ impl Session<'_> {
     }
 }
 
-/// Idle time before the first keepalive probe, and the time between probes. With the platform's
-/// retry count (10 on Windows, 9 on Linux) a vanished peer is found in about three minutes.
-const KEEPALIVE_IDLE: Duration = Duration::from_secs(60);
-const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
-
-/// Both legs of a relay: an input event waits for nothing, and a peer that vanished (a laptop
-/// closed, a NAT entry dropped) is found instead of holding a connection slot for good.
-pub fn tune(stream: &TcpStream) {
-    let keepalive = socket2::TcpKeepalive::new()
-        .with_time(KEEPALIVE_IDLE)
-        .with_interval(KEEPALIVE_INTERVAL);
-    let socket = socket2::SockRef::from(stream);
-    if let Err(e) = stream
-        .set_nodelay(true)
-        .and_then(|()| socket.set_tcp_keepalive(&keepalive))
-    {
-        tracing::debug!(error = %e, "could not set TCP options");
-    }
-}
-
-type ServerTls = tokio_rustls::client::TlsStream<TcpStream>;
+type ServerTls = tokio_rustls::client::TlsStream<Paced<Socket>>;
 
 /// The security protocol the server's X.224 Connection Confirm selected.
 fn selected_protocol(confirm: &[u8]) -> Option<SecurityProtocol> {
@@ -772,7 +762,7 @@ where
 }
 
 /// Read one whole TPKT unit. A short read here would hand a truncated X.224 confirm to the client.
-async fn read_tpkt(stream: &mut TcpStream) -> Result<Vec<u8>, std::io::Error> {
+async fn read_tpkt<S: AsyncRead + Unpin>(stream: &mut S) -> Result<Vec<u8>, std::io::Error> {
     let mut head = [0u8; TPKT_HEADER];
     stream.read_exact(&mut head).await?;
     let length = u16::from_be_bytes([head[2], head[3]]) as usize;
@@ -829,7 +819,7 @@ pub fn tls_setup(cfg: &Tls) -> Result<TlsSetup, SessionError> {
     })
 }
 
-mod insecure {
+pub(crate) mod insecure {
     //! Kept in its own module so it is greppable and obvious in review.
     use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
     use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
@@ -1091,12 +1081,13 @@ mod tests {
             let (to_server, server) = tokio::io::duplex(1 << 20);
             let scan = crate::scan::ScanService::for_test(Arc::new(ByName));
             let session = Session {
+                slot: Slot::default(),
                 app: &app,
                 user: &user,
                 token_hash: &hash,
                 peer: "127.0.0.1:1".parse().unwrap(),
                 live_id: 0,
-                setup_permit: Default::default(),
+                pacing: Pacing::default(),
             };
             let mut ends = Ends {
                 browser,
@@ -1209,12 +1200,13 @@ mod tests {
         let hash = hash_of(&cookie);
         let (live_id, _ended) = app.live.register(uid, hash.clone(), 0);
         let session = Session {
+            slot: Slot::default(),
             app: &app,
             user: &user,
             token_hash: &hash,
             peer: "127.0.0.1:1".parse().unwrap(),
             live_id,
-            setup_permit: Default::default(),
+            pacing: Pacing::default(),
         };
         let ticket = app.tickets.issue(uid, s);
         assert_eq!(session.admit(&s.to_string(), &ticket).await.unwrap().id, s);
@@ -1234,12 +1226,13 @@ mod tests {
         let hash = hash_of(&cookie);
         let (live_id, _ended) = app.live.register(uid, hash.clone(), 0);
         let session = Session {
+            slot: Slot::default(),
             app: &app,
             user: &user,
             token_hash: &hash,
             peer: "127.0.0.1:1".parse().unwrap(),
             live_id,
-            setup_permit: Default::default(),
+            pacing: Pacing::default(),
         };
         let ticket = app.tickets.issue(uid, s);
         app.store.sessions_delete_user(uid).unwrap();
@@ -1262,12 +1255,13 @@ mod tests {
         let hash = hash_of(&cookie);
         let (live_id, _ended) = app.live.register(uid, hash.clone(), 0);
         let session = Session {
+            slot: Slot::default(),
             app: &app,
             user: &user,
             token_hash: &hash,
             peer: "127.0.0.1:1".parse().unwrap(),
             live_id,
-            setup_permit: Default::default(),
+            pacing: Pacing::default(),
         };
         let theirs = app.tickets.issue(other, s);
         assert_eq!(
@@ -1295,12 +1289,13 @@ mod tests {
         let hash = hash_of(&cookie);
         let (live_id, _ended) = app.live.register(uid, hash.clone(), app.generation());
         let session = Session {
+            slot: Slot::default(),
             app: &app,
             user: &user,
             token_hash: &hash,
             peer: "127.0.0.1:1".parse().unwrap(),
             live_id,
-            setup_permit: Default::default(),
+            pacing: Pacing::default(),
         };
         app.bump_generation();
         let ticket = app.tickets.issue(uid, s);
@@ -1402,12 +1397,13 @@ mod tests {
         let hash = hash_of(&cookie);
         let (live_id, _ended) = app.live.register(uid, hash.clone(), app.generation());
         let session = Session {
+            slot: Slot::default(),
             app: &app,
             user: &user,
             token_hash: &hash,
             peer: "127.0.0.1:1".parse().unwrap(),
             live_id,
-            setup_permit: Default::default(),
+            pacing: Pacing::default(),
         };
         let addr: SocketAddr = "127.0.0.1:3389".parse().unwrap();
         let opened = |app: &App| {
@@ -1428,52 +1424,6 @@ mod tests {
         assert_eq!(opened(&app), 1);
     }
 
-    /// A connection still setting up keeps its place under max_connections.
-    #[tokio::test]
-    async fn a_pending_connection_holds_its_connection_permit() {
-        let app = test_app();
-        let (uid, cookie) = signed_in(&app, "jdoe");
-        let user = app.store.user_by_id(uid).unwrap().unwrap();
-        let hash = hash_of(&cookie);
-        let permits = Arc::new(tokio::sync::Semaphore::new(1));
-        let permit = Arc::clone(&permits).try_acquire_owned().unwrap();
-        let (client, server) = tokio::io::duplex(4096);
-        let ws = WebSocketStream::from_raw_socket(
-            server,
-            tokio_tungstenite::tungstenite::protocol::Role::Server,
-            None,
-        )
-        .await;
-        let _client = client;
-        let (live_id, ended) = app.live.register(uid, hash.clone(), app.generation());
-        let session = Session {
-            app: &app,
-            user: &user,
-            token_hash: &hash,
-            peer: "127.0.0.1:1".parse().unwrap(),
-            live_id,
-            setup_permit: std::sync::Mutex::new(Some(permit)),
-        };
-        let app2 = Arc::clone(&app);
-        let permits2 = Arc::clone(&permits);
-        let probe = tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(200)).await;
-            let held = permits2.available_permits() == 0;
-            app2.live.end_user(uid);
-            held
-        });
-        timeout(Duration::from_secs(5), session.run(ws, ended))
-            .await
-            .unwrap()
-            .ok();
-        assert!(
-            probe.await.unwrap(),
-            "the pending connection gave up its place"
-        );
-        drop(session);
-        assert_eq!(permits.available_permits(), 1);
-    }
-
     /// A connection that never sends its request is ended by revocation while it waits.
     #[tokio::test]
     async fn a_connection_still_setting_up_is_ended_by_revocation() {
@@ -1491,12 +1441,13 @@ mod tests {
         let _client = client; // held open, silent
         let (live_id, ended) = app.live.register(uid, hash.clone(), 0);
         let session = Session {
+            slot: Slot::default(),
             app: &app,
             user: &user,
             token_hash: &hash,
             peer: "127.0.0.1:1".parse().unwrap(),
             live_id,
-            setup_permit: Default::default(),
+            pacing: Pacing::default(),
         };
         let app2 = Arc::clone(&app);
         tokio::spawn(async move {
@@ -1540,9 +1491,139 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let stream = TcpStream::connect(addr).await.unwrap();
-        tune(&stream);
+        crate::socket::tune_tcp(&stream);
         assert!(stream.nodelay().unwrap());
         assert!(socket2::SockRef::from(&stream).keepalive().unwrap());
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    #[tokio::test]
+    async fn the_slot_follows_both_rdp_teardown_orders() {
+        use crate::availability::{browser_slot, test_acceptor, CONFIRM, REQUEST};
+
+        let app = crate::web::tests::build_app([9; 32], "testhost", "", true, "");
+        let user = signed_in(&app, "jdoe").0;
+        let user = app.store.user_by_id(user).unwrap().unwrap();
+        for browser_first in [false, true] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let peer = async {
+                let (mut tcp, _) = listener.accept().await.unwrap();
+                let mut request = [0; REQUEST.len()];
+                tcp.read_exact(&mut request).await.unwrap();
+                assert_eq!(request, REQUEST);
+                tcp.write_all(&CONFIRM).await.unwrap();
+                test_acceptor().accept(tcp).await.unwrap()
+            };
+            let (permits, slot, close_browser) = browser_slot().await;
+            let session = Session {
+                slot,
+                app: &app,
+                user: &user,
+                token_hash: &[],
+                peer: addr,
+                live_id: 0,
+                pacing: Pacing::default(),
+            };
+            let (reached, _peer) = tokio::join!(session.reach(addr, &REQUEST, "localhost"), peer);
+            let (tls, _) = reached.unwrap();
+            drop(session.slot);
+            if browser_first {
+                close_browser.await;
+                assert_eq!(permits.available_permits(), 0, "the RDP TLS socket is open");
+                drop(tls);
+            } else {
+                drop(tls);
+                assert_eq!(permits.available_permits(), 0, "the browser remains open");
+                close_browser.await;
+            }
+            assert_eq!(permits.available_permits(), 1, "both sockets are closed");
+        }
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    #[tokio::test]
+    async fn the_server_legs_kernel_queue_stays_within_its_send_buffer() {
+        use crate::availability::{test_acceptor, CONFIRM, REQUEST};
+        use crate::socket::SOCKET_SEND_BUFFER_BYTES;
+        use crate::socket::WRITE_CHUNK_BYTES;
+
+        const WARM: usize = 8 * 1024 * 1024;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (drained, warm) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (mut tcp, _) = listener.accept().await.unwrap();
+            let mut request = [0; REQUEST.len()];
+            tcp.read_exact(&mut request).await.unwrap();
+            assert_eq!(request, REQUEST);
+            tcp.write_all(&CONFIRM).await.unwrap();
+            let mut tls = test_acceptor().accept(tcp).await.unwrap();
+            let mut chunk = vec![0; WRITE_CHUNK_BYTES];
+            for _ in 0..WARM / WRITE_CHUNK_BYTES {
+                tls.read_exact(&mut chunk).await.unwrap();
+            }
+            drained.send(()).unwrap();
+            std::future::pending::<()>().await;
+        });
+        let app = crate::web::tests::build_app([9; 32], "testhost", "", true, "");
+        let user = signed_in(&app, "jdoe").0;
+        let user = app.store.user_by_id(user).unwrap().unwrap();
+        let session = Session {
+            slot: Slot::default(),
+            app: &app,
+            user: &user,
+            token_hash: &[],
+            peer: addr,
+            live_id: 0,
+            pacing: Pacing::default(),
+        };
+        let (mut tls, _) = session.reach(addr, &REQUEST, "localhost").await.unwrap();
+        let initial = tls.get_ref().0.send_buffer_and_queue().0;
+        let chunk = vec![0; WRITE_CHUNK_BYTES];
+        timeout(Duration::from_secs(15), async {
+            for _ in 0..WARM / WRITE_CHUNK_BYTES {
+                tls.write_all(&chunk).await.unwrap();
+            }
+            tls.flush().await.unwrap();
+            warm.await.unwrap();
+        })
+        .await
+        .expect("the server did not finish reading");
+        // The receiver keeps its socket open and stops reading. Fill the sender until it waits.
+        let mut peak = 0;
+        let blocked = timeout(Duration::from_millis(500), async {
+            loop {
+                tls.write_all(&chunk).await.unwrap();
+                tls.flush().await.unwrap();
+                peak = peak.max(tls.get_ref().0.send_buffer_and_queue().1);
+            }
+        })
+        .await;
+        let (read_back, queued) = tls.get_ref().0.send_buffer_and_queue();
+        peak = peak.max(queued);
+        server.abort();
+        assert!(
+            blocked.is_err() && queued > 0,
+            "the send queue never backed up"
+        );
+        let extra = if cfg!(windows) { WRITE_CHUNK_BYTES } else { 0 };
+        println!(
+            "server leg send buffer {initial} before transfer, {read_back} under load, peak queued {peak}, write allowance {extra}"
+        );
+        println!("{}", crate::pace::ack_source());
+        assert!(
+            peak <= (read_back + extra) as u64,
+            "the queue exceeded the read-back"
+        );
+        assert!(
+            peak <= (SOCKET_SEND_BUFFER_BYTES + extra) as u64,
+            "the queue exceeded the configured bound"
+        );
+        assert_eq!(read_back, initial, "the kernel changed the send buffer");
+        if cfg!(windows) {
+            assert_eq!(initial, SOCKET_SEND_BUFFER_BYTES);
+        }
     }
 
     #[tokio::test]

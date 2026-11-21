@@ -73,6 +73,13 @@ jobs:
       - name: test
         run: cargo nextest run --offline --locked --workspace
 
+      # Each permit is made only by its owner; these snippets make one elsewhere and must not compile.
+      - name: permit owners
+        run: bash tests/permit_guards.sh
+
+      - name: socket boundary
+        run: cargo test --offline --locked -j 2 --test socket_boundary
+
       - name: page scripts
         run: bash tests/js/run.sh
 
@@ -118,6 +125,15 @@ jobs:
 
       - name: test
         run: cargo test --offline --locked
+
+      - name: permit owners
+        shell: bash
+        run: |
+          export PATH="/usr/bin:$HOME/.cargo/bin:$PATH"
+          bash tests/permit_guards.sh
+
+      - name: socket boundary
+        run: cargo test --offline --locked -j 2 --test socket_boundary
 
       # Adds a test root to LocalMachine\Root and its intermediate to Disallowed, then removes both:
       # only a disposable runner sets the variable the test refuses to run without.

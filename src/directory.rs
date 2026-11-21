@@ -5,15 +5,26 @@
 //! account, which is what makes revoking the account in AD revoke access here.
 
 use crate::config::DirectoryConfig;
-use ldap3::{Ldap, LdapConnAsync, LdapConnSettings, Scope, SearchEntry};
-use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-use rustls::{DigitallySignedStruct, DistinguishedName, SignatureScheme};
+use crate::socket::{FixedAllowance, FixedSocketBudget, Slot, SocketAllowance};
+
+#[derive(Clone, Copy)]
+pub(crate) struct DirectoryFixedAuthority {
+    _private: (),
+}
+fn directory_fixed() -> DirectoryFixedAuthority {
+    DirectoryFixedAuthority { _private: () }
+}
+use ldap3::{Ldap, Scope, SearchEntry};
+use rustls::ClientConnection;
 use rustls_pki_types::pem::PemObject;
-use rustls_pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls_pki_types::{CertificateDer, ServerName};
+use std::io;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::Semaphore;
 use tokio::time::Instant;
+use tokio_rustls::TlsConnector;
 
 /// The longest one sign-in or one account lookup takes with the directory, 30 seconds: connecting,
 /// across every domain controller, binding and searching, together. Connecting divides what is
@@ -113,6 +124,7 @@ impl Account {
 pub struct Directory {
     cfg: DirectoryConfig,
     tls: Arc<rustls::ClientConfig>,
+    offload_verification: bool,
     base_dn: String,
     /// The domain controller that last answered, tried first: with the first one listed down,
     /// every sign-in would otherwise wait out its timeout before reaching the next.
@@ -294,70 +306,33 @@ fn controller_tls(ca_bundle: Option<&str>) -> Result<rustls::ClientConfig> {
             })?;
             builder
                 .dangerous()
-                .with_custom_certificate_verifier(Arc::new(OffWorker(Arc::new(verifier))))
+                .with_custom_certificate_verifier(Arc::new(verifier))
         }
     };
     Ok(builder.with_no_client_auth())
 }
 
-/// The operating system's verifier, run without holding a runtime worker. On Windows it fetches
-/// revocation lists and OCSP answers itself, for seconds when their servers do not answer, and the
-/// RDP relays share the runtime's workers.
-#[derive(Debug)]
-struct OffWorker(Arc<dyn ServerCertVerifier>);
+/// Bounds platform certificate and revocation work, including jobs past their caller's deadline.
+const DIRECTORY_VERIFICATIONS_AT_ONCE: usize = 4;
+static VERIFICATIONS: Semaphore = Semaphore::const_new(DIRECTORY_VERIFICATIONS_AT_ONCE);
 
-impl ServerCertVerifier for OffWorker {
-    fn verify_server_cert(
-        &self,
-        end_entity: &CertificateDer<'_>,
-        intermediates: &[CertificateDer<'_>],
-        server_name: &ServerName<'_>,
-        ocsp_response: &[u8],
-        now: UnixTime,
-    ) -> std::result::Result<ServerCertVerified, rustls::Error> {
-        let verify = || {
-            self.0
-                .verify_server_cert(end_entity, intermediates, server_name, ocsp_response, now)
-        };
-        // block_in_place needs the multi-threaded runtime the service runs on.
-        let shared = tokio::runtime::Handle::try_current()
-            .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread);
-        if shared {
-            tokio::task::block_in_place(verify)
-        } else {
-            verify()
+async fn process_controller_packets(
+    mut session: ClientConnection,
+    deadline: Instant,
+) -> io::Result<ClientConnection> {
+    let permit = VERIFICATIONS.acquire().await.map_err(io::Error::other)?;
+    // Only TLS state goes to the blocking pool. Dropping the attempt closes the TCP socket
+    // immediately, while this permit stays with the worker until it is finished.
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        if Instant::now() >= deadline {
+            return Err(io::ErrorKind::TimedOut.into());
         }
-    }
-
-    fn verify_tls12_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
-    ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
-        self.0.verify_tls12_signature(message, cert, dss)
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
-    ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
-        self.0.verify_tls13_signature(message, cert, dss)
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        self.0.supported_verify_schemes()
-    }
-
-    fn requires_raw_public_keys(&self) -> bool {
-        self.0.requires_raw_public_keys()
-    }
-
-    fn root_hint_subjects(&self) -> Option<&[DistinguishedName]> {
-        self.0.root_hint_subjects()
-    }
+        session.process_new_packets().map_err(io::Error::other)?;
+        Ok(session)
+    })
+    .await
+    .map_err(io::Error::other)?
 }
 
 impl Directory {
@@ -370,6 +345,7 @@ impl Directory {
                 .unwrap_or_else(|| base_dn_for(&cfg.domain)),
             cfg: cfg.clone(),
             tls: Arc::new(tls),
+            offload_verification: cfg!(windows) && cfg.ca_bundle.is_none(),
             preferred: AtomicUsize::new(0),
         })
     }
@@ -384,6 +360,7 @@ impl Directory {
             base_dn: base_dn_for(&cfg.domain),
             cfg: cfg.clone(),
             tls: Arc::new(tls),
+            offload_verification: false,
             preferred: AtomicUsize::new(0),
         }
     }
@@ -450,34 +427,93 @@ impl Directory {
     /// Connect to the first domain controller that answers, starting with the last one that did.
     /// Each is given its share of what is left before `until`, split among those not yet tried,
     /// and at most `timeout_secs`.
-    async fn connect(&self, until: Instant) -> Result<Ldap> {
+    async fn connect(
+        &self,
+        slot: &impl SocketAllowance,
+        until: Instant,
+    ) -> Result<(ldap3::LdapConnAsync, Ldap)> {
         let mut last = String::from("no domain controller configured");
         let order = try_order(self.cfg.urls.len(), self.preferred.load(Ordering::Relaxed));
         let count = order.len();
         for (tried, index) in order.into_iter().enumerate() {
             let url = &self.cfg.urls[index];
-            let left = until.saturating_duration_since(Instant::now());
+            let now = Instant::now();
+            let left = until.saturating_duration_since(now);
             if left.is_zero() {
                 last = format!("{last}; no time was left for {url}");
                 break;
             }
             let share = left / u32::try_from(count - tried).unwrap_or(u32::MAX);
-            let settings = LdapConnSettings::new()
-                .set_conn_timeout(self.timeout().min(share))
-                .set_config(Arc::clone(&self.tls));
-            match LdapConnAsync::with_settings(settings, url).await {
-                Ok((conn, ldap)) => {
-                    ldap3::drive!(conn);
+            let deadline = now + self.timeout().min(share);
+            let opened =
+                tokio::time::timeout_at(deadline, self.open_controller(slot, url, deadline))
+                    .await
+                    .map_err(Into::into)
+                    .and_then(|result| result)
+                    .and_then(|connection| {
+                        if Instant::now() < deadline {
+                            Ok(connection)
+                        } else {
+                            Err(io::Error::from(io::ErrorKind::TimedOut).into())
+                        }
+                    });
+            match opened {
+                Ok(connection) => {
                     self.preferred.store(index, Ordering::Relaxed);
-                    return Ok(ldap);
+                    return Ok(connection);
                 }
-                Err(e) => {
-                    tracing::warn!(%url, error = %e, "domain controller unreachable");
-                    last = format!("{url}: {e}");
+                Err(error) => {
+                    tracing::warn!(%url, %error, "domain controller unreachable");
+                    last = format!("{url}: {error}");
                 }
             }
         }
         Err(DirError::Unreachable(last))
+    }
+
+    async fn open_controller(
+        &self,
+        slot: &impl SocketAllowance,
+        url: &str,
+        deadline: Instant,
+    ) -> std::result::Result<(ldap3::LdapConnAsync, Ldap), Box<dyn std::error::Error + Send + Sync>>
+    {
+        let url = url::Url::parse(url)?;
+        if url.scheme() != "ldaps" {
+            return Err(DirError::Config("a domain controller URL must use LDAPS".into()).into());
+        }
+        let host = url
+            .host_str()
+            .filter(|host| !host.is_empty())
+            .unwrap_or("localhost");
+        let name = match url.host() {
+            Some(url::Host::Ipv6(ip)) => ServerName::from(ip),
+            _ => ServerName::try_from(host.to_owned())?,
+        };
+        let socket = slot
+            .connect(format!("{host}:{}", url.port().unwrap_or(636)))
+            .await?;
+        let tls = self.handshake(name, socket, deadline).await?;
+        Ok(ldap3::LdapConnAsync::from_rustls_stream(tls))
+    }
+
+    async fn handshake(
+        &self,
+        name: ServerName<'static>,
+        socket: crate::socket::Socket,
+        deadline: Instant,
+    ) -> io::Result<tokio_rustls::client::TlsStream<Box<dyn ldap3::TlsIo>>> {
+        let connector = TlsConnector::from(Arc::clone(&self.tls));
+        let io = Box::new(socket) as Box<dyn ldap3::TlsIo>;
+        if self.offload_verification {
+            connector
+                .connect_with_packet_handler(name, io, |session| {
+                    process_controller_packets(session, deadline)
+                })
+                .await
+        } else {
+            connector.connect(name, io).await
+        }
     }
 
     async fn bind(
@@ -600,44 +636,48 @@ impl Directory {
     /// says the password was checked for, never one looked up by the typed name: AD resolves a
     /// sign-in name before a short name, so the two can be different people. Within
     /// `CALL_BUDGET`.
-    pub async fn authenticate(&self, typed: &str, password: &str) -> Result<Account> {
+    pub async fn authenticate(&self, slot: &Slot, typed: &str, password: &str) -> Result<Account> {
         let until = Instant::now() + CALL_BUDGET;
         let bind_name = self
             .sign_in_name(typed)
             .ok_or(DirError::InvalidCredentials)?;
-        let mut ldap = self.connect(until).await?;
-        let outcome = async {
-            self.bind(&mut ldap, &bind_name, password, until).await?;
-            let (domain, short) = self.whoami(&mut ldap, until).await?;
-            if let (Some(nb), Some(domain)) = (&self.cfg.netbios, &domain) {
-                if !nb.eq_ignore_ascii_case(domain) {
-                    return Err(DirError::OtherDomain(format!("{domain}\\{short}")));
+        let (connection, mut ldap) = self.connect(slot, until).await?;
+        drive(connection, async move {
+            let outcome = async {
+                self.bind(&mut ldap, &bind_name, password, until).await?;
+                let (domain, short) = self.whoami(&mut ldap, until).await?;
+                if let (Some(nb), Some(domain)) = (&self.cfg.netbios, &domain) {
+                    if !nb.eq_ignore_ascii_case(domain) {
+                        return Err(DirError::OtherDomain(format!("{domain}\\{short}")));
+                    }
                 }
+                // An account may read its own entry, so no service account is needed here.
+                let account = self.find(&mut ldap, &short, until).await?.ok_or_else(|| {
+                    DirError::Protocol("bound, but the account's entry was not found".into())
+                })?;
+                if !account.usable() {
+                    return Err(DirError::InvalidCredentials);
+                }
+                Ok(account)
             }
-            // An account may read its own entry, so no service account is needed here.
-            let account = self.find(&mut ldap, &short, until).await?.ok_or_else(|| {
-                DirError::Protocol("bound, but the account's entry was not found".into())
-            })?;
-            if !account.usable() {
-                return Err(DirError::InvalidCredentials);
-            }
-            Ok(account)
-        }
-        .await;
-        let _ = ldap.unbind().await;
-        outcome
+            .await;
+            let _ = ldap.with_timeout(self.wait(until)).unbind().await;
+            outcome
+        })
+        .await
     }
 
     /// Look accounts up with the service account. None for an account that no longer exists. Any
     /// failure fails the whole call.
     pub async fn lookup_many(
         &self,
+        slot: &impl SocketAllowance,
         service_password: &str,
         usernames: &[String],
     ) -> Result<Vec<(String, Option<Account>)>> {
         let by_name: Vec<(String, Option<String>)> =
             usernames.iter().map(|n| (n.clone(), None)).collect();
-        self.lookup_each(service_password, &by_name)
+        self.lookup_within(slot, service_password, &by_name, None)
             .await?
             .into_iter()
             .map(|(name, found)| found.map(|a| (name, a)))
@@ -649,6 +689,7 @@ impl Directory {
     /// directory returns must be the one asked for. Within `CALL_BUDGET`, search and all.
     pub async fn lookup_by_sid(
         &self,
+        slot: &Slot,
         service_password: &str,
         sid: &str,
     ) -> Result<Option<Account>> {
@@ -657,6 +698,7 @@ impl Directory {
         let until = Instant::now() + CALL_BUDGET;
         let found = self
             .lookup_within(
+                slot,
                 service_password,
                 &[(wanted.clone(), Some(wanted.clone()))],
                 Some(until),
@@ -680,15 +722,23 @@ impl Directory {
     /// Connecting and binding take at most `CALL_BUDGET`, and each search `timeout_secs`.
     pub async fn lookup_each(
         &self,
+        fixed: &FixedSocketBudget,
         service_password: &str,
         accounts: &[(String, Option<String>)],
     ) -> Result<Vec<(String, Result<Option<Account>>)>> {
-        self.lookup_within(service_password, accounts, None).await
+        self.lookup_within(
+            &FixedAllowance::new(fixed, directory_fixed()),
+            service_password,
+            accounts,
+            None,
+        )
+        .await
     }
 
     /// `lookup_each`, all of it before `until` when one is given.
     async fn lookup_within(
         &self,
+        slot: &impl SocketAllowance,
         service_password: &str,
         accounts: &[(String, Option<String>)],
         until: Option<Instant>,
@@ -700,39 +750,61 @@ impl Directory {
             .as_deref()
             .and_then(normalize_username)
             .ok_or_else(|| DirError::Config("no service_account configured".into()))?;
-        let mut ldap = self.connect(opened).await?;
-        let outcome = async {
-            self.bind(
-                &mut ldap,
-                &self.bind_name(&service),
-                service_password,
-                opened,
-            )
-            .await
-            .map_err(|e| match e {
-                DirError::InvalidCredentials => {
-                    DirError::Config("the service account's password was refused".into())
+        let (connection, mut ldap) = self.connect(slot, opened).await?;
+        drive(connection, async move {
+            let outcome = async {
+                self.bind(
+                    &mut ldap,
+                    &self.bind_name(&service),
+                    service_password,
+                    opened,
+                )
+                .await
+                .map_err(|e| match e {
+                    DirError::InvalidCredentials => {
+                        DirError::Config("the service account's password was refused".into())
+                    }
+                    DirError::Refused(r) => DirError::Config(format!(
+                        "the service account was refused: {r} (data {})",
+                        r.code()
+                    )),
+                    other => other,
+                })?;
+                let mut out = Vec::with_capacity(accounts.len());
+                for (name, sid) in accounts {
+                    let search = until.unwrap_or_else(|| Instant::now() + self.timeout());
+                    let found = match sid {
+                        Some(sid) => self.find_sid(&mut ldap, sid, name, search).await,
+                        None => self.find(&mut ldap, name, search).await,
+                    };
+                    out.push((name.clone(), found));
                 }
-                DirError::Refused(r) => DirError::Config(format!(
-                    "the service account was refused: {r} (data {})",
-                    r.code()
-                )),
-                other => other,
-            })?;
-            let mut out = Vec::with_capacity(accounts.len());
-            for (name, sid) in accounts {
-                let search = until.unwrap_or_else(|| Instant::now() + self.timeout());
-                let found = match sid {
-                    Some(sid) => self.find_sid(&mut ldap, sid, name, search).await,
-                    None => self.find(&mut ldap, name, search).await,
-                };
-                out.push((name.clone(), found));
+                Ok(out)
             }
-            Ok(out)
+            .await;
+            let closing = until.unwrap_or_else(|| Instant::now() + self.timeout());
+            let _ = ldap.with_timeout(self.wait(closing)).unbind().await;
+            outcome
+        })
+        .await
+    }
+}
+
+/// Keep the LDAP driver in the same future as its caller so cancellation closes the socket.
+async fn drive<T>(
+    connection: ldap3::LdapConnAsync,
+    work: impl std::future::Future<Output = T>,
+) -> T {
+    tokio::pin!(work);
+    tokio::select! {
+        biased;
+        outcome = &mut work => outcome,
+        ended = connection.drive() => {
+            if let Err(error) = ended {
+                tracing::warn!(%error, "directory connection ended");
+            }
+            work.await
         }
-        .await;
-        let _ = ldap.unbind().await;
-        outcome
     }
 }
 
@@ -859,7 +931,10 @@ mod tests {
         ))
         .unwrap();
         let d = Directory::new(&cfg).unwrap();
-        assert!(d.connect(Instant::now() + CALL_BUDGET).await.is_ok());
+        assert!(d
+            .connect(&Slot::default(), Instant::now() + CALL_BUDGET)
+            .await
+            .is_ok());
         assert_eq!(d.preferred.load(Ordering::Relaxed), 1);
     }
 
@@ -890,7 +965,9 @@ mod tests {
         .unwrap();
         let d = Directory::unconnected(&cfg);
         let started = Instant::now();
-        let found = d.lookup_by_sid("a password", "S-1-5-21-1-2-3-1000").await;
+        let found = d
+            .lookup_by_sid(&Slot::default(), "a password", "S-1-5-21-1-2-3-1000")
+            .await;
         let took = started.elapsed();
         println!(
             "{} controllers, timeout_secs 30: {took:?}, {found:?}",
@@ -915,9 +992,7 @@ mod tests {
     /// SSL_CERT_FILE and SSL_CERT_DIR, which some of them set.
     static SYSTEM_STORE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-    /// A domain controller stand-in serving the fixture chain on 127.0.0.1 and, when the port is
-    /// free there too, on ::1, so `localhost` does not wait out a refusal. Returns the port.
-    async fn dc_listener() -> u16 {
+    fn dc_acceptor() -> tokio_rustls::TlsAcceptor {
         let _ = rustls::crypto::ring::default_provider().install_default();
         let chain = [DC_SERVER_CERT, DC_INTERMEDIATE]
             .iter()
@@ -929,7 +1004,13 @@ mod tests {
             .with_no_client_auth()
             .with_single_cert(chain, key)
             .unwrap();
-        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server));
+        tokio_rustls::TlsAcceptor::from(Arc::new(server))
+    }
+
+    /// A domain controller stand-in serving the fixture chain on 127.0.0.1 and, when the port is
+    /// free there too, on ::1, so `localhost` does not wait out a refusal. Returns the port.
+    async fn dc_listener() -> u16 {
+        let acceptor = dc_acceptor();
         let v4 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = v4.local_addr().unwrap().port();
         let v6 = tokio::net::TcpListener::bind(("::1", port)).await.ok();
@@ -957,9 +1038,130 @@ mod tests {
         toml::from_str(&text).unwrap()
     }
 
+    #[cfg(any(target_os = "linux", windows))]
+    #[tokio::test]
+    async fn an_ldaps_handshake_and_session_stay_within_the_kernel_write_allowance() {
+        use crate::socket::{SOCKET_SEND_BUFFER_BYTES, WRITE_CHUNK_BYTES};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpSocket;
+
+        let listener = TcpSocket::new_v4().unwrap();
+        listener.set_recv_buffer_size(4096).unwrap();
+        listener.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let listener = listener.listen(1).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let root = format!("{}/tests/fixtures/dc-root.pem", env!("CARGO_MANIFEST_DIR"));
+        let mut directory =
+            Directory::new(&dc_config(&format!("ldaps://{addr}"), Some(&root))).unwrap();
+        // The client offers enough distinct application protocols to fill several writes.
+        Arc::get_mut(&mut directory.tls).unwrap().alpn_protocols = (0..180_u8)
+            .map(|i| {
+                let mut protocol = vec![b'p'; 240];
+                protocol[0] = i;
+                protocol
+            })
+            .collect();
+        directory.offload_verification = true;
+        let mut socket = Slot::default().connect(addr).await.unwrap();
+        let acks = socket.enable_acks().unwrap();
+        let raw = socket.monitor_handle().unwrap();
+        let counts = socket.observe_writes();
+        let name = ServerName::from(addr.ip());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let handshake =
+            tokio::spawn(async move { directory.handshake(name, socket, deadline).await });
+
+        let (peer, _) = listener.accept().await.unwrap();
+        tokio::time::timeout_at(deadline, async {
+            while counts.written.load(Ordering::SeqCst) < 40 * 1024 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the ClientHello did not fill several writes");
+        let sample = raw
+            .figures(&acks)
+            .expect("the socket's acknowledgement count");
+        let written = counts.written.load(Ordering::SeqCst) as u64;
+        let queued = sample
+            .queued
+            .unwrap_or_else(|| written.saturating_sub(sample.acknowledged));
+        let read_back = raw.send_buffer_size().unwrap();
+        let extra = if cfg!(windows) { WRITE_CHUNK_BYTES } else { 0 };
+        let mut peer = tokio::time::timeout_at(deadline, dc_acceptor().accept(peer))
+            .await
+            .unwrap()
+            .unwrap();
+        let mut client = tokio::time::timeout_at(deadline, handshake)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let handshake_largest = counts.largest.load(Ordering::SeqCst);
+        println!("LDAPS handshake: wrote {written}, largest kernel write {handshake_largest}, queued {queued}, send buffer {read_back}, write allowance {extra}; {}", crate::pace::ack_source());
+        assert!(
+            queued > 0 && queued <= (read_back + extra) as u64,
+            "queued {queued}"
+        );
+        assert!(read_back <= SOCKET_SEND_BUFFER_BYTES);
+        assert!(
+            handshake_largest <= WRITE_CHUNK_BYTES,
+            "largest kernel write {handshake_largest}"
+        );
+        let payload = vec![23u8; 128 * 1024];
+        let mut received = vec![0; payload.len()];
+        tokio::time::timeout_at(deadline, async {
+            let (write, read) =
+                tokio::join!(client.write_all(&payload), peer.read_exact(&mut received));
+            write.unwrap();
+            read.unwrap();
+        })
+        .await
+        .expect("LDAPS session transfer timed out");
+        assert_eq!(received, payload);
+        let session_largest = counts.largest.load(Ordering::SeqCst);
+        println!("LDAPS session: largest kernel write {session_largest}");
+        assert!(session_largest <= WRITE_CHUNK_BYTES);
+        drop((client, peer));
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    #[tokio::test]
+    async fn the_slot_follows_both_ldaps_teardown_orders() {
+        let port = dc_listener().await;
+        let root = format!("{}/tests/fixtures/dc-root.pem", env!("CARGO_MANIFEST_DIR"));
+        let directory = Directory::new(&dc_config(
+            &format!("ldaps://127.0.0.1:{port}"),
+            Some(&root),
+        ))
+        .unwrap();
+        for browser_first in [false, true] {
+            let (permits, slot, close_browser) = crate::availability::browser_slot().await;
+            let (driver, _) = directory
+                .connect(&slot, Instant::now() + CALL_BUDGET)
+                .await
+                .unwrap();
+            drop(slot);
+            if browser_first {
+                close_browser.await;
+                assert_eq!(
+                    permits.available_permits(),
+                    0,
+                    "the LDAPS driver still owns its socket"
+                );
+                drop(driver);
+            } else {
+                drop(driver);
+                assert_eq!(permits.available_permits(), 0, "the browser remains open");
+                close_browser.await;
+            }
+            assert_eq!(permits.available_permits(), 1, "both sockets are closed");
+        }
+    }
+
     /// Why connecting failed, or None when it succeeded.
     async fn refusal(d: &Directory) -> Option<String> {
-        d.connect(Instant::now() + CALL_BUDGET)
+        d.connect(&Slot::default(), Instant::now() + CALL_BUDGET)
             .await
             .err()
             .map(|e| e.to_string())
@@ -988,90 +1190,99 @@ mod tests {
         }
     }
 
-    /// A verifier that takes this long to answer, as Windows' does while a revocation server does
-    /// not answer.
     #[derive(Debug)]
-    struct Slow(Duration);
+    struct Slow {
+        delegate: Arc<dyn rustls::client::danger::ServerCertVerifier>,
+        state: Arc<AtomicUsize>,
+    }
 
-    impl ServerCertVerifier for Slow {
+    impl rustls::client::danger::ServerCertVerifier for Slow {
         fn verify_server_cert(
             &self,
-            _: &CertificateDer<'_>,
-            _: &[CertificateDer<'_>],
-            _: &ServerName<'_>,
-            _: &[u8],
-            _: UnixTime,
-        ) -> std::result::Result<ServerCertVerified, rustls::Error> {
-            std::thread::sleep(self.0);
-            Ok(ServerCertVerified::assertion())
+            end_entity: &CertificateDer<'_>,
+            intermediates: &[CertificateDer<'_>],
+            name: &ServerName<'_>,
+            ocsp_response: &[u8],
+            now: rustls_pki_types::UnixTime,
+        ) -> std::result::Result<rustls::client::danger::ServerCertVerified, rustls::Error>
+        {
+            if matches!(name, ServerName::DnsName(_)) {
+                self.state.store(1, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_secs(3));
+                self.state.store(2, Ordering::SeqCst);
+            }
+            self.delegate
+                .verify_server_cert(end_entity, intermediates, name, ocsp_response, now)
         }
 
         fn verify_tls12_signature(
             &self,
-            _: &[u8],
-            _: &CertificateDer<'_>,
-            _: &DigitallySignedStruct,
-        ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
-            unreachable!()
+            message: &[u8],
+            cert: &CertificateDer<'_>,
+            dss: &rustls::DigitallySignedStruct,
+        ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error>
+        {
+            self.delegate.verify_tls12_signature(message, cert, dss)
         }
 
         fn verify_tls13_signature(
             &self,
-            _: &[u8],
-            _: &CertificateDer<'_>,
-            _: &DigitallySignedStruct,
-        ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
-            unreachable!()
+            message: &[u8],
+            cert: &CertificateDer<'_>,
+            dss: &rustls::DigitallySignedStruct,
+        ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error>
+        {
+            self.delegate.verify_tls13_signature(message, cert, dss)
         }
 
-        fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-            Vec::new()
+        fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+            self.delegate.supported_verify_schemes()
         }
     }
 
-    /// While the operating system's verifier waits, the runtime's other tasks (the RDP relays)
-    /// keep running. On one worker, a timer task ticks through a slow verification behind
-    /// OffWorker, and stalls behind the bare verifier.
-    #[test]
-    fn a_slow_verification_does_not_hold_the_runtime() {
-        let ticks_during = |verifier: Arc<dyn ServerCertVerifier>| {
-            let rt = tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(1)
-                .enable_time()
-                .build()
-                .unwrap();
-            rt.block_on(async move {
-                let ticks = Arc::new(AtomicUsize::new(0));
-                let counter = Arc::clone(&ticks);
-                let ticker = tokio::spawn(async move {
-                    loop {
-                        tokio::time::sleep(Duration::from_millis(20)).await;
-                        counter.fetch_add(1, Ordering::Relaxed);
-                    }
-                });
-                tokio::time::sleep(Duration::from_millis(100)).await;
-                let before = ticks.load(Ordering::Relaxed);
-                tokio::spawn(async move {
-                    let name = ServerName::try_from("dc1.corp.example.com").unwrap();
-                    let cert = CertificateDer::from(Vec::new());
-                    verifier
-                        .verify_server_cert(&cert, &[], &name, &[], UnixTime::now())
-                        .map(|_| ())
-                })
-                .await
-                .unwrap()
-                .unwrap();
-                ticker.abort();
-                ticks.load(Ordering::Relaxed) - before
-            })
-        };
-        let slow = Duration::from_secs(1);
-        let bare = ticks_during(Arc::new(Slow(slow)));
-        assert!(bare <= 2, "control: the bare verifier let {bare} ticks run");
-        let off = ticks_during(Arc::new(OffWorker(Arc::new(Slow(slow)))));
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn a_slow_verification_leaves_time_for_the_next_controller() {
+        let port = dc_listener().await;
+        let root = format!("{}/tests/fixtures/dc-root.pem", env!("CARGO_MANIFEST_DIR"));
+        let mut cfg = dc_config(&format!("ldaps://localhost:{port}"), Some(&root));
+        cfg.urls.push(format!("ldaps://127.0.0.1:{port}"));
+        let mut directory = Directory::new(&cfg).unwrap();
+        directory.offload_verification = true;
+        let mut roots = rustls::RootCertStore::empty();
+        roots
+            .add(CertificateDer::from_pem_file(&root).unwrap())
+            .unwrap();
+        let state = Arc::new(AtomicUsize::new(0));
+        let delegate = rustls::client::WebPkiServerVerifier::builder(Arc::new(roots))
+            .build()
+            .unwrap();
+        Arc::get_mut(&mut directory.tls)
+            .unwrap()
+            .dangerous()
+            .set_certificate_verifier(Arc::new(Slow {
+                delegate,
+                state: state.clone(),
+            }));
+
+        let started = Instant::now();
+        let budget = Duration::from_secs(2);
+        let connection = directory.connect(&Slot::default(), started + budget).await;
+        let elapsed = started.elapsed();
+        println!(
+            "LDAPS connected in {elapsed:?}; controller index {}; slow verifier state {}",
+            directory.preferred.load(Ordering::Relaxed),
+            state.load(Ordering::SeqCst)
+        );
         assert!(
-            off >= 10,
-            "{off} ticks ran during a one-second verification"
+            (budget / 2..budget).contains(&elapsed),
+            "connect took {elapsed:?}"
+        );
+        assert!(connection.is_ok(), "the second controller did not answer");
+        assert_eq!(directory.preferred.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            state.load(Ordering::SeqCst),
+            1,
+            "the first verifier should still be running"
         );
     }
 

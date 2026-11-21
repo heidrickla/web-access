@@ -33,8 +33,8 @@ pub struct Config {
     /// the config file.
     #[serde(default)]
     pub data_dir: Option<String>,
-    /// Connections served at once; more are closed on accept. A WebSocket counts until its RDP
-    /// session is established; established sessions are not counted.
+    /// Connections served at once; more are closed on accept. A WebSocket's connection counts for
+    /// its whole life, its established RDP session included.
     #[serde(default = "default_max_connections")]
     pub max_connections: usize,
     /// Days the activity log keeps an entry.

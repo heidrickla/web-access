@@ -6,6 +6,21 @@ license = "MIT"
 description = "Browser-based RDP gateway: directory sign-in, per-user server lists, RDCleanPath relay"
 repository = "https://github.com/heidrickla/web-access"
 
+[features]
+guard-directory-fixed-owner = []
+guard-fixed-permit = []
+guard-slot-owner = []
+guard-slot = []
+guard-flight-owner = []
+guard-flight-permit = []
+guard-fixed-acquire = []
+guard-fixed-allowance = []
+guard-fixed-owner = []
+guard-main-fixed-owner = []
+guard-startup-fixed-owner = []
+guard-socket-new = []
+guard-socket-raw-write = []
+
 [dependencies]
 # The RDP layers, from the IronRDP commit the browser client is built from (README, "The browser
 # client"), so both ends of every clipboard PDU are the same code. core, pdu and svc frame and
@@ -49,6 +64,7 @@ socket2 = "0.6"
 rusqlite = { version = "0.41", default-features = false, features = ["bundled"] }
 # LDAPS to the domain controllers, on the same rustls and ring as everything else.
 ldap3 = { version = "0.12", default-features = false, features = ["tls-rustls-ring"] }
+url = "2"
 # Recovery passphrase to key.
 argon2 = { version = "0.6", default-features = false, features = ["alloc"] }
 # Export archives. Entries are stored, not compressed: the payload is ciphertext.
@@ -66,12 +82,18 @@ base64 = "0.22"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 form_urlencoded = "1"
 
+# The file descriptor limit, read and raised at start, and what a client has acknowledged.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 # Only the Windows build needs the Service Control Manager integration. On Linux the binary is a
 # plain daemon and this is not compiled at all.
 [target.'cfg(windows)'.dependencies]
 windows-service = "0.8"
-# DPAPI for the local wrap of the master key, and console echo control for passphrase prompts.
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_System_Console", "Win32_System_Antimalware", "Win32_System_Registry"] }
+# DPAPI for the local wrap of the master key, console echo control for passphrase prompts, and
+# what a client has acknowledged (RFC 4898 extended statistics through the IP Helper API) and a
+# connection's state (SIO_TCP_INFO).
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_System_Console", "Win32_System_Antimalware", "Win32_System_Registry", "Win32_Networking_WinSock", "Win32_System_IO", "Win32_NetworkManagement_IpHelper"] }
 
 # tools/deny-patched runs the advisory check with the patched crates as their crates.io releases.
 # patches/ holds patched dependencies and tests/client-rsa is built inside an IronRDP clone: neither is a member.
@@ -87,6 +109,10 @@ strip = true
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 
 [dev-dependencies]
+# The socket boundary check parses Rust before matching paths and imports.
+proc-macro2 = { version = "1", features = ["span-locations"] }
+regex-automata = { version = "0.4", default-features = false, features = ["meta", "syntax", "unicode-perl"] }
+syn = { version = "2", features = ["full", "visit"] }
 # The SAML body deadline is tested on a paused clock.
 tokio = { version = "1", features = ["test-util"] }
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
@@ -109,3 +135,6 @@ uppsala = { path = "patches/uppsala" }
 # carry an output budget (docs/architecture.md).
 bergshamra-c14n = { path = "patches/bergshamra-c14n" }
 bergshamra-dsig = { path = "patches/bergshamra-dsig" }
+# Keep the raw transport under the LDAPS slot and let its handshake await packet processing.
+ldap3 = { path = "patches/ldap3" }
+tokio-rustls = { path = "patches/tokio-rustls" }
