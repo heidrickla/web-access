@@ -13,8 +13,9 @@
 //!   floor rate times the time bytes are queued, and never more than `FLOOR_CREDIT_WINDOWS`
 //!   windows' floors (128 KiB at the standard floor). An empty queue forgives any deficit and
 //!   leaves positive credit intact. When the credit falls below `-floor_bytes`, the client
-//!   is a floor behind and the socket is aborted within a `MONITOR_STEP`. From when Q bytes begin
-//!   to queue, the drain-or-cut bound is (Q + 128 KiB + 16 KiB) / the floor rate plus two
+//!   is a floor behind and the socket is aborted within a `MONITOR_STEP`. If no further writes
+//!   add to Q, then from when Q bytes begin to queue, the drain-or-cut bound is
+//!   (Q + 128 KiB + 16 KiB) / the floor rate plus two
 //!   `MONITOR_STEP` intervals, 250.5 s on Linux and 260.5 s on Windows for a full queue.
 //!   Acknowledgements are credited on every sample, including the one where the queue drains;
 //!   only intervals that began queued incur floor debt.
@@ -183,7 +184,9 @@ impl Monitor {
         let mut fin_at: Option<Instant> = None;
         let mut fin_wait_by = None;
         // Samples on a fixed clock: a lease moved by every request, faster than a step, must not
-        // put them off.
+        // put them off. With no further writes to Q, queue onset may precede its first queued
+        // sample by one step; drain or cut follows within (Q + 128 KiB + 16 KiB) / floor rate
+        // plus two steps from that onset.
         let mut clock = tokio::time::interval_at(Instant::now() + step, step);
         clock.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
