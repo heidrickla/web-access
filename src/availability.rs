@@ -10,6 +10,7 @@
 use crate::monitor::MONITOR_STEP;
 use crate::pace::{Cut, Pace, Paced, Watch};
 use crate::server::{accept_loop, tune_accepted, Limits};
+use crate::socket::FixedSocketBudget;
 use crate::web::tests::{signed_in, test_app};
 use crate::web::Shared;
 use futures_util::{SinkExt, StreamExt};
@@ -110,6 +111,7 @@ async fn start_with(app: Shared, https: bool, limits: Limits) -> Proxy {
     let acceptor = https.then(test_acceptor);
     tokio::spawn(accept_loop(
         listener,
+        FixedSocketBudget::for_test(),
         acceptor,
         crate::web::router(Arc::clone(&app)),
         limits,
@@ -440,7 +442,7 @@ async fn a_pipelined_reader_at_one_and_a_quarter_times_the_floor_keeps_its_lease
                     vec![7_u8; 768 * 1024]
                 }
             }));
-        tokio::spawn(accept_loop(listener, None, router, Limits {
+        tokio::spawn(accept_loop(listener, FixedSocketBudget::for_test(), None, router, Limits {
             pace: FLOOR,
             head: WATCHDOG,
             anonymous_lease: UNTIL,
@@ -1825,6 +1827,7 @@ async fn start_panicking(limits: Limits) -> Proxy {
     let watch = limits.watch.clone().unwrap();
     tokio::spawn(accept_loop(
         listener,
+        FixedSocketBudget::for_test(),
         None,
         router,
         limits,
@@ -2309,7 +2312,8 @@ fn a_descriptor_limit_below_what_max_connections_needs_refuses_to_start() {
         "availability::a_descriptor_limit_below_what_max_connections_needs_refuses_to_start";
     if let Ok(max) = std::env::var(CHILD) {
         let path = scratch_config(max.parse().unwrap());
-        match crate::server::serve_blocking(&path, async {}, || {}) {
+        match crate::server::serve_blocking(&path, &FixedSocketBudget::for_test(), async {}, || {})
+        {
             Ok(()) => println!("CHILD started"),
             Err(e) => println!("CHILD refused: {e}"),
         }

@@ -7,13 +7,17 @@ description = "Browser-based RDP gateway: directory sign-in, per-user server lis
 repository = "https://github.com/heidrickla/web-access"
 
 [features]
+guard-directory-fixed-owner = []
 guard-fixed-permit = []
+guard-slot-owner = []
 guard-slot = []
+guard-flight-owner = []
 guard-flight-permit = []
 guard-fixed-acquire = []
 guard-fixed-allowance = []
 guard-fixed-owner = []
 guard-main-fixed-owner = []
+guard-startup-fixed-owner = []
 guard-socket-new = []
 guard-socket-raw-write = []
 
@@ -105,6 +109,10 @@ strip = true
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 
 [dev-dependencies]
+# The socket boundary check parses Rust before matching paths and imports.
+proc-macro2 = { version = "1", features = ["span-locations"] }
+regex-automata = { version = "0.4", default-features = false, features = ["meta", "syntax", "unicode-perl"] }
+syn = { version = "2", features = ["full", "visit"] }
 # The SAML body deadline is tested on a paused clock.
 tokio = { version = "1", features = ["test-util"] }
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }

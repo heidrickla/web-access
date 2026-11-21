@@ -5,7 +5,7 @@
 //! account, which is what makes revoking the account in AD revoke access here.
 
 use crate::config::DirectoryConfig;
-use crate::socket::{FixedAllowance, Slot, SocketAllowance};
+use crate::socket::{FixedAllowance, FixedSocketBudget, Slot, SocketAllowance};
 
 #[derive(Clone, Copy)]
 pub(crate) struct DirectoryFixedAuthority {
@@ -14,7 +14,7 @@ pub(crate) struct DirectoryFixedAuthority {
 fn directory_fixed() -> DirectoryFixedAuthority {
     DirectoryFixedAuthority { _private: () }
 }
-use ldap3::{Ldap, LdapConnAsync, Scope, SearchEntry};
+use ldap3::{Ldap, Scope, SearchEntry};
 use rustls::ClientConnection;
 use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::{CertificateDer, ServerName};
@@ -431,7 +431,7 @@ impl Directory {
         &self,
         slot: &impl SocketAllowance,
         until: Instant,
-    ) -> Result<(LdapConnAsync, Ldap)> {
+    ) -> Result<(ldap3::LdapConnAsync, Ldap)> {
         let mut last = String::from("no domain controller configured");
         let order = try_order(self.cfg.urls.len(), self.preferred.load(Ordering::Relaxed));
         let count = order.len();
@@ -476,7 +476,8 @@ impl Directory {
         slot: &impl SocketAllowance,
         url: &str,
         deadline: Instant,
-    ) -> std::result::Result<(LdapConnAsync, Ldap), Box<dyn std::error::Error + Send + Sync>> {
+    ) -> std::result::Result<(ldap3::LdapConnAsync, Ldap), Box<dyn std::error::Error + Send + Sync>>
+    {
         let url = url::Url::parse(url)?;
         if url.scheme() != "ldaps" {
             return Err(DirError::Config("a domain controller URL must use LDAPS".into()).into());
@@ -493,7 +494,7 @@ impl Directory {
             .connect(format!("{host}:{}", url.port().unwrap_or(636)))
             .await?;
         let tls = self.handshake(name, socket, deadline).await?;
-        Ok(LdapConnAsync::from_rustls_stream(tls))
+        Ok(ldap3::LdapConnAsync::from_rustls_stream(tls))
     }
 
     async fn handshake(
@@ -721,11 +722,12 @@ impl Directory {
     /// Connecting and binding take at most `CALL_BUDGET`, and each search `timeout_secs`.
     pub async fn lookup_each(
         &self,
+        fixed: &FixedSocketBudget,
         service_password: &str,
         accounts: &[(String, Option<String>)],
     ) -> Result<Vec<(String, Result<Option<Account>>)>> {
         self.lookup_within(
-            &FixedAllowance::new(directory_fixed()),
+            &FixedAllowance::new(fixed, directory_fixed()),
             service_password,
             accounts,
             None,
@@ -789,7 +791,10 @@ impl Directory {
 }
 
 /// Keep the LDAP driver in the same future as its caller so cancellation closes the socket.
-async fn drive<T>(connection: LdapConnAsync, work: impl std::future::Future<Output = T>) -> T {
+async fn drive<T>(
+    connection: ldap3::LdapConnAsync,
+    work: impl std::future::Future<Output = T>,
+) -> T {
     tokio::pin!(work);
     tokio::select! {
         biased;

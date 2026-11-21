@@ -11,7 +11,7 @@ use std::future::Future;
 use std::io;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -131,8 +131,28 @@ pub(crate) enum FixedAuthority {
 
 /// Named allowance for sockets whose lifetime belongs to the service rather than a connection.
 pub const FIXED_SOCKET_ALLOWANCE: usize = 3;
-static FIXED_SOCKETS: LazyLock<Arc<SocketBudget>> =
-    LazyLock::new(|| Arc::new(SocketBudget::new("fixed", FIXED_SOCKET_ALLOWANCE, None)));
+
+#[derive(Clone)]
+pub struct FixedSocketBudget(Arc<SocketBudget>);
+
+impl FixedSocketBudget {
+    pub(crate) fn for_process(_: crate::main_fixed::MainFixedAuthority) -> Self {
+        Self::new()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test() -> Self {
+        Self::new()
+    }
+
+    fn new() -> Self {
+        Self(Arc::new(SocketBudget::new(
+            "fixed",
+            FIXED_SOCKET_ALLOWANCE,
+            None,
+        )))
+    }
+}
 
 #[derive(Debug)]
 pub struct FixedPermit {
@@ -140,18 +160,21 @@ pub struct FixedPermit {
 }
 
 impl FixedPermit {
-    pub(crate) fn acquire(_: impl Into<FixedAuthority>) -> io::Result<Self> {
-        Self::take()
+    pub(crate) fn acquire(
+        budget: &FixedSocketBudget,
+        _: impl Into<FixedAuthority>,
+    ) -> io::Result<Self> {
+        Self::take(budget)
     }
 
     #[cfg(test)]
-    fn test_acquire() -> io::Result<Self> {
-        Self::take()
+    pub(crate) fn test_acquire(budget: &FixedSocketBudget) -> io::Result<Self> {
+        Self::take(budget)
     }
 
-    fn take() -> io::Result<Self> {
+    fn take(budget: &FixedSocketBudget) -> io::Result<Self> {
         Ok(Self {
-            place: SocketPlace::take(&FIXED_SOCKETS)?,
+            place: SocketPlace::take(&budget.0)?,
         })
     }
 }
@@ -188,33 +211,34 @@ impl SocketAllowance for Slot {
     }
 }
 
-pub struct FixedAllowance(FixedAuthority);
+pub struct FixedAllowance<'a>(&'a FixedSocketBudget, FixedAuthority);
 
-impl FixedAllowance {
-    pub(crate) fn new(authority: impl Into<FixedAuthority>) -> Self {
-        Self(authority.into())
+impl<'a> FixedAllowance<'a> {
+    pub(crate) fn new(budget: &'a FixedSocketBudget, authority: impl Into<FixedAuthority>) -> Self {
+        Self(budget, authority.into())
     }
 }
 
-impl SocketAllowance for FixedAllowance {
+impl SocketAllowance for FixedAllowance<'_> {
     async fn connect(&self, addr: impl ToSocketAddrs) -> io::Result<Socket> {
-        Socket::connect(FixedPermit::acquire(self.0)?.place, addr).await
+        Socket::connect(FixedPermit::acquire(self.0, self.1)?.place, addr).await
     }
 }
 
 #[cfg(test)]
 mod fixed_allowance_tests {
-    use super::FixedPermit;
+    use super::{FixedPermit, FixedSocketBudget};
 
     #[test]
     fn fixed_allowance_refuses_a_fourth_socket() {
+        let budget = FixedSocketBudget::for_test();
         let held: Vec<_> = (0..3)
-            .map(|_| FixedPermit::test_acquire().unwrap())
+            .map(|_| FixedPermit::test_acquire(&budget).unwrap())
             .collect();
-        let error = FixedPermit::test_acquire().unwrap_err();
+        let error = FixedPermit::test_acquire(&budget).unwrap_err();
         assert_eq!(error.to_string(), "fixed socket budget (3) exhausted");
         drop(held);
-        FixedPermit::test_acquire().unwrap();
+        FixedPermit::test_acquire(&budget).unwrap();
     }
 }
 
@@ -632,13 +656,14 @@ impl StartupTcp {
 
 /// Called on a blocking worker with its Tokio runtime handle entered.
 pub fn startup_loopback_pair(
+    budget: &FixedSocketBudget,
     authority: crate::server::StartupFixedAuthority,
-    connect: impl FnOnce(std::net::SocketAddr) -> io::Result<StartupTcp>,
+    connect: impl FnOnce(FixedPermit, std::net::SocketAddr) -> io::Result<StartupTcp>,
 ) -> io::Result<(Socket, Socket)> {
-    let listener = StartupListener::bind(FixedPermit::acquire(authority)?)?;
+    let listener = StartupListener::bind(FixedPermit::acquire(budget, authority)?)?;
     let addr = listener.listener.local_addr()?;
-    let client = connect(addr)?;
-    let server = listener.accept(FixedPermit::acquire(authority)?)?;
+    let client = connect(FixedPermit::acquire(budget, authority)?, addr)?;
+    let server = listener.accept(FixedPermit::acquire(budget, authority)?)?;
     client.tune(true)?;
     server.tune(false)?;
     Ok((server.into_async()?, client.into_async()?))

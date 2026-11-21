@@ -30,6 +30,8 @@ mod heap;
 mod https;
 mod live;
 // Used by the Windows service; built and tested everywhere.
+#[cfg(feature = "guard-directory-fixed-owner")]
+mod guard_directory_fixed_owner;
 #[cfg(feature = "guard-fixed-acquire")]
 mod guard_fixed_acquire;
 #[cfg(feature = "guard-fixed-allowance")]
@@ -38,16 +40,22 @@ mod guard_fixed_allowance;
 mod guard_fixed_owner;
 #[cfg(feature = "guard-fixed-permit")]
 mod guard_fixed_permit;
+#[cfg(feature = "guard-flight-owner")]
+mod guard_flight_owner;
 #[cfg(feature = "guard-flight-permit")]
 mod guard_flight_permit;
 #[cfg(feature = "guard-main-fixed-owner")]
 mod guard_main_fixed_owner;
 #[cfg(feature = "guard-slot")]
 mod guard_slot;
+#[cfg(feature = "guard-slot-owner")]
+mod guard_slot_owner;
 #[cfg(feature = "guard-socket-new")]
 mod guard_socket_new;
 #[cfg(feature = "guard-socket-raw-write")]
 mod guard_socket_raw_write;
+#[cfg(feature = "guard-startup-fixed-owner")]
+mod guard_startup_fixed_owner;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod logfile;
 mod main_fixed;
@@ -141,6 +149,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     ) {
         return server::serve_blocking(
             &config_path_from_args(),
+            main_fixed::process_budget(),
             async {
                 let _ = tokio::signal::ctrl_c().await;
             },
@@ -310,7 +319,10 @@ mod cli {
                     return Err("no service_account is configured in config.toml".into());
                 };
                 let pass = prompt::secret(&format!("Password for {account}: "))?;
-                crate::main_fixed::verify_directory_password(directory, account, &pass).await?;
+                crate::main_fixed::verify_directory_password(
+                    directory, crate::main_fixed::process_budget(), account, &pass,
+                )
+                .await?;
                 app.set_directory_password(&pass)?;
                 app.store.audit("console", "directory.password", "");
                 println!("service account password verified and stored");

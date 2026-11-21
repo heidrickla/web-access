@@ -1,0 +1,18 @@
+# Patterns match complete Rust paths, expanded imports and method names.
+# Socket types can appear in signatures. Importing their constructors' types
+# or namespace would let a call hide the socket type behind an alias.
+path (?:.*::)?(?:TcpSocket|TcpStream|TcpListener|UdpSocket|UnixSocket|UnixStream|UnixListener|UnixDatagram|SockRef)::\w+
+path (?:.*::)?socket2::Socket::\w+
+path (?:.*::)?LdapConn(?:Async)?::(?:new|with_settings|from_url(?:_with_settings)?)
+path (?:.*::)?connect_async(?:_\w+)?
+path (?:.*::)?tungstenite::(?:client::)?connect(?:_with_config)?
+path hyper_util::client(?:::.+)?
+path libc::(?:socket|socketpair|accept4?|dup[23]?|fcntl)
+path (?:.*::)?WinSock::(?:socket|accept|WSAAccept|WSASocket[AW]|WSADuplicateSocket[AW])
+path (?:.*::)?(?:FromRawFd|FromRawSocket|OwnedFd|OwnedSocket|Socket)::from_raw_(?:fd|socket)
+path (?:.*::)?try_clone(?:_to_owned)?
+import (?:std|tokio|socket2|libc|windows_sys|ldap3|tokio_tungstenite|hyper_util)(?:::\*)?
+import (?:std::(?:os(?:::unix)?(?:::net)?|net)|tokio::net|socket2|tokio_tungstenite::tungstenite|tokio_tungstenite::tungstenite::client|windows_sys::Win32(?:::Networking)?(?:::WinSock)?)(?:::\*)?
+import (?:.*::)?(?:TcpSocket|TcpStream|TcpListener|UdpSocket|UnixSocket|UnixStream|UnixListener|UnixDatagram|SockRef|OwnedSocket|BorrowedSocket|LdapConn(?:Async)?)
+import socket2::Socket
+method (?:try_clone(?:_to_owned)?|into_std|accept_raw)

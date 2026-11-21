@@ -87,6 +87,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let config_path = crate::config_path_from_args();
     let outcome = server::serve_blocking(
         &config_path,
+        crate::main_fixed::process_budget(),
         async move {
             let _ = stop_rx.await;
             // Draining waits for blocking work, a migration job among it.

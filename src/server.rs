@@ -5,7 +5,7 @@ use crate::app::App;
 use crate::config::Config;
 use crate::monitor::{Holders, Lease, Monitor, Watched};
 use crate::pace::{Acks, EnableAcks, Ledger, Pace, Paced, Pacing, Watch};
-use crate::socket::{self, FixedPermit, Slot, Socket, SOCKET_SEND_BUFFER_BYTES};
+use crate::socket::{self, FixedPermit, FixedSocketBudget, Slot, Socket, SOCKET_SEND_BUFFER_BYTES};
 use crate::store::now;
 use crate::web::{Peer, SignedIn};
 
@@ -16,6 +16,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::sync::Semaphore;
 use tokio_rustls::TlsAcceptor;
 use tower::ServiceExt;
 use tracing::{debug, error, info, warn};
@@ -47,6 +48,7 @@ fn startup_fixed() -> StartupFixedAuthority {
 /// once the listener is bound, so a service reports running only when it is.
 pub fn serve_blocking(
     config_path: &str,
+    fixed: &FixedSocketBudget,
     shutdown: impl Future<Output = ()>,
     ready: impl FnOnce(),
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -61,18 +63,32 @@ pub fn serve_blocking(
         warn!(%key, path = %config_path, "config key is not one the proxy reads; check its spelling");
     }
     let lock = ServingLock::acquire(&cfg)?;
+    let startup_worker = startup_worker();
     let runtime = tokio::runtime::Runtime::new()?;
     let outcome = runtime.block_on(async {
         install_crypto_provider()?;
-        run(config_path, cfg, &lock, shutdown, ready).await
+        run(
+            config_path,
+            cfg,
+            &lock,
+            fixed,
+            &startup_worker,
+            shutdown,
+            ready,
+        )
+        .await
     });
-    shut_down_after(runtime, &outcome);
+    shut_down_after(runtime, &outcome, &startup_worker);
     drop(lock);
     outcome
 }
 
-fn shut_down_after<T, E>(runtime: tokio::runtime::Runtime, outcome: &Result<T, E>) {
-    if outcome.is_err() && STARTUP_WORKERS.available_permits() == 0 {
+fn shut_down_after<T, E>(
+    runtime: tokio::runtime::Runtime,
+    outcome: &Result<T, E>,
+    startup_worker: &Semaphore,
+) {
+    if outcome.is_err() && startup_worker.available_permits() == 0 {
         // The acknowledgement check precedes all serving work. Its deadline can leave one
         // synchronous setup or figure read running; waiting for it here would undo that deadline.
         runtime.shutdown_timeout(Duration::ZERO);
@@ -99,10 +115,12 @@ impl ServingLock {
 }
 
 /// Serve `cfg`, which must be the configuration `serving` was taken for.
-pub async fn run(
+async fn run(
     config_path: &str,
     cfg: Config,
     serving: &ServingLock,
+    fixed: &FixedSocketBudget,
+    startup_worker: &Arc<Semaphore>,
     shutdown: impl Future<Output = ()>,
     ready: impl FnOnce(),
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -115,7 +133,7 @@ pub async fn run(
         .into());
     }
     check_descriptors(cfg.max_connections)?;
-    check_acks(Acks::enable_socket).await?;
+    check_acks(fixed, startup_worker, Acks::enable_socket).await?;
     let listen = cfg.listen.clone();
     let certificate = match &cfg.https {
         Some(h) => Some(crate::https::Certificate::open(h)?),
@@ -141,7 +159,7 @@ pub async fn run(
     );
 
     tokio::spawn(session_checks(Arc::clone(&app)));
-    tokio::spawn(directory_checks(Arc::clone(&app)));
+    tokio::spawn(directory_checks(Arc::clone(&app), fixed.clone()));
     tokio::spawn(audit_retention(Arc::clone(&app)));
     if let Some(scan) = app.scan.clone() {
         tokio::spawn(scan_checks(Arc::clone(&app), scan));
@@ -149,12 +167,12 @@ pub async fn run(
 
     let limits = Limits::new(app.cfg.max_connections);
     let router = crate::web::router(Arc::clone(&app));
-    let listener = socket::listen(FixedPermit::acquire(serving_fixed())?, &listen)
+    let listener = socket::listen(FixedPermit::acquire(fixed, serving_fixed())?, &listen)
         .await
         .map_err(|e| format!("listening on {listen}: {e}"))?;
     info!(%listen, https = acceptor.is_some(), max_connections = limits.max_connections, "listening");
     ready();
-    accept_loop(listener, acceptor, router, limits, shutdown).await;
+    accept_loop(listener, fixed.clone(), acceptor, router, limits, shutdown).await;
     Ok(())
 }
 
@@ -235,11 +253,12 @@ impl Limits {
     }
 }
 
-/// How long the accept loop waits after accept fails, 100 ms.
+/// How long the accept loop waits after a fixed-budget refusal or accept error.
 pub const ACCEPT_ERROR_PAUSE: Duration = Duration::from_millis(100);
 
 pub async fn accept_loop(
     listener: impl socket::AcceptListener,
+    fixed: FixedSocketBudget,
     acceptor: Option<TlsAcceptor>,
     router: Router,
     limits: Limits,
@@ -255,13 +274,26 @@ pub async fn accept_loop(
     let over_limit = crate::https::HandshakeLog::default();
     let accept_errors = crate::https::HandshakeLog::default();
     let uncounted = crate::https::HandshakeLog::default();
+    let mut fixed_refused = false;
     tokio::pin!(shutdown);
     loop {
-        let transient = match FixedPermit::acquire(serving_fixed()) {
-            Ok(permit) => permit,
+        let transient = match FixedPermit::acquire(&fixed, serving_fixed()) {
+            Ok(permit) => {
+                fixed_refused = false;
+                permit
+            }
             Err(error) => {
-                error!(%error, "accept socket has no fixed socket allowance");
-                return;
+                if !fixed_refused {
+                    error!(%error, "accept socket has no fixed socket allowance; waiting to retry");
+                    fixed_refused = true;
+                }
+                tokio::select! {
+                    _ = &mut shutdown => {
+                        info!("shutdown requested; no longer accepting connections");
+                        return;
+                    }
+                    _ = tokio::time::sleep(ACCEPT_ERROR_PAUSE) => continue,
+                }
             }
         };
         tokio::select! {
@@ -482,9 +514,10 @@ pub const ACKS_CHECK_BYTES: usize = 100_000;
 
 /// The deadline for the whole start-up check, including loopback setup.
 pub const ACKS_CHECK_DEADLINE: Duration = Duration::from_secs(5);
-/// A timed-out system call retains this one blocking worker until it returns.
-static STARTUP_WORKERS: std::sync::LazyLock<Arc<tokio::sync::Semaphore>> =
-    std::sync::LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(1)));
+/// A timed-out system call retains the serving runtime's one startup worker until it returns.
+fn startup_worker() -> Arc<Semaphore> {
+    Arc::new(Semaphore::new(1))
+}
 
 /// What the start-up check names when it fails.
 #[cfg(windows)]
@@ -500,36 +533,39 @@ const ACKS_NEEDED: &str = "the proxy counts each client's acknowledged bytes thr
 /// turned on with `enable` for a loopback connection the proxy makes to itself, `ACKS_CHECK_BYTES`
 /// are written and read at the other end, and the count must read back exactly that within
 /// `ACKS_CHECK_DEADLINE`. A refusal, or any other figure, refuses to start, naming what is needed.
-pub async fn check_acks(enable: EnableAcks) -> Result<(), String> {
-    check_acks_with(enable, |addr| {
-        socket::StartupTcp::connect(FixedPermit::acquire(startup_fixed())?, addr)
-    })
+async fn check_acks(
+    fixed: &FixedSocketBudget,
+    worker: &Arc<Semaphore>,
+    enable: EnableAcks,
+) -> Result<(), String> {
+    check_acks_with(
+        fixed,
+        worker,
+        enable,
+        socket::StartupTcp::connect,
+        Socket::figures,
+        ACKS_CHECK_DEADLINE,
+    )
     .await
 }
 
-async fn check_acks_with<F>(enable: EnableAcks, connect: F) -> Result<(), String>
-where
-    F: FnOnce(SocketAddr) -> std::io::Result<socket::StartupTcp> + Send + 'static,
-{
-    check_acks_with_read(enable, connect, Socket::figures, ACKS_CHECK_DEADLINE).await
-}
-
-async fn check_acks_with_read<F>(
+async fn check_acks_with(
+    fixed: &FixedSocketBudget,
+    startup_worker: &Arc<Semaphore>,
     enable: EnableAcks,
-    connect: F,
+    connect: impl FnOnce(FixedPermit, SocketAddr) -> std::io::Result<socket::StartupTcp>
+        + Send
+        + 'static,
     read_acks: fn(&Socket, &Acks) -> Option<crate::pace::Figures>,
     budget: Duration,
-) -> Result<(), String>
-where
-    F: FnOnce(SocketAddr) -> std::io::Result<socket::StartupTcp> + Send + 'static,
-{
+) -> Result<(), String> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let failed =
         |what: String| format!("the start-up check of acknowledged bytes: {what}; {ACKS_NEEDED}");
     let local = |e: std::io::Error| failed(format!("a loopback connection: {e}"));
     let deadline = tokio::time::Instant::now() + budget;
     let deadline_error = || failed(String::from("the five-second deadline expired"));
-    let permit = tokio::time::timeout_at(deadline, Arc::clone(&STARTUP_WORKERS).acquire_owned())
+    let permit = tokio::time::timeout_at(deadline, Arc::clone(startup_worker).acquire_owned())
         .await
         .map_err(|_| deadline_error())?
         .map_err(|_| deadline_error())?;
@@ -537,10 +573,11 @@ where
         return Err(deadline_error());
     }
     let handle = tokio::runtime::Handle::current();
+    let fixed = fixed.clone();
     let worker = tokio::task::spawn_blocking(move || {
         let _permit = permit;
         let _entered = handle.enter();
-        let (server, client) = socket::startup_loopback_pair(startup_fixed(), connect)?;
+        let (server, client) = socket::startup_loopback_pair(&fixed, startup_fixed(), connect)?;
         let acks = enable(&server)?;
         Ok::<_, std::io::Error>((server, client, acks))
     });
@@ -568,11 +605,10 @@ where
     let _client = client;
     let want = ACKS_CHECK_BYTES as u64;
     loop {
-        let permit =
-            tokio::time::timeout_at(deadline, Arc::clone(&STARTUP_WORKERS).acquire_owned())
-                .await
-                .map_err(|_| deadline_error())?
-                .map_err(|_| deadline_error())?;
+        let permit = tokio::time::timeout_at(deadline, Arc::clone(startup_worker).acquire_owned())
+            .await
+            .map_err(|_| deadline_error())?
+            .map_err(|_| deadline_error())?;
         if tokio::time::Instant::now() >= deadline {
             return Err(deadline_error());
         }
@@ -764,7 +800,7 @@ async fn prune_audit(app: &App) -> usize {
 }
 
 /// Accounts the directory no longer allows lose their sessions and connections.
-async fn directory_checks(app: Arc<App>) {
+async fn directory_checks(app: Arc<App>, fixed: FixedSocketBudget) {
     let every = Duration::from_secs(
         app.cfg
             .directory
@@ -775,7 +811,9 @@ async fn directory_checks(app: Arc<App>) {
     let mut tick = tokio::time::interval(every);
     loop {
         tick.tick().await;
-        let outcome = revocation_pass(&app).await.map_err(|e| e.to_string());
+        let outcome = revocation_pass(&app, &fixed)
+            .await
+            .map_err(|e| e.to_string());
         match &outcome {
             Ok(None) => {}
             Ok(Some(pass)) => {
@@ -892,7 +930,10 @@ fn revocation_reason(
 /// said is applied under a hold, only to the database it was asked about, and to each user as they
 /// are by then.
 /// None when no checks are configured: no directory, service account or readable password.
-pub async fn revocation_pass(app: &App) -> Result<Option<Pass>, Box<dyn std::error::Error>> {
+async fn revocation_pass(
+    app: &App,
+    fixed: &FixedSocketBudget,
+) -> Result<Option<Pass>, Box<dyn std::error::Error>> {
     let Some(directory) = app.lookup_directory() else {
         return Ok(None);
     };
@@ -914,7 +955,7 @@ pub async fn revocation_pass(app: &App) -> Result<Option<Pass>, Box<dyn std::err
             (u.username.clone(), sid)
         })
         .collect();
-    let found = directory.lookup_each(&password, &names).await?;
+    let found = directory.lookup_each(fixed, &password, &names).await?;
     apply_lookups(app, generation, &users, found)
         .await
         .map(Some)
@@ -983,7 +1024,6 @@ mod tests {
     use crate::web::tests::{signed_in, test_app};
     use rustls_pki_types::pem::PemObject;
 
-    static STARTUP_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     use rustls_pki_types::{CertificateDer, PrivateKeyDer};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -995,8 +1035,12 @@ mod tests {
     /// reads back exactly the bytes written.
     #[tokio::test]
     async fn the_start_check_reads_back_what_was_written() {
-        let _test = STARTUP_TESTS.lock().await;
-        let checked = check_acks(Acks::enable_socket).await;
+        let checked = check_acks(
+            &FixedSocketBudget::for_test(),
+            &startup_worker(),
+            Acks::enable_socket,
+        )
+        .await;
         println!("{checked:?}; {}", crate::pace::ack_source());
         checked.unwrap();
     }
@@ -1004,8 +1048,13 @@ mod tests {
     /// A host that refuses the count does not start, and says what it needs.
     #[tokio::test]
     async fn the_start_check_refuses_a_host_that_refuses_the_count() {
-        let _test = STARTUP_TESTS.lock().await;
-        let refused = check_acks(Acks::refuse).await.unwrap_err();
+        let refused = check_acks(
+            &FixedSocketBudget::for_test(),
+            &startup_worker(),
+            Acks::refuse,
+        )
+        .await
+        .unwrap_err();
         println!("{refused}");
         assert!(refused.contains("refused by the test"), "{refused}");
         #[cfg(windows)]
@@ -1014,16 +1063,22 @@ mod tests {
 
     #[tokio::test]
     async fn the_start_check_returns_the_loopback_connect_error_at_once() {
-        let _test = STARTUP_TESTS.lock().await;
         let before = std::time::Instant::now();
         let error = tokio::time::timeout(
             ACKS_CHECK_DEADLINE,
-            check_acks_with(Acks::enable_socket, |_| {
-                Err(std::io::Error::new(
-                    std::io::ErrorKind::ConnectionRefused,
-                    "test connect refused",
-                ))
-            }),
+            check_acks_with(
+                &FixedSocketBudget::for_test(),
+                &startup_worker(),
+                Acks::enable_socket,
+                |_, _| {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::ConnectionRefused,
+                        "test connect refused",
+                    ))
+                },
+                Socket::figures,
+                ACKS_CHECK_DEADLINE,
+            ),
         )
         .await
         .expect("the check waited for an accept after connect failed")
@@ -1035,13 +1090,15 @@ mod tests {
     #[cfg(any(target_os = "linux", windows))]
     #[tokio::test]
     async fn delayed_loopback_setup_fails_at_the_startup_deadline() {
-        let _test = STARTUP_TESTS.lock().await;
         let started = std::time::Instant::now();
-        let error = check_acks_with_read(
+        let worker = startup_worker();
+        let error = check_acks_with(
+            &FixedSocketBudget::for_test(),
+            &worker,
             Acks::enable_socket,
-            |addr| {
+            |permit, addr| {
                 std::thread::sleep(Duration::from_secs(2));
-                socket::StartupTcp::connect(FixedPermit::acquire(startup_fixed())?, addr)
+                socket::StartupTcp::connect(permit, addr)
             },
             Socket::figures,
             Duration::from_secs(1),
@@ -1050,7 +1107,7 @@ mod tests {
         .unwrap_err();
         assert!(error.contains("deadline"), "{error}");
         assert!(started.elapsed() < Duration::from_millis(1500));
-        let _worker_done = tokio::time::timeout(Duration::from_secs(3), STARTUP_WORKERS.acquire())
+        let _worker_done = tokio::time::timeout(Duration::from_secs(3), worker.acquire())
             .await
             .expect("the delayed loopback worker did not return")
             .unwrap();
@@ -1059,8 +1116,13 @@ mod tests {
     /// A count that reads back anything but the bytes written does not start either.
     #[tokio::test]
     async fn the_start_check_refuses_a_count_that_reads_back_wrong() {
-        let _test = STARTUP_TESTS.lock().await;
-        let wrong = check_acks(Acks::enable_skewed).await.unwrap_err();
+        let wrong = check_acks(
+            &FixedSocketBudget::for_test(),
+            &startup_worker(),
+            Acks::enable_skewed,
+        )
+        .await
+        .unwrap_err();
         println!("{wrong}");
         assert!(
             wrong.contains(&format!("it read {} acknowledged", ACKS_CHECK_BYTES + 1)),
@@ -1071,7 +1133,6 @@ mod tests {
     #[cfg(any(target_os = "linux", windows))]
     #[tokio::test]
     async fn delayed_exact_readback_fails_at_the_startup_deadline() {
-        let _test = STARTUP_TESTS.lock().await;
         static READS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         fn delayed(socket: &Socket, acks: &Acks) -> Option<crate::pace::Figures> {
             let exact = socket.figures(acks);
@@ -1085,9 +1146,12 @@ mod tests {
         }
         READS.store(0, std::sync::atomic::Ordering::SeqCst);
         let started = std::time::Instant::now();
-        let error = check_acks_with_read(
+        let worker = startup_worker();
+        let error = check_acks_with(
+            &FixedSocketBudget::for_test(),
+            &worker,
             Acks::enable_socket,
-            |addr| socket::StartupTcp::connect(FixedPermit::acquire(startup_fixed())?, addr),
+            socket::StartupTcp::connect,
             delayed,
             Duration::from_secs(1),
         )
@@ -1096,7 +1160,7 @@ mod tests {
         assert!(error.contains("deadline"), "{error}");
         assert!(started.elapsed() < Duration::from_millis(1500));
         assert_eq!(READS.load(std::sync::atomic::Ordering::SeqCst), 1);
-        let _worker_done = tokio::time::timeout(Duration::from_secs(3), STARTUP_WORKERS.acquire())
+        let _worker_done = tokio::time::timeout(Duration::from_secs(3), worker.acquire())
             .await
             .expect("the delayed readback worker did not return")
             .unwrap();
@@ -1105,7 +1169,6 @@ mod tests {
     #[cfg(any(target_os = "linux", windows))]
     #[tokio::test]
     async fn delayed_synchronous_setup_fails_at_the_startup_deadline() {
-        let _test = STARTUP_TESTS.lock().await;
         static SETUPS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         fn delayed(stream: &Socket) -> std::io::Result<Acks> {
             SETUPS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -1114,9 +1177,12 @@ mod tests {
         }
         SETUPS.store(0, std::sync::atomic::Ordering::SeqCst);
         let started = std::time::Instant::now();
-        let error = check_acks_with_read(
+        let worker = startup_worker();
+        let error = check_acks_with(
+            &FixedSocketBudget::for_test(),
+            &worker,
             delayed,
-            |addr| socket::StartupTcp::connect(FixedPermit::acquire(startup_fixed())?, addr),
+            socket::StartupTcp::connect,
             Socket::figures,
             Duration::from_secs(1),
         )
@@ -1125,7 +1191,7 @@ mod tests {
         assert!(error.contains("deadline"), "{error}");
         assert!(started.elapsed() < Duration::from_millis(1500));
         assert_eq!(SETUPS.load(std::sync::atomic::Ordering::SeqCst), 1);
-        let _worker_done = tokio::time::timeout(Duration::from_secs(3), STARTUP_WORKERS.acquire())
+        let _worker_done = tokio::time::timeout(Duration::from_secs(3), worker.acquire())
             .await
             .expect("the delayed setup worker did not return")
             .unwrap();
@@ -1134,19 +1200,21 @@ mod tests {
     #[cfg(any(target_os = "linux", windows))]
     #[tokio::test]
     async fn blocking_setup_obeys_the_published_five_second_deadline() {
-        let _test = STARTUP_TESTS.lock().await;
         fn delayed(stream: &Socket) -> std::io::Result<Acks> {
             std::thread::sleep(ACKS_CHECK_DEADLINE + Duration::from_millis(400));
             Acks::enable_socket(stream)
         }
         let started = std::time::Instant::now();
-        let error = check_acks(delayed).await.unwrap_err();
+        let worker = startup_worker();
+        let error = check_acks(&FixedSocketBudget::for_test(), &worker, delayed)
+            .await
+            .unwrap_err();
         assert!(error.contains("deadline"), "{error}");
         assert!(
             started.elapsed() < ACKS_CHECK_DEADLINE + Duration::from_millis(200),
             "the synchronous setup held startup past its deadline"
         );
-        let _worker_done = tokio::time::timeout(Duration::from_secs(2), STARTUP_WORKERS.acquire())
+        let _worker_done = tokio::time::timeout(Duration::from_secs(2), worker.acquire())
             .await
             .expect("the timed-out startup worker did not return")
             .unwrap();
@@ -1155,23 +1223,24 @@ mod tests {
     #[cfg(any(target_os = "linux", windows))]
     #[test]
     fn startup_failure_shuts_down_without_waiting_for_its_blocking_worker() {
-        let _test = STARTUP_TESTS.blocking_lock();
         fn delayed(stream: &Socket) -> std::io::Result<Acks> {
             std::thread::sleep(ACKS_CHECK_DEADLINE + Duration::from_secs(2));
             Acks::enable_socket(stream)
         }
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let started = std::time::Instant::now();
-        let outcome = runtime.block_on(check_acks(delayed));
+        let worker = startup_worker();
+        let outcome =
+            runtime.block_on(check_acks(&FixedSocketBudget::for_test(), &worker, delayed));
         assert!(outcome.as_ref().unwrap_err().contains("deadline"));
-        shut_down_after(runtime, &outcome);
+        shut_down_after(runtime, &outcome, &worker);
         assert!(
             started.elapsed() < ACKS_CHECK_DEADLINE + Duration::from_millis(200),
             "runtime shutdown waited for the timed-out startup worker"
         );
         let release = tokio::runtime::Runtime::new().unwrap();
         let _worker_done = release.block_on(async {
-            tokio::time::timeout(Duration::from_secs(3), STARTUP_WORKERS.acquire())
+            tokio::time::timeout(Duration::from_secs(3), worker.acquire())
                 .await
                 .expect("the timed-out worker did not finish")
                 .unwrap()
@@ -1331,6 +1400,52 @@ mod tests {
         (l, a)
     }
 
+    #[tokio::test]
+    async fn accepting_resumes_when_a_fixed_socket_place_returns() {
+        let (listener, addr) = loopback().await;
+        let fixed = FixedSocketBudget::for_test();
+        let held: Vec<_> = (0..socket::FIXED_SOCKET_ALLOWANCE)
+            .map(|_| FixedPermit::test_acquire(&fixed).unwrap())
+            .collect();
+        let router = Router::new().route("/", axum::routing::get(|| async { "served" }));
+        let (stop, shutdown) = tokio::sync::oneshot::channel();
+        let serving = accept_loop(listener, fixed, None, router, Limits::new(1), async {
+            let _ = shutdown.await;
+        });
+        tokio::pin!(serving);
+        assert!(
+            futures_util::poll!(&mut serving).is_pending(),
+            "accept loop exited on refusal"
+        );
+
+        let exchange = async {
+            let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+            client
+                .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+            let mut reply = String::new();
+            assert!(
+                tokio::time::timeout(ACCEPT_ERROR_PAUSE * 2, client.read_to_string(&mut reply))
+                    .await
+                    .is_err(),
+                "the loop served a client while all fixed places were held"
+            );
+            drop(held);
+            client.read_to_string(&mut reply).await.unwrap();
+            assert!(
+                reply.starts_with("HTTP/1.1 200 OK") && reply.ends_with("served"),
+                "{reply}"
+            );
+            stop.send(()).unwrap();
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(serving, exchange);
+        })
+        .await
+        .expect("accept loop did not serve again after a fixed place returned");
+    }
+
     /// A PEM pair made for this test with openssl; it protects nothing.
     const TEST_CERT: &str = include_str!("../tests/fixtures/localhost-cert.pem");
     const TEST_KEY: &str = include_str!("../tests/fixtures/localhost-key.pem");
@@ -1359,6 +1474,7 @@ mod tests {
         let router = crate::web::router(test_app());
         tokio::spawn(accept_loop(
             listener,
+            FixedSocketBudget::for_test(),
             Some(test_acceptor()),
             router,
             limits,
@@ -1384,6 +1500,7 @@ mod tests {
         let router = crate::web::router(test_app());
         tokio::spawn(accept_loop(
             listener,
+            FixedSocketBudget::for_test(),
             Some(test_acceptor()),
             router,
             limits,
@@ -1417,6 +1534,7 @@ mod tests {
         let router = crate::web::router(test_app());
         tokio::spawn(accept_loop(
             listener,
+            FixedSocketBudget::for_test(),
             None,
             router,
             limits,
@@ -1496,6 +1614,7 @@ mod tests {
             let router = crate::web::router(test_app());
             tokio::spawn(accept_loop(
                 listener,
+                FixedSocketBudget::for_test(),
                 Some(test_acceptor()),
                 router,
                 limits,
@@ -1538,10 +1657,12 @@ mod tests {
     /// start with the address named, and never reports ready.
     #[test]
     fn ready_is_reported_only_once_the_port_is_bound() {
-        let _test = STARTUP_TESTS.blocking_lock();
         let path = scratch_config();
         let ready = std::cell::Cell::new(false);
-        serve_blocking(&path, async {}, || ready.set(true)).unwrap();
+        serve_blocking(&path, &FixedSocketBudget::for_test(), async {}, || {
+            ready.set(true)
+        })
+        .unwrap();
         assert!(ready.get(), "a bound listener was not reported ready");
 
         let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1551,7 +1672,10 @@ mod tests {
             .replace("127.0.0.1:0", &addr);
         std::fs::write(&path, text).unwrap();
         let ready = std::cell::Cell::new(false);
-        let err = serve_blocking(&path, async {}, || ready.set(true)).unwrap_err();
+        let err = serve_blocking(&path, &FixedSocketBudget::for_test(), async {}, || {
+            ready.set(true)
+        })
+        .unwrap_err();
         assert!(!ready.get(), "a start that could not bind reported ready");
         assert!(
             err.to_string().contains(&addr),
@@ -1562,7 +1686,6 @@ mod tests {
     /// The service's start lifts a freeze an unfinished export left behind.
     #[tokio::test]
     async fn the_service_start_lifts_a_stranded_freeze() {
-        let _test = STARTUP_TESTS.lock().await;
         let path = scratch_config();
         let app = App::new(Config::load(&path).unwrap()).unwrap();
         app.store
@@ -1572,7 +1695,17 @@ mod tests {
         drop(app);
         let cfg = Config::load(&path).unwrap();
         let lock = ServingLock::acquire(&cfg).unwrap();
-        run(&path, cfg, &lock, async {}, || {}).await.unwrap();
+        run(
+            &path,
+            cfg,
+            &lock,
+            &FixedSocketBudget::for_test(),
+            &startup_worker(),
+            async {},
+            || {},
+        )
+        .await
+        .unwrap();
         let app = App::new(Config::load(&path).unwrap()).unwrap();
         assert!(
             !app.frozen(),
@@ -1588,7 +1721,6 @@ mod tests {
     /// lock is taken, and a configuration the lock was not taken for is refused.
     #[tokio::test]
     async fn the_directory_served_is_the_directory_locked() {
-        let _test = STARTUP_TESTS.lock().await;
         let path = scratch_config();
         let cfg = Config::load(&path).unwrap();
         let lock = ServingLock::acquire(&cfg).unwrap();
@@ -1604,6 +1736,8 @@ mod tests {
                 &other,
                 Config::load(&other).unwrap(),
                 &lock,
+                &FixedSocketBudget::for_test(),
+                &startup_worker(),
                 async {},
                 || {}
             )
@@ -1613,7 +1747,17 @@ mod tests {
         );
         // The config file now names the other directory.
         std::fs::copy(&other, &path).unwrap();
-        run(&path, cfg, &lock, async {}, || {}).await.unwrap();
+        run(
+            &path,
+            cfg,
+            &lock,
+            &FixedSocketBudget::for_test(),
+            &startup_worker(),
+            async {},
+            || {},
+        )
+        .await
+        .unwrap();
         assert!(b.frozen(), "a directory that was never locked was served");
     }
 
@@ -1621,7 +1765,6 @@ mod tests {
     /// the first one's export in progress keeps its freeze.
     #[test]
     fn a_second_serving_process_changes_nothing() {
-        let _test = STARTUP_TESTS.blocking_lock();
         let path = scratch_config();
         let app = App::new(Config::load(&path).unwrap()).unwrap();
         app.store
@@ -1631,7 +1774,7 @@ mod tests {
         // The first process, mid-export.
         let first = lock_for(&path).unwrap();
         assert!(
-            serve_blocking(&path, async {}, || {}).is_err(),
+            serve_blocking(&path, &FixedSocketBudget::for_test(), async {}, || {}).is_err(),
             "a second serving process started"
         );
         assert!(
@@ -1640,7 +1783,7 @@ mod tests {
         );
         assert!(app.store.flag(crate::app::META_FREEZE_PENDING).unwrap());
         drop(first);
-        serve_blocking(&path, async {}, || {}).unwrap();
+        serve_blocking(&path, &FixedSocketBudget::for_test(), async {}, || {}).unwrap();
         assert!(
             !app.frozen(),
             "with the first process gone, the stranded freeze stayed"
@@ -1651,12 +1794,12 @@ mod tests {
     /// serving lock until it is done.
     #[test]
     fn the_serving_lock_outlives_blocking_work_left_at_shutdown() {
-        let _test = STARTUP_TESTS.blocking_lock();
         let path = scratch_config();
         let seen = Arc::new(std::sync::Mutex::new(None));
         let (path2, seen2) = (path.clone(), Arc::clone(&seen));
         serve_blocking(
             &path,
+            &FixedSocketBudget::for_test(),
             async move {
                 tokio::task::spawn_blocking(move || {
                     std::thread::sleep(Duration::from_millis(300));
@@ -1700,6 +1843,7 @@ mod tests {
         let router = crate::web::router(Arc::clone(&app));
         tokio::spawn(accept_loop(
             listener,
+            FixedSocketBudget::for_test(),
             None,
             router,
             limits,
