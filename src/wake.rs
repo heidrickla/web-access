@@ -183,9 +183,7 @@ async fn answers(target: &Target, plan: &Plan, permit: &FlightPermit) -> bool {
         let addr = crate::resolve::resolve_one(&target.host, target.port)
             .await
             .ok()?;
-        crate::socket::Socket::connect(permit.clone(), addr)
-            .await
-            .ok()
+        permit.connect(addr).await.ok()
     };
     matches!(timeout(plan.probe_timeout, reach).await, Ok(Some(_)))
 }

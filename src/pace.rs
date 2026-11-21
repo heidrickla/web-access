@@ -122,19 +122,14 @@ pub trait Delivered {
 /// The relay's leg to the RDP server, whose count was enabled when it connected (`Acks::enable`).
 impl Delivered for crate::socket::Socket {
     fn delivered(&self) -> Option<u64> {
-        let acks = Acks::of(self.raw()).ok()?;
-        figures(&socket2::SockRef::from(self.raw()), &acks).map(|f| f.acknowledged)
+        let acks = self.acks().ok()?;
+        self.figures(&acks).map(|f| f.acknowledged)
     }
 
     fn abort(&self) {
-        abort(self.raw());
-    }
-}
-
-/// SO_LINGER of zero: the close sends a reset and frees the socket's queue.
-fn abort(stream: &tokio::net::TcpStream) {
-    if let Err(e) = crate::socket::abortive_close(stream) {
-        tracing::debug!(error = %e, "could not make the close abortive");
+        if let Err(e) = self.abort() {
+            tracing::debug!(error = %e, "could not make the close abortive");
+        }
     }
 }
 
@@ -181,9 +176,12 @@ impl std::fmt::Debug for Acks {
 }
 
 /// What turns a connection's count on at accept: `Acks::enable`, or in a test one that refuses.
-pub type EnableAcks = fn(&tokio::net::TcpStream) -> io::Result<Acks>;
+pub type EnableAcks = fn(&crate::socket::Socket) -> io::Result<Acks>;
 
 impl Acks {
+    pub fn enable_socket(socket: &crate::socket::Socket) -> io::Result<Self> {
+        socket.enable_acks()
+    }
     /// The count for `stream`, enabled now, before the first byte is written to it.
     pub fn enable(stream: &tokio::net::TcpStream) -> io::Result<Self> {
         let acks = Self::of(stream)?;
@@ -230,7 +228,7 @@ impl Acks {
 #[cfg(test)]
 impl Acks {
     /// An enabler that refuses, as Windows does a normal user's process.
-    pub fn refuse(_: &tokio::net::TcpStream) -> io::Result<Self> {
+    pub fn refuse(_: &crate::socket::Socket) -> io::Result<Self> {
         Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "SetPerTcpConnectionEStats: refused by the test",
@@ -238,8 +236,8 @@ impl Acks {
     }
 
     /// An enabler whose count reads one byte more than was acknowledged.
-    pub fn enable_skewed(stream: &tokio::net::TcpStream) -> io::Result<Self> {
-        let mut acks = Self::enable(stream)?;
+    pub fn enable_skewed(stream: &crate::socket::Socket) -> io::Result<Self> {
+        let mut acks = stream.enable_acks()?;
         acks.skew = 1;
         Ok(acks)
     }
@@ -903,13 +901,15 @@ impl<S> Drop for Paced<S> {
 #[cfg(all(test, any(target_os = "linux", windows)))]
 impl Paced<crate::socket::Socket> {
     pub fn send_buffer_and_queue(&self) -> (usize, u64) {
-        let socket = socket2::SockRef::from(self.io.raw());
-        let acks = Acks::of(self.io.raw()).unwrap();
-        let sample = figures(&socket, &acks).expect("the server's acknowledgement count");
+        let acks = self.io.acks().unwrap();
+        let sample = self
+            .io
+            .figures(&acks)
+            .expect("the server's acknowledgement count");
         let queued = sample
             .queued
             .unwrap_or_else(|| self.ledger.written().saturating_sub(sample.acknowledged));
-        (socket.send_buffer_size().unwrap(), queued)
+        (self.io.send_buffer_size().unwrap(), queued)
     }
 }
 

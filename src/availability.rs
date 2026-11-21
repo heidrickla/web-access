@@ -646,7 +646,7 @@ async fn tls_pair(
     let name = ServerName::try_from("localhost").unwrap();
     let (server, client) = tokio::join!(
         test_acceptor().accept(Paced::new(
-            crate::socket::Socket::new(accepted, crate::socket::Slot::default()),
+            crate::socket::Socket::test_new(accepted, crate::socket::Slot::default()),
             pace,
             None
         )),
@@ -1084,9 +1084,9 @@ pub(crate) async fn browser_slot() -> (
         .unwrap();
     let (browser, peer) = listener.accept().await.unwrap();
     let acks = Acks::enable(&browser).unwrap();
+    let browser = Socket::test_new(browser, slot.clone());
     let (monitor, watched) =
         Monitor::new(&browser, acks, slot.clone(), None, PACE, None, peer).unwrap();
-    let browser = Socket::new(browser, slot.clone());
     let close_browser = async move {
         crate::socket::abortive_close(&client).unwrap();
         drop(client);
@@ -1128,6 +1128,7 @@ async fn a_drained_connection_returns_its_slot_within_the_published_bound() {
 
         let slots = Arc::new(Semaphore::new(1));
         let permit = Slot::test_new(Arc::clone(&slots).try_acquire_owned().unwrap());
+        let server = permit.accepted(server);
         let (monitor, watched) = Monitor::new(
             &server,
             acks,
@@ -1138,13 +1139,9 @@ async fn a_drained_connection_returns_its_slot_within_the_published_bound() {
             peer,
         )
         .unwrap();
-        let mut server = Paced::monitored(
-            crate::socket::Socket::new(server, permit),
-            Pace::STANDARD,
-            None,
-            watched.ledger,
-            watched.hold,
-        );
+        drop(permit);
+        let mut server =
+            Paced::monitored(server, Pace::STANDARD, None, watched.ledger, watched.hold);
         let payload = vec![7; 32 * 1024];
         server.write_all(&payload).await.unwrap();
         assert!(server.send_buffer_and_queue().1 > 0);
@@ -2162,10 +2159,13 @@ async fn lossy_link_measurement() {
     tune_accepted(&stream, crate::socket::SOCKET_SEND_BUFFER_BYTES).unwrap();
     let raw = raw_handle(&stream);
     let watch = Arc::new(Watch::default());
+    let acks = crate::pace::Acks::enable(&stream).unwrap();
+    let slot = crate::socket::Slot::default();
+    let stream = slot.accepted(stream);
     let (monitor, watched) = Monitor::new(
         &stream,
-        crate::pace::Acks::enable(&stream).unwrap(),
-        crate::socket::Slot::default(),
+        acks,
+        slot,
         None,
         Pace::STANDARD,
         Some(Arc::clone(&watch)),
@@ -2174,7 +2174,7 @@ async fn lossy_link_measurement() {
     .unwrap();
     let (ledger, holders) = (Arc::clone(&watched.ledger), watched.holders.clone());
     let mut paced = Paced::monitored(
-        crate::socket::Socket::new(stream, crate::socket::Slot::default()),
+        stream,
         Pace::STANDARD,
         Some(Arc::clone(&watch)),
         Arc::clone(&ledger),

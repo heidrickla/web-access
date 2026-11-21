@@ -4,7 +4,7 @@
 use crate::app::App;
 use crate::config::Config;
 use crate::monitor::{Holders, Lease, Monitor, Watched};
-use crate::pace::{figures, Acks, EnableAcks, Ledger, Pace, Paced, Pacing, Watch};
+use crate::pace::{Acks, EnableAcks, Ledger, Pace, Paced, Pacing, Watch};
 use crate::socket::{self, FixedPermit, Slot, Socket, SOCKET_SEND_BUFFER_BYTES};
 use crate::store::now;
 use crate::web::{Peer, SignedIn};
@@ -22,6 +22,21 @@ use tracing::{debug, error, info, warn};
 
 pub(crate) struct SlotAuthority {
     _private: (),
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct ServingFixedAuthority {
+    _private: (),
+}
+#[derive(Clone, Copy)]
+pub(crate) struct StartupFixedAuthority {
+    _private: (),
+}
+fn serving_fixed() -> ServingFixedAuthority {
+    ServingFixedAuthority { _private: () }
+}
+fn startup_fixed() -> StartupFixedAuthority {
+    StartupFixedAuthority { _private: () }
 }
 
 /// Serve until `shutdown` resolves, on a runtime of its own. The serving lock is taken before the
@@ -100,7 +115,7 @@ pub async fn run(
         .into());
     }
     check_descriptors(cfg.max_connections)?;
-    check_acks(Acks::enable).await?;
+    check_acks(Acks::enable_socket).await?;
     let listen = cfg.listen.clone();
     let certificate = match &cfg.https {
         Some(h) => Some(crate::https::Certificate::open(h)?),
@@ -134,7 +149,7 @@ pub async fn run(
 
     let limits = Limits::new(app.cfg.max_connections);
     let router = crate::web::router(Arc::clone(&app));
-    let listener = socket::listen(FixedPermit::acquire()?, &listen)
+    let listener = socket::listen(FixedPermit::acquire(serving_fixed())?, &listen)
         .await
         .map_err(|e| format!("listening on {listen}: {e}"))?;
     info!(%listen, https = acceptor.is_some(), max_connections = limits.max_connections, "listening");
@@ -215,7 +230,7 @@ impl Limits {
             pace: Pace::STANDARD,
             send_buffer: SOCKET_SEND_BUFFER_BYTES,
             watch: None,
-            enable_acks: Acks::enable,
+            enable_acks: Acks::enable_socket,
         }
     }
 }
@@ -242,7 +257,7 @@ pub async fn accept_loop(
     let uncounted = crate::https::HandshakeLog::default();
     tokio::pin!(shutdown);
     loop {
-        let transient = match FixedPermit::acquire() {
+        let transient = match FixedPermit::acquire(serving_fixed()) {
             Ok(permit) => permit,
             Err(error) => {
                 error!(%error, "accept socket has no fixed socket allowance");
@@ -254,7 +269,7 @@ pub async fn accept_loop(
                 info!("shutdown requested; no longer accepting connections");
                 return;
             }
-            accepted = listener.socket().accept() => {
+            accepted = listener.accept(transient) => {
                 let (stream, peer) = match accepted {
                     Ok(pair) => pair,
                     Err(e) => {
@@ -277,9 +292,8 @@ pub async fn accept_loop(
                     continue;
                 };
                 let slot = Slot::new(permit, SlotAuthority { _private: () });
-                let stream = Socket::new(stream, slot.clone());
-                drop(transient);
-                if let Err(e) = tune_accepted(stream.raw(), limits.send_buffer) {
+                let stream = stream.admit(slot.clone());
+                if let Err(e) = stream.tune(limits.send_buffer) {
                     if let Some(skipped) = uncounted.admit(std::time::Instant::now()) {
                         error!(%peer, error = %e, earlier_unlogged = skipped,
                             "could not limit the send buffer; closing the connection");
@@ -289,7 +303,7 @@ pub async fn accept_loop(
                 // The client's acknowledged bytes are counted from before the first byte is
                 // written, exactly, or the connection is not served: no floor runs on a figure
                 // that can run ahead of the client.
-                let acks = match (limits.enable_acks)(stream.raw()) {
+                let acks = match (limits.enable_acks)(&stream) {
                     Ok(acks) => acks,
                     Err(e) => {
                         if let Some(skipped) = uncounted.admit(std::time::Instant::now()) {
@@ -305,7 +319,7 @@ pub async fn accept_loop(
                     }
                 };
                 let (monitor, watched) = match Monitor::new(
-                    stream.raw(),
+                    &stream,
                     acks,
                     slot.clone(),
                     Some(tokio::time::Instant::now() + limits.anonymous_lease),
@@ -356,6 +370,7 @@ pub async fn accept_loop(
 /// The socket options every accepted connection gets: no-delay and keepalive as both relay legs
 /// have, and a send buffer the kernel reports as `send_buffer` bytes, or less where Linux's
 /// `net.core.wmem_max` caps it.
+#[cfg(test)]
 pub fn tune_accepted(stream: &tokio::net::TcpStream, send_buffer: usize) -> std::io::Result<()> {
     socket::limit_send_buffer(&socket2::SockRef::from(stream), send_buffer)?;
     socket::tune_tcp(stream);
@@ -482,7 +497,7 @@ const ACKS_NEEDED: &str = "the proxy counts each client's acknowledged bytes thr
 /// `ACKS_CHECK_DEADLINE`. A refusal, or any other figure, refuses to start, naming what is needed.
 pub async fn check_acks(enable: EnableAcks) -> Result<(), String> {
     check_acks_with(enable, |addr| {
-        socket::StartupTcp::connect(FixedPermit::acquire()?, addr)
+        socket::StartupTcp::connect(FixedPermit::acquire(startup_fixed())?, addr)
     })
     .await
 }
@@ -491,13 +506,13 @@ async fn check_acks_with<F>(enable: EnableAcks, connect: F) -> Result<(), String
 where
     F: FnOnce(SocketAddr) -> std::io::Result<socket::StartupTcp> + Send + 'static,
 {
-    check_acks_with_read(enable, connect, figures, ACKS_CHECK_DEADLINE).await
+    check_acks_with_read(enable, connect, Socket::figures, ACKS_CHECK_DEADLINE).await
 }
 
 async fn check_acks_with_read<F>(
     enable: EnableAcks,
     connect: F,
-    read_acks: fn(&socket2::Socket, &Acks) -> Option<crate::pace::Figures>,
+    read_acks: fn(&Socket, &Acks) -> Option<crate::pace::Figures>,
     budget: Duration,
 ) -> Result<(), String>
 where
@@ -520,8 +535,8 @@ where
     let worker = tokio::task::spawn_blocking(move || {
         let _permit = permit;
         let _entered = handle.enter();
-        let (server, client) = socket::startup_loopback_pair(connect)?;
-        let acks = enable(server.raw())?;
+        let (server, client) = socket::startup_loopback_pair(startup_fixed(), connect)?;
+        let acks = enable(&server)?;
         Ok::<_, std::io::Error>((server, client, acks))
     });
     let (mut server, mut client, mut acks) = tokio::time::timeout_at(deadline, worker)
@@ -558,8 +573,7 @@ where
         }
         let worker = tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            let read =
-                read_acks(&socket2::SockRef::from(server.raw()), &acks).map(|f| f.acknowledged);
+            let read = read_acks(&server, &acks).map(|f| f.acknowledged);
             (server, acks, read)
         });
         let (returned, returned_acks, read) = tokio::time::timeout_at(deadline, worker)
@@ -975,7 +989,7 @@ mod tests {
     #[tokio::test]
     async fn the_start_check_reads_back_what_was_written() {
         let _test = STARTUP_TESTS.lock().await;
-        let checked = check_acks(Acks::enable).await;
+        let checked = check_acks(Acks::enable_socket).await;
         println!("{checked:?}; {}", crate::pace::ack_source());
         checked.unwrap();
     }
@@ -997,7 +1011,7 @@ mod tests {
         let before = std::time::Instant::now();
         let error = tokio::time::timeout(
             ACKS_CHECK_DEADLINE,
-            check_acks_with(Acks::enable, |_| {
+            check_acks_with(Acks::enable_socket, |_| {
                 Err(std::io::Error::new(
                     std::io::ErrorKind::ConnectionRefused,
                     "test connect refused",
@@ -1017,12 +1031,12 @@ mod tests {
         let _test = STARTUP_TESTS.lock().await;
         let started = std::time::Instant::now();
         let error = check_acks_with_read(
-            Acks::enable,
+            Acks::enable_socket,
             |addr| {
                 std::thread::sleep(Duration::from_secs(2));
-                socket::StartupTcp::connect(FixedPermit::acquire()?, addr)
+                socket::StartupTcp::connect(FixedPermit::acquire(startup_fixed())?, addr)
             },
-            figures,
+            Socket::figures,
             Duration::from_secs(1),
         )
         .await
@@ -1052,8 +1066,8 @@ mod tests {
     async fn delayed_exact_readback_fails_at_the_startup_deadline() {
         let _test = STARTUP_TESTS.lock().await;
         static READS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        fn delayed(socket: &socket2::Socket, acks: &Acks) -> Option<crate::pace::Figures> {
-            let exact = figures(socket, acks);
+        fn delayed(socket: &Socket, acks: &Acks) -> Option<crate::pace::Figures> {
+            let exact = socket.figures(acks);
             assert_eq!(
                 exact.as_ref().map(|f| f.acknowledged),
                 Some(ACKS_CHECK_BYTES as u64)
@@ -1065,8 +1079,8 @@ mod tests {
         READS.store(0, std::sync::atomic::Ordering::SeqCst);
         let started = std::time::Instant::now();
         let error = check_acks_with_read(
-            Acks::enable,
-            |addr| socket::StartupTcp::connect(FixedPermit::acquire()?, addr),
+            Acks::enable_socket,
+            |addr| socket::StartupTcp::connect(FixedPermit::acquire(startup_fixed())?, addr),
             delayed,
             Duration::from_secs(1),
         )
@@ -1086,17 +1100,17 @@ mod tests {
     async fn delayed_synchronous_setup_fails_at_the_startup_deadline() {
         let _test = STARTUP_TESTS.lock().await;
         static SETUPS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        fn delayed(stream: &tokio::net::TcpStream) -> std::io::Result<Acks> {
+        fn delayed(stream: &Socket) -> std::io::Result<Acks> {
             SETUPS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             std::thread::sleep(Duration::from_secs(2));
-            Acks::enable(stream)
+            Acks::enable_socket(stream)
         }
         SETUPS.store(0, std::sync::atomic::Ordering::SeqCst);
         let started = std::time::Instant::now();
         let error = check_acks_with_read(
             delayed,
-            |addr| socket::StartupTcp::connect(FixedPermit::acquire()?, addr),
-            figures,
+            |addr| socket::StartupTcp::connect(FixedPermit::acquire(startup_fixed())?, addr),
+            Socket::figures,
             Duration::from_secs(1),
         )
         .await
@@ -1114,9 +1128,9 @@ mod tests {
     #[tokio::test]
     async fn blocking_setup_obeys_the_published_five_second_deadline() {
         let _test = STARTUP_TESTS.lock().await;
-        fn delayed(stream: &tokio::net::TcpStream) -> std::io::Result<Acks> {
+        fn delayed(stream: &Socket) -> std::io::Result<Acks> {
             std::thread::sleep(ACKS_CHECK_DEADLINE + Duration::from_millis(400));
-            Acks::enable(stream)
+            Acks::enable_socket(stream)
         }
         let started = std::time::Instant::now();
         let error = check_acks(delayed).await.unwrap_err();
@@ -1135,9 +1149,9 @@ mod tests {
     #[test]
     fn startup_failure_shuts_down_without_waiting_for_its_blocking_worker() {
         let _test = STARTUP_TESTS.blocking_lock();
-        fn delayed(stream: &tokio::net::TcpStream) -> std::io::Result<Acks> {
+        fn delayed(stream: &Socket) -> std::io::Result<Acks> {
             std::thread::sleep(ACKS_CHECK_DEADLINE + Duration::from_secs(2));
-            Acks::enable(stream)
+            Acks::enable_socket(stream)
         }
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let started = std::time::Instant::now();

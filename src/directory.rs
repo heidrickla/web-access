@@ -6,6 +6,14 @@
 
 use crate::config::DirectoryConfig;
 use crate::socket::{FixedAllowance, Slot, SocketAllowance};
+
+#[derive(Clone, Copy)]
+pub(crate) struct DirectoryFixedAuthority {
+    _private: (),
+}
+fn directory_fixed() -> DirectoryFixedAuthority {
+    DirectoryFixedAuthority { _private: () }
+}
 use ldap3::{Ldap, LdapConnAsync, Scope, SearchEntry};
 use rustls::ClientConnection;
 use rustls_pki_types::pem::PemObject;
@@ -481,11 +489,9 @@ impl Directory {
             Some(url::Host::Ipv6(ip)) => ServerName::from(ip),
             _ => ServerName::try_from(host.to_owned())?,
         };
-        let socket = crate::socket::Socket::connect(
-            slot.socket_permit()?,
-            format!("{host}:{}", url.port().unwrap_or(636)),
-        )
-        .await?;
+        let socket = slot
+            .connect(format!("{host}:{}", url.port().unwrap_or(636)))
+            .await?;
         let tls = self.handshake(name, socket, deadline).await?;
         Ok(LdapConnAsync::from_rustls_stream(tls))
     }
@@ -718,8 +724,13 @@ impl Directory {
         service_password: &str,
         accounts: &[(String, Option<String>)],
     ) -> Result<Vec<(String, Result<Option<Account>>)>> {
-        self.lookup_within(&FixedAllowance, service_password, accounts, None)
-            .await
+        self.lookup_within(
+            &FixedAllowance::new(directory_fixed()),
+            service_password,
+            accounts,
+            None,
+        )
+        .await
     }
 
     /// `lookup_each`, all of it before `until` when one is given.
@@ -1024,9 +1035,9 @@ mod tests {
 
     #[cfg(any(target_os = "linux", windows))]
     #[tokio::test]
-    async fn an_ldaps_handshake_stays_within_the_kernel_write_allowance() {
-        use crate::pace::{figures, Acks};
+    async fn an_ldaps_handshake_and_session_stay_within_the_kernel_write_allowance() {
         use crate::socket::{SOCKET_SEND_BUFFER_BYTES, WRITE_CHUNK_BYTES};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpSocket;
 
         let listener = TcpSocket::new_v4().unwrap();
@@ -1047,8 +1058,8 @@ mod tests {
             .collect();
         directory.offload_verification = true;
         let mut socket = Slot::default().connect(addr).await.unwrap();
-        let acks = Acks::enable(socket.raw()).unwrap();
-        let raw = socket2::SockRef::from(socket.raw()).try_clone().unwrap();
+        let acks = socket.enable_acks().unwrap();
+        let raw = socket.monitor_handle().unwrap();
         let counts = socket.observe_writes();
         let name = ServerName::from(addr.ip());
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -1063,33 +1074,49 @@ mod tests {
         })
         .await
         .expect("the ClientHello did not fill several writes");
-        let sample = figures(&raw, &acks).expect("the socket's acknowledgement count");
+        let sample = raw
+            .figures(&acks)
+            .expect("the socket's acknowledgement count");
         let written = counts.written.load(Ordering::SeqCst) as u64;
         let queued = sample
             .queued
             .unwrap_or_else(|| written.saturating_sub(sample.acknowledged));
         let read_back = raw.send_buffer_size().unwrap();
         let extra = if cfg!(windows) { WRITE_CHUNK_BYTES } else { 0 };
-        let peer = tokio::time::timeout_at(deadline, dc_acceptor().accept(peer))
+        let mut peer = tokio::time::timeout_at(deadline, dc_acceptor().accept(peer))
             .await
             .unwrap()
             .unwrap();
-        let client = tokio::time::timeout_at(deadline, handshake)
+        let mut client = tokio::time::timeout_at(deadline, handshake)
             .await
             .unwrap()
             .unwrap()
             .unwrap();
-        let largest = counts.largest.load(Ordering::SeqCst);
-        println!("LDAPS handshake: wrote {written}, largest kernel write {largest}, queued {queued}, send buffer {read_back}, write allowance {extra}; {}", crate::pace::ack_source());
+        let handshake_largest = counts.largest.load(Ordering::SeqCst);
+        println!("LDAPS handshake: wrote {written}, largest kernel write {handshake_largest}, queued {queued}, send buffer {read_back}, write allowance {extra}; {}", crate::pace::ack_source());
         assert!(
             queued > 0 && queued <= (read_back + extra) as u64,
             "queued {queued}"
         );
         assert!(read_back <= SOCKET_SEND_BUFFER_BYTES);
         assert!(
-            largest <= WRITE_CHUNK_BYTES,
-            "largest kernel write {largest}"
+            handshake_largest <= WRITE_CHUNK_BYTES,
+            "largest kernel write {handshake_largest}"
         );
+        let payload = vec![23u8; 128 * 1024];
+        let mut received = vec![0; payload.len()];
+        tokio::time::timeout_at(deadline, async {
+            let (write, read) =
+                tokio::join!(client.write_all(&payload), peer.read_exact(&mut received));
+            write.unwrap();
+            read.unwrap();
+        })
+        .await
+        .expect("LDAPS session transfer timed out");
+        assert_eq!(received, payload);
+        let session_largest = counts.largest.load(Ordering::SeqCst);
+        println!("LDAPS session: largest kernel write {session_largest}");
+        assert!(session_largest <= WRITE_CHUNK_BYTES);
         drop((client, peer));
     }
 

@@ -4,7 +4,12 @@ set -u
 status=0
 for guard in "guard-fixed-permit guard_fixed_permit.rs E0423" \
              "guard-slot guard_slot.rs E0061" \
-             "guard-flight-permit guard_flight_permit.rs E0061"; do
+             "guard-flight-permit guard_flight_permit.rs E0061" \
+             "guard-fixed-acquire guard_fixed_acquire.rs E0061" \
+             "guard-fixed-allowance guard_fixed_allowance.rs E0603" \
+             "guard-fixed-owner guard_fixed_owner.rs E0451" \
+             "guard-socket-new guard_socket_new.rs E0624" \
+             "guard-socket-raw-write guard_socket_raw_write.rs E0599"; do
   set -- $guard
   if output=$(cargo check --offline --locked -j 2 --features "$1" 2>&1); then
     echo "$1: unguarded (it compiled)"

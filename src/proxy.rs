@@ -564,10 +564,13 @@ impl Session<'_> {
             Ok(Err(e)) => return Err(Box::new((wsa_error(&e), e.into()))),
             Err(_) => return Err(timed_out("connecting to the server")),
         };
-        crate::socket::tune_tcp(tcp.raw());
+        if let Err(e) = tcp.tune(crate::socket::SOCKET_SEND_BUFFER_BYTES) {
+            warn!(%addr, error = %e, "could not tune server connection");
+            return Err(Box::new((RDCleanPathPdu::new_general_error(), e.into())));
+        }
         // The leg's count of acknowledged bytes, on before its first byte; a host that refuses it
         // ends the session rather than guard the leg on another figure.
-        if let Err(e) = crate::pace::Acks::enable(tcp.raw()) {
+        if let Err(e) = tcp.enable_acks() {
             warn!(%addr, error = %e, "acknowledged bytes cannot be counted on the server's connection; refused");
             return Err(Box::new((RDCleanPathPdu::new_general_error(), e.into())));
         }

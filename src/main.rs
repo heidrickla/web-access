@@ -27,12 +27,22 @@ mod heap;
 mod https;
 mod live;
 // Used by the Windows service; built and tested everywhere.
+#[cfg(feature = "guard-fixed-acquire")]
+mod guard_fixed_acquire;
+#[cfg(feature = "guard-fixed-allowance")]
+mod guard_fixed_allowance;
+#[cfg(feature = "guard-fixed-owner")]
+mod guard_fixed_owner;
 #[cfg(feature = "guard-fixed-permit")]
 mod guard_fixed_permit;
 #[cfg(feature = "guard-flight-permit")]
 mod guard_flight_permit;
 #[cfg(feature = "guard-slot")]
 mod guard_slot;
+#[cfg(feature = "guard-socket-new")]
+mod guard_socket_new;
+#[cfg(feature = "guard-socket-raw-write")]
+mod guard_socket_raw_write;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod logfile;
 mod migrate;
@@ -52,6 +62,16 @@ mod store;
 mod vault;
 mod wake;
 mod web;
+
+#[derive(Clone, Copy)]
+pub(crate) struct MainFixedAuthority {
+    _private: (),
+}
+impl MainFixedAuthority {
+    fn new() -> Self {
+        Self { _private: () }
+    }
+}
 
 #[cfg(windows)]
 mod service;
@@ -295,7 +315,7 @@ mod cli {
                 };
                 let pass = prompt::secret(&format!("Password for {account}: "))?;
                 let probe = crate::directory::normalize_username(account).unwrap_or_default();
-                directory.lookup_many(&crate::socket::FixedAllowance, &pass, &[probe]).await?;
+                directory.lookup_many(&crate::socket::FixedAllowance::new(crate::MainFixedAuthority::new()), &pass, &[probe]).await?;
                 app.set_directory_password(&pass)?;
                 app.store.audit("console", "directory.password", "");
                 println!("service account password verified and stored");

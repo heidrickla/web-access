@@ -32,8 +32,8 @@
 //! reset. The monitor releases its share after this or the graceful close. The last socket to
 //! close releases the slot.
 
-use crate::pace::{figures, Acks, Figures, Hold, Ledger, Pace, Watch};
-use crate::socket::Slot;
+use crate::pace::{Acks, Figures, Hold, Ledger, Pace, Watch};
+use crate::socket::{MonitorSocket, Slot, Socket};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -85,7 +85,7 @@ pub enum Ended {
 }
 
 pub struct Monitor {
-    socket: socket2::Socket,
+    socket: MonitorSocket,
     acks: Acks,
     /// The slot remains charged while this duplicate can retain the accepted socket's queue.
     slot: Slot,
@@ -118,7 +118,7 @@ impl Monitor {
     /// bytes, leased until `lease` (none: not leased), and what the stream's other holders keep of
     /// it.
     pub fn new(
-        stream: &tokio::net::TcpStream,
+        stream: &Socket,
         acks: Acks,
         slot: Slot,
         lease: Option<Instant>,
@@ -126,7 +126,7 @@ impl Monitor {
         watch: Option<Arc<Watch>>,
         peer: SocketAddr,
     ) -> std::io::Result<(Self, Watched)> {
-        let socket = socket2::SockRef::from(stream).try_clone()?;
+        let socket = stream.monitor_handle()?;
         let lease = Arc::new(Lease::new(lease));
         let (hold, let_go) = oneshot::channel();
         let watched = Watched {
@@ -151,7 +151,7 @@ impl Monitor {
     }
 
     fn sample(&self) -> Option<Sample> {
-        let figures = figures(&self.socket, &self.acks)?;
+        let figures = self.socket.figures(&self.acks)?;
         // Where the kernel does not report its queue, it is what was written less what was
         // acknowledged.
         let queued = figures
@@ -272,7 +272,7 @@ impl Monitor {
                     continue;
                 }
                 // Drained: the FIN, which the client must acknowledge within a window.
-                let _ = self.socket.shutdown(std::net::Shutdown::Write);
+                let _ = self.socket.shutdown_write();
                 fin_at = Some(now);
             }
         }
@@ -281,9 +281,7 @@ impl Monitor {
     /// The socket closed with a reset, its queue dropped, once every holder has let it go.
     async fn abort(&mut self, why: Ended, gone: bool) -> Ended {
         debug!(peer = %self.peer, ?why, "aborting the connection");
-        let _ = self.socket.set_linger(Some(Duration::ZERO));
-        #[cfg(target_os = "linux")]
-        disconnect(&self.socket);
+        let _ = self.socket.abort();
         self.holders.abort();
         if !gone {
             let _ = (&mut self.let_go).await;
@@ -378,26 +376,6 @@ impl Credit {
     /// The credit in whole bytes, for the log.
     fn bytes(&self) -> i128 {
         self.scaled.checked_div(self.window_ns).unwrap_or(0)
-    }
-}
-
-/// connect() with AF_UNSPEC disconnects a TCP socket: the kernel sends a reset and frees its queues
-/// at once, whoever else holds the socket.
-#[cfg(target_os = "linux")]
-fn disconnect(socket: &socket2::Socket) {
-    use std::os::fd::AsRawFd;
-    // SAFETY: an all-zero sockaddr is AF_UNSPEC, and connect reads only the length given.
-    let unspec: libc::sockaddr = unsafe { std::mem::zeroed() };
-    // SAFETY: the fd is the monitor's own, open for as long as `socket` is.
-    let rc = unsafe {
-        libc::connect(
-            socket.as_raw_fd(),
-            &unspec,
-            std::mem::size_of::<libc::sockaddr>() as libc::socklen_t,
-        )
-    };
-    if rc != 0 {
-        debug!(error = %std::io::Error::last_os_error(), "disconnecting the socket");
     }
 }
 
