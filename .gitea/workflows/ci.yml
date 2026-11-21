@@ -68,6 +68,11 @@ jobs:
         run: |
           cargo test --offline --locked -- sso:: saml:: refusals:: auth::
 
+      # Each permit is made only by its owner; these snippets make one elsewhere and must not compile.
+      - name: permit owners
+        timeout-minutes: 15
+        run: bash tests/permit_guards.sh
+
       - name: page scripts
         timeout-minutes: 15
         run: bash tests/js/run.sh

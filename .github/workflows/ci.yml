@@ -73,6 +73,10 @@ jobs:
       - name: test
         run: cargo nextest run --offline --locked --workspace
 
+      # Each permit is made only by its owner; these snippets make one elsewhere and must not compile.
+      - name: permit owners
+        run: bash tests/permit_guards.sh
+
       - name: page scripts
         run: bash tests/js/run.sh
 
