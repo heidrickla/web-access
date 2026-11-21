@@ -1085,8 +1085,7 @@ pub(crate) async fn browser_slot() -> (
     let (browser, peer) = listener.accept().await.unwrap();
     let acks = Acks::enable(&browser).unwrap();
     let browser = Socket::test_new(browser, slot.clone());
-    let (monitor, watched) =
-        Monitor::new(&browser, acks, slot.clone(), None, PACE, None, peer).unwrap();
+    let (monitor, watched) = Monitor::new(&browser, acks, None, PACE, None, peer).unwrap();
     let close_browser = async move {
         crate::socket::abortive_close(&client).unwrap();
         drop(client);
@@ -1129,16 +1128,8 @@ async fn a_drained_connection_returns_its_slot_within_the_published_bound() {
         let slots = Arc::new(Semaphore::new(1));
         let permit = Slot::test_new(Arc::clone(&slots).try_acquire_owned().unwrap());
         let server = permit.accepted(server);
-        let (monitor, watched) = Monitor::new(
-            &server,
-            acks,
-            permit.clone(),
-            None,
-            Pace::STANDARD,
-            None,
-            peer,
-        )
-        .unwrap();
+        let (monitor, watched) =
+            Monitor::new(&server, acks, None, Pace::STANDARD, None, peer).unwrap();
         drop(permit);
         let mut server =
             Paced::monitored(server, Pace::STANDARD, None, watched.ledger, watched.hold);
@@ -2165,7 +2156,6 @@ async fn lossy_link_measurement() {
     let (monitor, watched) = Monitor::new(
         &stream,
         acks,
-        slot,
         None,
         Pace::STANDARD,
         Some(Arc::clone(&watch)),

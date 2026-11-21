@@ -40,6 +40,8 @@ mod guard_fixed_owner;
 mod guard_fixed_permit;
 #[cfg(feature = "guard-flight-permit")]
 mod guard_flight_permit;
+#[cfg(feature = "guard-main-fixed-owner")]
+mod guard_main_fixed_owner;
 #[cfg(feature = "guard-slot")]
 mod guard_slot;
 #[cfg(feature = "guard-socket-new")]
@@ -48,6 +50,7 @@ mod guard_socket_new;
 mod guard_socket_raw_write;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod logfile;
+mod main_fixed;
 mod migrate;
 mod monitor;
 mod pace;
@@ -65,16 +68,6 @@ mod store;
 mod vault;
 mod wake;
 mod web;
-
-#[derive(Clone, Copy)]
-pub(crate) struct MainFixedAuthority {
-    _private: (),
-}
-impl MainFixedAuthority {
-    fn new() -> Self {
-        Self { _private: () }
-    }
-}
 
 #[cfg(windows)]
 mod service;
@@ -317,8 +310,7 @@ mod cli {
                     return Err("no service_account is configured in config.toml".into());
                 };
                 let pass = prompt::secret(&format!("Password for {account}: "))?;
-                let probe = crate::directory::normalize_username(account).unwrap_or_default();
-                directory.lookup_many(&crate::socket::FixedAllowance::new(crate::MainFixedAuthority::new()), &pass, &[probe]).await?;
+                crate::main_fixed::verify_directory_password(directory, account, &pass).await?;
                 app.set_directory_password(&pass)?;
                 app.store.audit("console", "directory.password", "");
                 println!("service account password verified and stored");

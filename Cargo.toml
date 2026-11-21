@@ -13,6 +13,7 @@ guard-flight-permit = []
 guard-fixed-acquire = []
 guard-fixed-allowance = []
 guard-fixed-owner = []
+guard-main-fixed-owner = []
 guard-socket-new = []
 guard-socket-raw-write = []
 

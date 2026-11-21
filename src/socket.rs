@@ -2,17 +2,23 @@
 // The one module that opens sockets (clippy.toml).
 #![allow(clippy::disallowed_methods)]
 
+#[cfg(test)]
+mod place_tests;
+
 use socket2::{SockRef, TcpKeepalive};
 #[cfg(target_os = "linux")]
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, LazyLock};
 use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::OwnedSemaphorePermit;
+#[cfg(test)]
+use tokio::sync::Semaphore;
 
 /// The largest send buffer the kernel may report for a proxy socket.
 pub const SOCKET_SEND_BUFFER_BYTES: usize = 256 * 1024;
@@ -20,41 +26,97 @@ pub const SOCKET_SEND_BUFFER_BYTES: usize = 256 * 1024;
 /// The largest write passed to the kernel, including all slices of a vectored write.
 pub const WRITE_CHUNK_BYTES: usize = 16 * 1024;
 
-/// The charge for every socket opened by one accepted connection.
-#[derive(Clone, Debug)]
-pub struct Slot {
-    _permit: Arc<OwnedSemaphorePermit>,
+pub const SLOT_SOCKETS: usize = 3;
+pub const FLIGHT_SOCKETS: usize = 2;
+
+#[derive(Debug)]
+struct SocketBudget {
+    name: &'static str,
+    capacity: usize,
+    available: AtomicUsize,
+    _admission: Option<OwnedSemaphorePermit>,
 }
+
+impl SocketBudget {
+    fn new(name: &'static str, capacity: usize, admission: Option<OwnedSemaphorePermit>) -> Self {
+        Self {
+            name,
+            capacity,
+            available: AtomicUsize::new(capacity),
+            _admission: admission,
+        }
+    }
+}
+
+/// One reservation, acquired before opening a handle and released after it closes.
+#[derive(Debug)]
+struct SocketPlace(Arc<SocketBudget>);
+
+impl SocketPlace {
+    fn take(budget: &Arc<SocketBudget>) -> io::Result<Self> {
+        budget
+            .available
+            .fetch_update(Ordering::Acquire, Ordering::Relaxed, |available| {
+                available.checked_sub(1)
+            })
+            .map_err(|_| {
+                io::Error::other(format!(
+                    "{} socket budget ({}) exhausted",
+                    budget.name, budget.capacity
+                ))
+            })?;
+        Ok(Self(Arc::clone(budget)))
+    }
+}
+
+impl Drop for SocketPlace {
+    fn drop(&mut self) {
+        self.0.available.fetch_add(1, Ordering::Release);
+    }
+}
+
+/// The shared socket budget for one admitted connection.
+#[derive(Clone, Debug)]
+pub struct Slot(Arc<SocketBudget>);
 
 impl Slot {
     pub(crate) fn new(permit: OwnedSemaphorePermit, _: crate::server::SlotAuthority) -> Self {
-        Self {
-            _permit: Arc::new(permit),
-        }
+        Self::with_permit(permit)
+    }
+
+    fn with_permit(permit: OwnedSemaphorePermit) -> Self {
+        Self(Arc::new(SocketBudget::new(
+            "connection slot",
+            SLOT_SOCKETS,
+            Some(permit),
+        )))
     }
 
     pub async fn connect(&self, addr: impl ToSocketAddrs) -> io::Result<Socket> {
-        Socket::connect(self.clone(), addr).await
+        Socket::connect(SocketPlace::take(&self.0)?, addr).await
     }
 
     #[cfg(test)]
     pub fn accepted(&self, stream: TcpStream) -> Socket {
-        Socket::new(stream, self.clone())
+        Socket::test_new(stream, self.clone())
     }
 }
 
 /// A detached wake owns one pool place until its UDP socket and TCP probe have closed.
 #[derive(Clone, Debug)]
-#[allow(dead_code)]
-pub struct FlightPermit(Arc<OwnedSemaphorePermit>);
+pub struct FlightPermit(Arc<SocketBudget>);
 
 impl FlightPermit {
     pub(crate) fn new(permit: OwnedSemaphorePermit, _: crate::wake::FlightAuthority) -> Self {
-        Self(Arc::new(permit))
+        Self(Arc::new(SocketBudget::new(
+            "wake flight",
+            FLIGHT_SOCKETS,
+            Some(permit),
+        )))
     }
 
     pub async fn connect(&self, addr: impl ToSocketAddrs) -> io::Result<Socket> {
-        Socket::connect(self.clone(), addr).await
+        Socket::connect(SocketPlace::take(&self.0)?, addr).await
     }
 }
 
@@ -64,17 +126,17 @@ pub(crate) enum FixedAuthority {
     Serving(crate::server::ServingFixedAuthority),
     Startup(crate::server::StartupFixedAuthority),
     Directory(crate::directory::DirectoryFixedAuthority),
-    Console(crate::MainFixedAuthority),
+    Console(crate::main_fixed::MainFixedAuthority),
 }
 
 /// Named allowance for sockets whose lifetime belongs to the service rather than a connection.
 pub const FIXED_SOCKET_ALLOWANCE: usize = 3;
-static FIXED_SOCKETS: std::sync::LazyLock<Arc<Semaphore>> =
-    std::sync::LazyLock::new(|| Arc::new(Semaphore::new(FIXED_SOCKET_ALLOWANCE)));
+static FIXED_SOCKETS: LazyLock<Arc<SocketBudget>> =
+    LazyLock::new(|| Arc::new(SocketBudget::new("fixed", FIXED_SOCKET_ALLOWANCE, None)));
 
 #[derive(Debug)]
 pub struct FixedPermit {
-    _permit: OwnedSemaphorePermit,
+    place: SocketPlace,
 }
 
 impl FixedPermit {
@@ -88,14 +150,9 @@ impl FixedPermit {
     }
 
     fn take() -> io::Result<Self> {
-        let permit = Arc::clone(&FIXED_SOCKETS)
-            .try_acquire_owned()
-            .map_err(|_| {
-                io::Error::other(format!(
-                    "fixed socket allowance ({FIXED_SOCKET_ALLOWANCE}) exhausted"
-                ))
-            })?;
-        Ok(Self { _permit: permit })
+        Ok(Self {
+            place: SocketPlace::take(&FIXED_SOCKETS)?,
+        })
     }
 }
 
@@ -114,13 +171,13 @@ impl From<crate::directory::DirectoryFixedAuthority> for FixedAuthority {
         Self::Directory(value)
     }
 }
-impl From<crate::MainFixedAuthority> for FixedAuthority {
-    fn from(value: crate::MainFixedAuthority) -> Self {
+impl From<crate::main_fixed::MainFixedAuthority> for FixedAuthority {
+    fn from(value: crate::main_fixed::MainFixedAuthority) -> Self {
         Self::Console(value)
     }
 }
 
-/// Source of a new socket charge. A connection reuses its slot; fixed sockets take a new place.
+/// The budget from which an outbound socket takes its place.
 pub trait SocketAllowance {
     async fn connect(&self, addr: impl ToSocketAddrs) -> io::Result<Socket>;
 }
@@ -141,7 +198,7 @@ impl FixedAllowance {
 
 impl SocketAllowance for FixedAllowance {
     async fn connect(&self, addr: impl ToSocketAddrs) -> io::Result<Socket> {
-        Socket::connect(FixedPermit::acquire(self.0)?, addr).await
+        Socket::connect(FixedPermit::acquire(self.0)?.place, addr).await
     }
 }
 
@@ -155,55 +212,23 @@ mod fixed_allowance_tests {
             .map(|_| FixedPermit::test_acquire().unwrap())
             .collect();
         let error = FixedPermit::test_acquire().unwrap_err();
-        assert!(error.to_string().contains("fixed socket allowance"));
+        assert_eq!(error.to_string(), "fixed socket budget (3) exhausted");
         drop(held);
         FixedPermit::test_acquire().unwrap();
-    }
-}
-
-#[derive(Debug)]
-#[allow(dead_code)]
-pub enum SocketPermit {
-    Connection(Slot),
-    Flight(FlightPermit),
-    Fixed(FixedPermit),
-}
-
-impl From<Slot> for SocketPermit {
-    fn from(slot: Slot) -> Self {
-        Self::Connection(slot)
-    }
-}
-
-impl From<FlightPermit> for SocketPermit {
-    fn from(permit: FlightPermit) -> Self {
-        Self::Flight(permit)
-    }
-}
-
-impl From<FixedPermit> for SocketPermit {
-    fn from(permit: FixedPermit) -> Self {
-        Self::Fixed(permit)
     }
 }
 
 #[cfg(test)]
 impl Slot {
     pub(crate) fn test_new(permit: OwnedSemaphorePermit) -> Self {
-        Self {
-            _permit: Arc::new(permit),
-        }
+        Self::with_permit(permit)
     }
 }
 
 #[cfg(test)]
 impl Default for Slot {
     fn default() -> Self {
-        Self::test_new(
-            Arc::new(tokio::sync::Semaphore::new(1))
-                .try_acquire_owned()
-                .unwrap(),
-        )
+        Self::test_new(Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap())
     }
 }
 
@@ -212,7 +237,7 @@ impl Default for Slot {
 pub struct Socket {
     stream: TcpStream,
     // Fields drop in order so the kernel handle closes before the charge returns.
-    _permit: SocketPermit,
+    place: SocketPlace,
     #[cfg(target_os = "linux")]
     queue_retry: Option<(Pin<Box<tokio::time::Sleep>>, Duration)>,
     #[cfg(all(test, any(target_os = "linux", windows)))]
@@ -220,10 +245,10 @@ pub struct Socket {
 }
 
 impl Socket {
-    fn new(stream: TcpStream, permit: impl Into<SocketPermit>) -> Self {
+    fn new(stream: TcpStream, place: SocketPlace) -> Self {
         Self {
             stream,
-            _permit: permit.into(),
+            place,
             #[cfg(target_os = "linux")]
             queue_retry: None,
             #[cfg(all(test, any(target_os = "linux", windows)))]
@@ -231,15 +256,11 @@ impl Socket {
         }
     }
 
-    async fn connect(
-        permit: impl Into<SocketPermit>,
-        addr: impl ToSocketAddrs,
-    ) -> io::Result<Self> {
-        let permit = permit.into();
+    async fn connect(place: SocketPlace, addr: impl ToSocketAddrs) -> io::Result<Self> {
         let stream = TcpStream::connect(addr).await?;
         limit_send_buffer(&SockRef::from(&stream), SOCKET_SEND_BUFFER_BYTES)?;
         abortive_close(&stream)?;
-        Ok(Self::new(stream, permit))
+        Ok(Self::new(stream, place))
     }
 
     pub fn enable_acks(&self) -> io::Result<crate::pace::Acks> {
@@ -270,12 +291,17 @@ impl Socket {
     }
 
     pub fn monitor_handle(&self) -> io::Result<MonitorSocket> {
-        Ok(MonitorSocket(SockRef::from(&self.stream).try_clone()?))
+        let place = SocketPlace::take(&self.place.0)?;
+        let socket = SockRef::from(&self.stream).try_clone()?;
+        Ok(MonitorSocket {
+            socket,
+            _place: place,
+        })
     }
 
     #[cfg(test)]
-    pub(crate) fn test_new(stream: TcpStream, permit: impl Into<SocketPermit>) -> Self {
-        Self::new(stream, permit)
+    pub(crate) fn test_new(stream: TcpStream, slot: Slot) -> Self {
+        Self::new(stream, SocketPlace::take(&slot.0).unwrap())
     }
 
     #[cfg(target_os = "linux")]
@@ -327,24 +353,27 @@ impl Socket {
 
 /// A monitor owns a duplicate of the accepted handle while its slot is charged.
 /// Only figure reads and close operations are available to the monitor.
-pub struct MonitorSocket(socket2::Socket);
+pub struct MonitorSocket {
+    socket: socket2::Socket,
+    _place: SocketPlace,
+}
 
 impl MonitorSocket {
     #[cfg(test)]
     pub fn send_buffer_size(&self) -> io::Result<usize> {
-        self.0.send_buffer_size()
+        self.socket.send_buffer_size()
     }
 
     pub fn figures(&self, acks: &crate::pace::Acks) -> Option<crate::pace::Figures> {
-        crate::pace::figures(&self.0, acks)
+        crate::pace::figures(&self.socket, acks)
     }
 
     pub fn shutdown_write(&self) -> io::Result<()> {
-        self.0.shutdown(std::net::Shutdown::Write)
+        self.socket.shutdown(std::net::Shutdown::Write)
     }
 
     pub fn abort(&self) -> io::Result<()> {
-        self.0.set_linger(Some(Duration::ZERO))?;
+        self.socket.set_linger(Some(Duration::ZERO))?;
         #[cfg(target_os = "linux")]
         {
             use std::os::fd::AsRawFd;
@@ -352,7 +381,7 @@ impl MonitorSocket {
             // SAFETY: the descriptor belongs to this live duplicate and connect reads the address.
             let rc = unsafe {
                 libc::connect(
-                    self.0.as_raw_fd(),
+                    self.socket.as_raw_fd(),
                     &unspec,
                     std::mem::size_of::<libc::sockaddr>() as libc::socklen_t,
                 )
@@ -478,20 +507,21 @@ pub fn limit_send_buffer(socket: &socket2::Socket, limit: usize) -> io::Result<(
 
 pub struct Listener {
     listener: TcpListener,
-    _permit: FixedPermit,
+    _place: SocketPlace,
 }
 
 pub struct PendingSocket {
     stream: TcpStream,
-    _permit: FixedPermit,
+    place: SocketPlace,
 }
 
 impl PendingSocket {
-    pub fn admit(self, slot: Slot) -> Socket {
-        let Self { stream, _permit } = self;
-        let socket = Socket::new(stream, slot);
-        drop(_permit);
-        socket
+    pub fn admit(self, slot: Slot) -> io::Result<Socket> {
+        let admitted = SocketPlace::take(&slot.0)?;
+        let Self { stream, place } = self;
+        let socket = Socket::new(stream, admitted);
+        drop(place);
+        Ok(socket)
     }
 }
 
@@ -511,7 +541,7 @@ impl AcceptListener for Listener {
         Ok((
             PendingSocket {
                 stream,
-                _permit: permit,
+                place: permit.place,
             },
             peer,
         ))
@@ -528,7 +558,7 @@ impl AcceptListener for TcpListener {
         Ok((
             PendingSocket {
                 stream,
-                _permit: permit,
+                place: permit.place,
             },
             peer,
         ))
@@ -540,7 +570,7 @@ pub async fn listen(permit: FixedPermit, addr: impl ToSocketAddrs) -> io::Result
     limit_send_buffer(&SockRef::from(&listener), SOCKET_SEND_BUFFER_BYTES)?;
     Ok(Listener {
         listener,
-        _permit: permit,
+        _place: permit.place,
     })
 }
 
@@ -548,7 +578,7 @@ pub async fn listen(permit: FixedPermit, addr: impl ToSocketAddrs) -> io::Result
 /// The listener and both endpoints carry fixed-overhead permits before they are returned.
 struct StartupListener {
     listener: std::net::TcpListener,
-    _permit: FixedPermit,
+    _place: SocketPlace,
 }
 
 impl StartupListener {
@@ -557,7 +587,7 @@ impl StartupListener {
         limit_send_buffer(&SockRef::from(&listener), SOCKET_SEND_BUFFER_BYTES)?;
         Ok(Self {
             listener,
-            _permit: permit,
+            _place: permit.place,
         })
     }
 
@@ -569,14 +599,14 @@ impl StartupListener {
 
 pub struct StartupTcp {
     stream: std::net::TcpStream,
-    _permit: FixedPermit,
+    place: SocketPlace,
 }
 
 impl StartupTcp {
     fn new(stream: std::net::TcpStream, permit: FixedPermit) -> Self {
         Self {
             stream,
-            _permit: permit,
+            place: permit.place,
         }
     }
 
@@ -594,9 +624,9 @@ impl StartupTcp {
     }
 
     fn into_async(self) -> io::Result<Socket> {
-        let Self { stream, _permit } = self;
-        stream.set_nonblocking(true)?;
-        Ok(Socket::new(TcpStream::from_std(stream)?, _permit))
+        self.stream.set_nonblocking(true)?;
+        let Self { stream, place } = self;
+        Ok(Socket::new(TcpStream::from_std(stream)?, place))
     }
 }
 
@@ -616,7 +646,7 @@ pub fn startup_loopback_pair(
 
 pub struct WakeSocket {
     socket: UdpSocket,
-    _permit: FlightPermit,
+    _place: SocketPlace,
 }
 
 impl WakeSocket {
@@ -625,11 +655,12 @@ impl WakeSocket {
     }
 
     pub async fn bind(permit: FlightPermit) -> io::Result<Self> {
+        let place = SocketPlace::take(&permit.0)?;
         let socket = UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, 0)).await?;
         limit_send_buffer(&SockRef::from(&socket), SOCKET_SEND_BUFFER_BYTES)?;
         Ok(Self {
             socket,
-            _permit: permit,
+            _place: place,
         })
     }
 

@@ -8,6 +8,7 @@ for guard in "guard-fixed-permit guard_fixed_permit.rs E0423" \
              "guard-fixed-acquire guard_fixed_acquire.rs E0061" \
              "guard-fixed-allowance guard_fixed_allowance.rs E0603" \
              "guard-fixed-owner guard_fixed_owner.rs E0451" \
+             "guard-main-fixed-owner guard_main_fixed_owner.rs E0451" \
              "guard-socket-new guard_socket_new.rs E0624" \
              "guard-socket-raw-write guard_socket_raw_write.rs E0599"; do
   set -- $guard

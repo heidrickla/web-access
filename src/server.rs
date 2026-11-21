@@ -292,7 +292,13 @@ pub async fn accept_loop(
                     continue;
                 };
                 let slot = Slot::new(permit, SlotAuthority { _private: () });
-                let stream = stream.admit(slot.clone());
+                let stream = match stream.admit(slot.clone()) {
+                    Ok(stream) => stream,
+                    Err(error) => {
+                        error!(%peer, %error, "could not admit the connection");
+                        continue;
+                    }
+                };
                 if let Err(e) = stream.tune(limits.send_buffer) {
                     if let Some(skipped) = uncounted.admit(std::time::Instant::now()) {
                         error!(%peer, error = %e, earlier_unlogged = skipped,
@@ -321,7 +327,6 @@ pub async fn accept_loop(
                 let (monitor, watched) = match Monitor::new(
                     &stream,
                     acks,
-                    slot.clone(),
                     Some(tokio::time::Instant::now() + limits.anonymous_lease),
                     limits.pace,
                     limits.watch.clone(),
@@ -609,7 +614,9 @@ pub const FIXED_DESCRIPTORS: u64 = 64;
 /// overhead. Each connection has a stream, a monitor duplicate and at most one outbound socket.
 #[cfg_attr(not(unix), allow(dead_code))]
 pub fn descriptors_needed(max_connections: usize) -> u64 {
-    4 * max_connections as u64 + FIXED_DESCRIPTORS + 2 * crate::wake::MAX_WAKE_FLIGHTS as u64
+    (socket::SLOT_SOCKETS as u64 + 1) * max_connections as u64
+        + FIXED_DESCRIPTORS
+        + socket::FLIGHT_SOCKETS as u64 * crate::wake::MAX_WAKE_FLIGHTS as u64
 }
 
 /// The process's descriptor limit is raised to its hard limit, and serving is refused, naming

@@ -33,7 +33,7 @@
 //! close releases the slot.
 
 use crate::pace::{Acks, Figures, Hold, Ledger, Pace, Watch};
-use crate::socket::{MonitorSocket, Slot, Socket};
+use crate::socket::{MonitorSocket, Socket};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -87,8 +87,6 @@ pub enum Ended {
 pub struct Monitor {
     socket: MonitorSocket,
     acks: Acks,
-    /// The slot remains charged while this duplicate can retain the accepted socket's queue.
-    slot: Slot,
     lease: watch::Receiver<Option<Instant>>,
     let_go: oneshot::Receiver<()>,
     ledger: Arc<Ledger>,
@@ -120,7 +118,6 @@ impl Monitor {
     pub fn new(
         stream: &Socket,
         acks: Acks,
-        slot: Slot,
         lease: Option<Instant>,
         pace: Pace,
         watch: Option<Arc<Watch>>,
@@ -138,7 +135,6 @@ impl Monitor {
         let monitor = Self {
             socket,
             acks,
-            slot,
             lease: lease.subscribe(),
             let_go,
             ledger: Arc::clone(&watched.ledger),
@@ -165,7 +161,6 @@ impl Monitor {
         let ended = self.watch_over().await;
         debug!(peer = %self.peer, ?ended, "connection closed");
         drop(self.socket);
-        drop(self.slot);
         if let Some(w) = &self.watch {
             if matches!(ended, Ended::Floor | Ended::CloseCut) {
                 w.connection_cut();
