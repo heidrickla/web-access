@@ -1077,7 +1077,7 @@ pub(crate) async fn browser_slot() -> (
     use crate::socket::{Slot, Socket};
 
     let slots = Arc::new(tokio::sync::Semaphore::new(1));
-    let slot = Slot::new(Arc::clone(&slots).try_acquire_owned().unwrap());
+    let slot = Slot::test_new(Arc::clone(&slots).try_acquire_owned().unwrap());
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let client = TcpStream::connect(listener.local_addr().unwrap())
         .await
@@ -1127,7 +1127,7 @@ async fn a_drained_connection_returns_its_slot_within_the_published_bound() {
         let acks = Acks::enable(&server).unwrap();
 
         let slots = Arc::new(Semaphore::new(1));
-        let permit = Slot::new(Arc::clone(&slots).try_acquire_owned().unwrap());
+        let permit = Slot::test_new(Arc::clone(&slots).try_acquire_owned().unwrap());
         let (monitor, watched) = Monitor::new(
             &server,
             acks,

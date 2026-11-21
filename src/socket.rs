@@ -10,7 +10,7 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
-use tokio::sync::OwnedSemaphorePermit;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 /// The largest send buffer the kernel may report for a proxy socket.
 pub const SOCKET_SEND_BUFFER_BYTES: usize = 256 * 1024;
@@ -25,7 +25,7 @@ pub struct Slot {
 }
 
 impl Slot {
-    pub fn new(permit: OwnedSemaphorePermit) -> Self {
+    pub(crate) fn new(permit: OwnedSemaphorePermit, _: crate::server::SlotAuthority) -> Self {
         Self {
             _permit: Arc::new(permit),
         }
@@ -42,14 +42,66 @@ impl Slot {
 pub struct FlightPermit(Arc<OwnedSemaphorePermit>);
 
 impl FlightPermit {
-    pub fn new(permit: OwnedSemaphorePermit) -> Self {
+    pub(crate) fn new(permit: OwnedSemaphorePermit, _: crate::wake::FlightAuthority) -> Self {
         Self(Arc::new(permit))
     }
 }
 
 /// Named allowance for sockets whose lifetime belongs to the service rather than a connection.
-#[derive(Clone, Copy, Debug)]
-pub struct FixedPermit;
+pub const FIXED_SOCKET_ALLOWANCE: usize = 3;
+static FIXED_SOCKETS: std::sync::LazyLock<Arc<Semaphore>> =
+    std::sync::LazyLock::new(|| Arc::new(Semaphore::new(FIXED_SOCKET_ALLOWANCE)));
+
+#[derive(Debug)]
+pub struct FixedPermit {
+    _permit: OwnedSemaphorePermit,
+}
+
+impl FixedPermit {
+    pub fn acquire() -> io::Result<Self> {
+        let permit = Arc::clone(&FIXED_SOCKETS)
+            .try_acquire_owned()
+            .map_err(|_| {
+                io::Error::other(format!(
+                    "fixed socket allowance ({FIXED_SOCKET_ALLOWANCE}) exhausted"
+                ))
+            })?;
+        Ok(Self { _permit: permit })
+    }
+}
+
+/// Source of a new socket charge. A connection reuses its slot; fixed sockets take a new place.
+pub trait SocketAllowance {
+    fn socket_permit(&self) -> io::Result<SocketPermit>;
+}
+
+impl SocketAllowance for Slot {
+    fn socket_permit(&self) -> io::Result<SocketPermit> {
+        Ok(self.clone().into())
+    }
+}
+
+pub struct FixedAllowance;
+
+impl SocketAllowance for FixedAllowance {
+    fn socket_permit(&self) -> io::Result<SocketPermit> {
+        Ok(FixedPermit::acquire()?.into())
+    }
+}
+
+#[cfg(test)]
+mod fixed_allowance_tests {
+    use super::FixedPermit;
+
+    #[test]
+    fn fixed_allowance_refuses_a_fourth_socket() {
+        let held: Vec<_> = (0..3).map(|_| FixedPermit::acquire().unwrap()).collect();
+        let error = FixedPermit::acquire().unwrap_err();
+        assert!(error.to_string().contains("fixed socket allowance"));
+        drop(held);
+        FixedPermit::acquire().unwrap();
+    }
+}
 
 #[derive(Debug)]
 #[allow(dead_code)]
@@ -78,9 +130,18 @@ impl From<FixedPermit> for SocketPermit {
 }
 
 #[cfg(test)]
+impl Slot {
+    pub(crate) fn test_new(permit: OwnedSemaphorePermit) -> Self {
+        Self {
+            _permit: Arc::new(permit),
+        }
+    }
+}
+
+#[cfg(test)]
 impl Default for Slot {
     fn default() -> Self {
-        Self::new(
+        Self::test_new(
             Arc::new(tokio::sync::Semaphore::new(1))
                 .try_acquire_owned()
                 .unwrap(),
@@ -383,10 +444,10 @@ impl StartupTcp {
 pub fn startup_loopback_pair(
     connect: impl FnOnce(std::net::SocketAddr) -> io::Result<StartupTcp>,
 ) -> io::Result<(Socket, Socket)> {
-    let listener = StartupListener::bind(FixedPermit)?;
+    let listener = StartupListener::bind(FixedPermit::acquire()?)?;
     let addr = listener.listener.local_addr()?;
     let client = connect(addr)?;
-    let server = listener.accept(FixedPermit)?;
+    let server = listener.accept(FixedPermit::acquire()?)?;
     client.tune(true)?;
     server.tune(false)?;
     Ok((server.into_async()?, client.into_async()?))

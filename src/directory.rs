@@ -5,7 +5,7 @@
 //! account, which is what makes revoking the account in AD revoke access here.
 
 use crate::config::DirectoryConfig;
-use crate::socket::{FixedPermit, Slot, SocketPermit};
+use crate::socket::{FixedAllowance, Slot, SocketAllowance};
 use ldap3::{Ldap, LdapConnAsync, Scope, SearchEntry};
 use rustls::ClientConnection;
 use rustls_pki_types::pem::PemObject;
@@ -421,7 +421,7 @@ impl Directory {
     /// and at most `timeout_secs`.
     async fn connect(
         &self,
-        slot: &(impl Clone + Into<SocketPermit>),
+        slot: &impl SocketAllowance,
         until: Instant,
     ) -> Result<(LdapConnAsync, Ldap)> {
         let mut last = String::from("no domain controller configured");
@@ -465,7 +465,7 @@ impl Directory {
 
     async fn open_controller(
         &self,
-        slot: &(impl Clone + Into<SocketPermit>),
+        slot: &impl SocketAllowance,
         url: &str,
         deadline: Instant,
     ) -> std::result::Result<(LdapConnAsync, Ldap), Box<dyn std::error::Error + Send + Sync>> {
@@ -482,7 +482,7 @@ impl Directory {
             _ => ServerName::try_from(host.to_owned())?,
         };
         let socket = crate::socket::Socket::connect(
-            slot.clone(),
+            slot.socket_permit()?,
             format!("{host}:{}", url.port().unwrap_or(636)),
         )
         .await?;
@@ -664,7 +664,7 @@ impl Directory {
     /// failure fails the whole call.
     pub async fn lookup_many(
         &self,
-        slot: &(impl Clone + Into<SocketPermit>),
+        slot: &impl SocketAllowance,
         service_password: &str,
         usernames: &[String],
     ) -> Result<Vec<(String, Option<Account>)>> {
@@ -718,14 +718,14 @@ impl Directory {
         service_password: &str,
         accounts: &[(String, Option<String>)],
     ) -> Result<Vec<(String, Result<Option<Account>>)>> {
-        self.lookup_within(&FixedPermit, service_password, accounts, None)
+        self.lookup_within(&FixedAllowance, service_password, accounts, None)
             .await
     }
 
     /// `lookup_each`, all of it before `until` when one is given.
     async fn lookup_within(
         &self,
-        slot: &(impl Clone + Into<SocketPermit>),
+        slot: &impl SocketAllowance,
         service_password: &str,
         accounts: &[(String, Option<String>)],
         until: Option<Instant>,

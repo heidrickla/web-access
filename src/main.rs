@@ -27,6 +27,12 @@ mod heap;
 mod https;
 mod live;
 // Used by the Windows service; built and tested everywhere.
+#[cfg(feature = "guard-fixed-permit")]
+mod guard_fixed_permit;
+#[cfg(feature = "guard-flight-permit")]
+mod guard_flight_permit;
+#[cfg(feature = "guard-slot")]
+mod guard_slot;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod logfile;
 mod migrate;
@@ -289,7 +295,7 @@ mod cli {
                 };
                 let pass = prompt::secret(&format!("Password for {account}: "))?;
                 let probe = crate::directory::normalize_username(account).unwrap_or_default();
-                directory.lookup_many(&crate::socket::FixedPermit, &pass, &[probe]).await?;
+                directory.lookup_many(&crate::socket::FixedAllowance, &pass, &[probe]).await?;
                 app.set_directory_password(&pass)?;
                 app.store.audit("console", "directory.password", "");
                 println!("service account password verified and stored");

@@ -231,6 +231,9 @@ pub async fn wake(target: &Target, plan: &Plan, permit: FlightPermit) -> Result<
 pub type WakeResult = Result<Outcome, String>;
 pub const MAX_WAKE_FLIGHTS: usize = 32;
 pub const BUSY_REASON: &str = "wake flight pool busy";
+pub(crate) struct FlightAuthority {
+    _private: (),
+}
 /// A database generation and a server id: ids name rows only within one database.
 pub type FlightKey = (u64, i64);
 type Flights = Arc<Mutex<HashMap<FlightKey, watch::Receiver<Option<WakeResult>>>>>;
@@ -314,7 +317,7 @@ impl Wakes {
                         tracing::warn!(?key, reason = BUSY_REASON, "wake refused");
                         return Err(BUSY_REASON.into());
                     };
-                    let permit = FlightPermit::new(permit);
+                    let permit = FlightPermit::new(permit, FlightAuthority { _private: () });
                     let (tx, rx) = watch::channel(None);
                     flights.insert(key, rx.clone());
                     let landing = Landing {

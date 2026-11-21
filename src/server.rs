@@ -20,6 +20,10 @@ use tokio_rustls::TlsAcceptor;
 use tower::ServiceExt;
 use tracing::{debug, error, info, warn};
 
+pub(crate) struct SlotAuthority {
+    _private: (),
+}
+
 /// Serve until `shutdown` resolves, on a runtime of its own. The serving lock is taken before the
 /// runtime is built and released after normal runtime shutdown; that shutdown waits for blocking
 /// work still running, an import's swap among it, so that work is covered too. A startup deadline
@@ -130,7 +134,7 @@ pub async fn run(
 
     let limits = Limits::new(app.cfg.max_connections);
     let router = crate::web::router(Arc::clone(&app));
-    let listener = socket::listen(FixedPermit, &listen)
+    let listener = socket::listen(FixedPermit::acquire()?, &listen)
         .await
         .map_err(|e| format!("listening on {listen}: {e}"))?;
     info!(%listen, https = acceptor.is_some(), max_connections = limits.max_connections, "listening");
@@ -238,6 +242,13 @@ pub async fn accept_loop(
     let uncounted = crate::https::HandshakeLog::default();
     tokio::pin!(shutdown);
     loop {
+        let transient = match FixedPermit::acquire() {
+            Ok(permit) => permit,
+            Err(error) => {
+                error!(%error, "accept socket has no fixed socket allowance");
+                return;
+            }
+        };
         tokio::select! {
             _ = &mut shutdown => {
                 info!("shutdown requested; no longer accepting connections");
@@ -265,8 +276,9 @@ pub async fn accept_loop(
                     drop(stream);
                     continue;
                 };
-                let slot = Slot::new(permit);
+                let slot = Slot::new(permit, SlotAuthority { _private: () });
                 let stream = Socket::new(stream, slot.clone());
+                drop(transient);
                 if let Err(e) = tune_accepted(stream.raw(), limits.send_buffer) {
                     if let Some(skipped) = uncounted.admit(std::time::Instant::now()) {
                         error!(%peer, error = %e, earlier_unlogged = skipped,
@@ -470,7 +482,7 @@ const ACKS_NEEDED: &str = "the proxy counts each client's acknowledged bytes thr
 /// `ACKS_CHECK_DEADLINE`. A refusal, or any other figure, refuses to start, naming what is needed.
 pub async fn check_acks(enable: EnableAcks) -> Result<(), String> {
     check_acks_with(enable, |addr| {
-        socket::StartupTcp::connect(FixedPermit, addr)
+        socket::StartupTcp::connect(FixedPermit::acquire()?, addr)
     })
     .await
 }
@@ -1008,7 +1020,7 @@ mod tests {
             Acks::enable,
             |addr| {
                 std::thread::sleep(Duration::from_secs(2));
-                socket::StartupTcp::connect(FixedPermit, addr)
+                socket::StartupTcp::connect(FixedPermit::acquire()?, addr)
             },
             figures,
             Duration::from_secs(1),
@@ -1054,7 +1066,7 @@ mod tests {
         let started = std::time::Instant::now();
         let error = check_acks_with_read(
             Acks::enable,
-            |addr| socket::StartupTcp::connect(FixedPermit, addr),
+            |addr| socket::StartupTcp::connect(FixedPermit::acquire()?, addr),
             delayed,
             Duration::from_secs(1),
         )
@@ -1083,7 +1095,7 @@ mod tests {
         let started = std::time::Instant::now();
         let error = check_acks_with_read(
             delayed,
-            |addr| socket::StartupTcp::connect(FixedPermit, addr),
+            |addr| socket::StartupTcp::connect(FixedPermit::acquire()?, addr),
             figures,
             Duration::from_secs(1),
         )

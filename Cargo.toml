@@ -6,6 +6,11 @@ license = "MIT"
 description = "Browser-based RDP gateway: directory sign-in, per-user server lists, RDCleanPath relay"
 repository = "https://github.com/heidrickla/web-access"
 
+[features]
+guard-fixed-permit = []
+guard-slot = []
+guard-flight-permit = []
+
 [dependencies]
 # The RDP layers, from the IronRDP commit the browser client is built from (README, "The browser
 # client"), so both ends of every clipboard PDU are the same code. core, pdu and svc frame and
