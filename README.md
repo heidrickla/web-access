@@ -323,7 +323,7 @@ The client is built from a pinned IronRDP commit, and the build is reproducible:
 | IronRDP | `9b151c4c2e47c6014e1e8e55909d4180aa8bdb99` (2026-09-22), crate `ironrdp-web` |
 | Patched | `patches/ironrdp.patch`, with `patches/picky`, `patches/sspi` and `patches/winscard` (below) |
 | Toolchain | Rust 1.98.1, target `wasm32-unknown-unknown`, wasm-pack 0.13.1 (`--target web --release`, with its wasm-opt pass) |
-| `ironrdp_web_bg.wasm` | sha256 `593d62118d2517e6a26a6ddf876e4c41823b7789f6a9d2815b75986e7b30f8bd` |
+| `ironrdp_web_bg.wasm` | sha256 `e523020d5e36696169723d72fc80d4d8a58a1776a0b27a93368ad98951d9cba7` |
 | `ironrdp_web.js` | sha256 `a157d3917e5512985073ad83e14120afc923155bee17c274f9db2bb72c3bdd16` |
 
 `scripts/build-client.sh` (Linux, with cargo-deny and cargo-about) clones that commit, applies the patch, checks the client's wasm32 dependency graph against `deny-client.toml`, keeps that graph as `deny-client-graph.json` with a digest of the inputs it was resolved from, builds the client, copies it into `web/`, and writes `web/notices-client.html`.
