@@ -441,3 +441,9 @@ opt-level = 3
 
 [profile.ffi-production.package.sha3]
 opt-level = 3
+
+# Standalone, picky and winscard resolve to their rsa 0.10.0 forks beside this one, as IronRDP's
+# [patch.crates-io] gives them; inside that workspace this section is not read.
+[patch.crates-io]
+picky = { path = "../picky" }
+winscard = { path = "../winscard" }
