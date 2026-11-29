@@ -180,3 +180,21 @@ fn the_client_graph_was_resolved_from_the_committed_inputs() {
          or client patch tree than the committed ones; run scripts/build-client.sh again"
     );
 }
+
+/// .cargo/config.toml makes vendor/ the only crates.io source for every directory of the checkout,
+/// and vendor/ holds the proxy's graph alone, so a lock beside a client patch cannot resolve here
+/// (the security watch audits each Cargo.lock in its own directory with --locked). The client's
+/// patched crates are resolved by IronRDP's lock in patches/ironrdp.patch, and CI checks that graph.
+#[test]
+fn a_client_patch_carries_no_lock_of_its_own() {
+    let root = root();
+    for krate in build_setting(root, "CLIENT_PATCHES").split_whitespace() {
+        let lock = root.join("patches").join(krate).join("Cargo.lock");
+        assert!(
+            !lock.exists(),
+            "{} cannot resolve against vendor/; the client graph is IronRDP's lock in \
+             patches/ironrdp.patch",
+            lock.display()
+        );
+    }
+}

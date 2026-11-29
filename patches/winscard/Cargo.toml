@@ -163,8 +163,3 @@ unused_qualifications = "warn"
 level = "warn"
 priority = 0
 check-cfg = ["cfg(fuzzing)"]
-
-# Standalone, picky resolves to its rsa 0.10.0 fork beside this one, as IronRDP's
-# [patch.crates-io] gives it; inside that workspace this section is not read.
-[patch.crates-io]
-picky = { path = "../picky" }
