@@ -37,6 +37,10 @@ for krate in $CLIENT_PATCHES; do
     cp -r "$repo/patches/$krate" "$work/ironrdp/patches/"
 done
 git -C "$work/ironrdp" apply "$repo/patches/ironrdp.patch"
+# The patched workspace's lock, kept as data: the security watch reads it (osv-scanner) to audit the
+# client's crates, picky, sspi and winscard included, between rebuilds. tests/patched_crates.rs checks
+# it holds every package of deny-client-graph.json.
+cp "$work/ironrdp/Cargo.lock" "$repo/client-graph/Cargo.lock"
 cd "$work/ironrdp/crates/ironrdp-web"
 
 rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --target wasm32-unknown-unknown

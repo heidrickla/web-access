@@ -198,3 +198,42 @@ fn a_client_patch_carries_no_lock_of_its_own() {
         );
     }
 }
+
+/// client-graph/Cargo.lock is the patched IronRDP workspace's lock that scripts/build-client.sh
+/// copies out, which the security watch reads as data. It must hold every package of the graph
+/// deny-client-graph.json keeps, or the watch would audit less than the client is built from.
+#[test]
+fn the_client_lock_holds_every_package_of_the_client_graph() {
+    let root = root();
+    let lock: toml::Value = toml::from_str(&read(&root.join("client-graph/Cargo.lock"))).unwrap();
+    let locked: BTreeSet<(String, String)> = lock["package"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| {
+            (
+                p["name"].as_str().unwrap().to_string(),
+                p["version"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect();
+    let graph = client_graph(root);
+    let missing: Vec<String> = graph["packages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| {
+            (
+                p["name"].as_str().unwrap().to_string(),
+                p["version"].as_str().unwrap().to_string(),
+            )
+        })
+        .filter(|key| !locked.contains(key))
+        .map(|(name, version)| format!("{name} {version}"))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "client-graph/Cargo.lock lacks packages of deny-client-graph.json; rerun \
+         scripts/build-client.sh: {missing:?}"
+    );
+}
