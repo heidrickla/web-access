@@ -1,0 +1,11 @@
+#!/bin/sh
+# Forge pushes require the claim and seal checked by forgeq.
+set -eu
+root=$(git rev-parse --show-toplevel)
+refs=$(mktemp)
+trap 'rm -f "$refs"' EXIT HUP INT TERM
+cat > "$refs"
+case "$2" in
+    git@github.com:* | ssh://git@github.com/* | https://github.com/*) exit 0 ;;
+esac
+"${FORGEQ_BIN:-$HOME/.forge-queue/bin/forgeq}" push check --repo "$root" --remote "$1" --refs-file "$refs"
