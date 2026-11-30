@@ -13,7 +13,7 @@
 edition = "2024"
 rust-version = "1.85.0"
 name = "curve25519-dalek"
-version = "5.0.0"
+version = "5.1.0"
 authors = [
     "Isis Lovecruft <isis@patternsinthevoid.net>",
     "Henry de Valence <hdevalence@hdevalence.ca>",
@@ -22,6 +22,7 @@ build = "build.rs"
 exclude = [
     "**/.gitignore",
     ".gitignore",
+    "lean/",
 ]
 autolib = false
 autobins = false
@@ -139,6 +140,9 @@ features = ["sys_rng"]
 
 [dev-dependencies.hex]
 version = "0.4.2"
+
+[dev-dependencies.hex-literal]
+version = "1"
 
 [dev-dependencies.postcard]
 version = "1"

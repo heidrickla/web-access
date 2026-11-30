@@ -1,5 +1,5 @@
 diff --git a/Cargo.lock b/Cargo.lock
-index 9cccb13..96aa0ed 100644
+index 9cccb13..1b2581d 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
 @@ -193,15 +193,6 @@ version = "0.2.2"
@@ -81,6 +81,18 @@ index 9cccb13..96aa0ed 100644
  dependencies = [
   "cmov",
   "subtle",
+@@ -1235,9 +1214,9 @@ checksum = "f27ae1dd37df86211c42e150270f82743308803d90a6f6e6651cd730d5e1732f"
+ 
+ [[package]]
+ name = "curve25519-dalek"
+-version = "5.0.0-rc.1"
++version = "5.1.0"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "c906a87e53a36ff795d72e06e8162a83c5436e3ea89e942a9cb9fc083f0a384f"
++checksum = "94c1aa5a9b7626ed65ac0cf5ea9d4f1547af89017fbac20bd4de40022fff516f"
+ dependencies = [
+  "cfg-if",
+  "cpufeatures 0.3.0",
 @@ -1284,9 +1263,9 @@ dependencies = [
  
  [[package]]

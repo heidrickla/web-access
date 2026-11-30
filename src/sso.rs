@@ -111,7 +111,7 @@ impl CheckQueue {
     ) -> Result<T, Stop> {
         let taken = self
             .waiting
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |w| {
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |w| {
                 (w < CHECKS_WAITING).then_some(w + 1)
             });
         if taken.is_err() {

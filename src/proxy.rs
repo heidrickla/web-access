@@ -439,10 +439,7 @@ impl Session<'_> {
                         }
                     }
                 }
-                if !pass.is_empty() && to.send(pass).await.is_err() {
-                    return Ok(false);
-                }
-                Ok::<_, SessionError>(true)
+                Ok::<_, SessionError>(pass.is_empty() || to.send(pass).await.is_ok())
             }
         };
         let read_client = async {

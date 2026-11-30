@@ -56,7 +56,7 @@ impl SocketPlace {
     fn take(budget: &Arc<SocketBudget>) -> io::Result<Self> {
         budget
             .available
-            .fetch_update(Ordering::Acquire, Ordering::Relaxed, |available| {
+            .try_update(Ordering::Acquire, Ordering::Relaxed, |available| {
                 available.checked_sub(1)
             })
             .map_err(|_| {

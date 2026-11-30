@@ -23,7 +23,7 @@
 <h3 id="{{id}}">{{name}}</h3>
 <p class="note">Used by:
 {{#each used_by}}
-<a href="{{#if crate.repository}}{{crate.repository}}{{else}}https://crates.io/crates/{{crate.name}}{{/if}}">{{crate.name}} {{crate.version}}</a>{{#unless @last}}, {{/unless}}
+<a href="{{#if crate.repository}}{{crate.repository}}{{else}}https://crates.io/crates/{{crate.name}}{{/if}}">{{crate.name}} {{crate.version}}</a>{{#unless @last}},{{/unless}}
 {{/each}}
 </p>
 <pre class="notice-text">{{text}}</pre>

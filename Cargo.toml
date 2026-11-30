@@ -135,6 +135,7 @@ uppsala = { path = "patches/uppsala" }
 # carry an output budget (docs/architecture.md).
 bergshamra-c14n = { path = "patches/bergshamra-c14n" }
 bergshamra-dsig = { path = "patches/bergshamra-dsig" }
+bergshamra-keys = { path = "patches/bergshamra-keys" }
 # Keep the raw transport under the LDAPS slot and let its handshake await packet processing.
 ldap3 = { path = "patches/ldap3" }
 tokio-rustls = { path = "patches/tokio-rustls" }

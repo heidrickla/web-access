@@ -187,7 +187,7 @@ version = "0.10"
 optional = true
 
 [dependencies.curve25519-dalek]
-version = "=5.0.0-rc.1"
+version = "5.1"
 
 [dependencies.des]
 version = "0.9"

@@ -5,6 +5,15 @@ major series.
 
 # 5.x series
 
+## 5.1.0 - 2026-11-29
+
+* Security: Fix the AVX-512 IFMA backend returning invalid points for certain valid inputs (issue [#934](https://github.com/dalek-cryptography/curve25519-dalek/issues/934); PR [#933](https://github.com/dalek-cryptography/curve25519-dalek/pull/933)). Thank you to [`tcp-raw`](https://github.com/tcp-raw) for the report.
+* Add `CompressedEdwardsY::{decompress_rfc8032, decompress_nist_full}` for canonical point decoding and full public-key validation ([#931](https://github.com/dalek-cryptography/curve25519-dalek/pull/931))
+* Add `EdwardsPoint::vartime_triple_scalar_mul_basepoint`, computing `a1*A1 + a2*A2 + b*B` in roughly half the doublings of the naive approach when `a1` and `a2` are less than 2^128 ([#858](https://github.com/dalek-cryptography/curve25519-dalek/pull/858))
+* Add `HalfWidthScalar`, a `Scalar` that is known to be less than 2^128 ([#858](https://github.com/dalek-cryptography/curve25519-dalek/pull/858))
+* Perf: Square `FieldElement51` directly rather than through `pow2k(1)` ([#922](https://github.com/dalek-cryptography/curve25519-dalek/pull/922))
+* Add Lean verification of the `serial` backend ([#927](https://github.com/dalek-cryptography/curve25519-dalek/pull/927))
+
 ## 5.0.0 - 2026-07-06
 
 ### Breaking Changes
@@ -13,6 +22,7 @@ major series.
 * Update the MSRV from 1.60 to 1.85
 * Remove `group-bits` feature due to soundness issues with underlying trait ([#909](https://github.com/dalek-cryptography/curve25519-dalek/pull/909))
 * Re-export `rand_core` ([#908](https://github.com/dalek-cryptography/curve25519-dalek/pull/908))
+* Rename `unstable_avx512` backend to `avx512`, and no longer require nightly for it ([#913](https://github.com/dalek-cryptography/curve25519-dalek/pull/913))
 * Rename `Scalar::batch_invert` -> `Scalar::invert_batch` for consistency. Also make it no-alloc. ([#789](https://github.com/dalek-cryptography/curve25519-dalek/pull/789))
 * Remove deprecated functions `FieldElement::as_bytes()` and `EdwardsPoint::nonspec_map_to_curve()` ([#778](https://github.com/dalek-cryptography/curve25519-dalek/pull/778))
 * Upgrade `rand_core` dependency to v0.10.0
