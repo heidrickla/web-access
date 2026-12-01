@@ -1,5 +1,5 @@
 diff --git a/Cargo.lock b/Cargo.lock
-index 9cccb13..1b2581d 100644
+index 9cccb13..0737e2b 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
 @@ -193,15 +193,6 @@ version = "0.2.2"
@@ -18,7 +18,23 @@ index 9cccb13..1b2581d 100644
  [[package]]
  name = "anes"
  version = "0.1.6"
-@@ -526,6 +517,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
+@@ -377,15 +368,6 @@ dependencies = [
+  "syn 3.0.3",
+ ]
+ 
+-[[package]]
+-name = "atomic-polyfill"
+-version = "1.0.3"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "8cf2bce30dfe09ef0bfaef228b9d414faaf7e563035494d7fe092dba54b300f4"
+-dependencies = [
+- "critical-section",
+-]
+-
+ [[package]]
+ name = "atomic-waker"
+ version = "1.1.2"
+@@ -526,6 +508,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
  checksum = "d2f6c7dbe95a6ed67ad9f18e57daf93a2f034c524b99fd2b76d18fdfeb6660aa"
  dependencies = [
   "hybrid-array",
@@ -26,7 +42,7 @@ index 9cccb13..1b2581d 100644
  ]
  
  [[package]]
-@@ -687,28 +679,15 @@ checksum = "613afe47fcd5fac7ccf1db93babcb082c5994d996f20b8b159f2ad1658eb5724"
+@@ -687,28 +670,15 @@ checksum = "613afe47fcd5fac7ccf1db93babcb082c5994d996f20b8b159f2ad1658eb5724"
  
  [[package]]
  name = "chacha20"
@@ -57,7 +73,7 @@ index 9cccb13..1b2581d 100644
  [[package]]
  name = "ciborium"
  version = "0.2.2"
-@@ -1111,9 +1090,9 @@ checksum = "460fbee9c2c2f33933d720630a6a0bac33ba7053db5344fac858d4b8952d77d5"
+@@ -1111,9 +1081,9 @@ checksum = "460fbee9c2c2f33933d720630a6a0bac33ba7053db5344fac858d4b8952d77d5"
  
  [[package]]
  name = "crypto-bigint"
@@ -69,7 +85,7 @@ index 9cccb13..1b2581d 100644
  dependencies = [
   "cpubits",
   "ctutils",
-@@ -1219,9 +1198,9 @@ dependencies = [
+@@ -1219,9 +1189,9 @@ dependencies = [
  
  [[package]]
  name = "ctutils"
@@ -81,7 +97,7 @@ index 9cccb13..1b2581d 100644
  dependencies = [
   "cmov",
   "subtle",
-@@ -1235,9 +1214,9 @@ checksum = "f27ae1dd37df86211c42e150270f82743308803d90a6f6e6651cd730d5e1732f"
+@@ -1235,9 +1205,9 @@ checksum = "f27ae1dd37df86211c42e150270f82743308803d90a6f6e6651cd730d5e1732f"
  
  [[package]]
  name = "curve25519-dalek"
@@ -93,7 +109,7 @@ index 9cccb13..1b2581d 100644
  dependencies = [
   "cfg-if",
   "cpufeatures 0.3.0",
-@@ -1284,9 +1263,9 @@ dependencies = [
+@@ -1284,9 +1254,9 @@ dependencies = [
  
  [[package]]
  name = "der"
@@ -105,7 +121,7 @@ index 9cccb13..1b2581d 100644
  dependencies = [
   "const-oid 0.10.2",
   "der_derive",
-@@ -1395,6 +1374,7 @@ dependencies = [
+@@ -1395,6 +1365,7 @@ dependencies = [
   "const-oid 0.10.2",
   "crypto-common 0.2.2",
   "ctutils",
@@ -113,7 +129,7 @@ index 9cccb13..1b2581d 100644
  ]
  
  [[package]]
-@@ -1555,12 +1535,12 @@ version = "0.17.0-rc.22"
+@@ -1555,12 +1526,12 @@ version = "0.17.0-rc.22"
  source = "registry+https://github.com/rust-lang/crates.io-index"
  checksum = "b7c72d1455753a703ad4b90ed2a759f2bc4562024a303176439cf6e593b5ade4"
  dependencies = [
@@ -128,7 +144,7 @@ index 9cccb13..1b2581d 100644
   "zeroize",
  ]
  
-@@ -1791,9 +1771,9 @@ checksum = "aa9a19cbb55df58761df49b23516a86d432839add4af60fc256da840f66ed35b"
+@@ -1791,9 +1762,9 @@ checksum = "aa9a19cbb55df58761df49b23516a86d432839add4af60fc256da840f66ed35b"
  
  [[package]]
  name = "form_urlencoded"
@@ -140,7 +156,36 @@ index 9cccb13..1b2581d 100644
  dependencies = [
   "percent-encoding",
  ]
-@@ -2338,30 +2318,6 @@ dependencies = [
+@@ -2085,9 +2056,9 @@ dependencies = [
+ 
+ [[package]]
+ name = "hash32"
+-version = "0.2.1"
++version = "0.3.1"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "b0c35f58762feb77d74ebe43bdbc3210f09be9fe6742234d573bacc26ed92b67"
++checksum = "47d60b12902ba28e2730cd37e95b8c9223af2808df9e902d4df49588d1470606"
+ dependencies = [
+  "byteorder",
+ ]
+@@ -2100,14 +2071,11 @@ checksum = "ed5909b6e89a2db4456e54cd5f673791d7eca6732202bbf2a9cc504fe2f9b84a"
+ 
+ [[package]]
+ name = "heapless"
+-version = "0.7.17"
++version = "0.9.4"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "cdc6457c0eb62c71aac4bc17216026d8410337c4126773b9c5daba343f17964f"
++checksum = "411fdef4df93751117bd9ef8caa0e7f99c65dafec5bd84313eb8e2fdd75e32f2"
+ dependencies = [
+- "atomic-polyfill",
+  "hash32",
+- "rustc_version",
+- "spin",
+  "stable_deref_trait",
+ ]
+ 
+@@ -2338,30 +2306,6 @@ dependencies = [
   "windows-registry",
  ]
  
@@ -171,7 +216,7 @@ index 9cccb13..1b2581d 100644
  [[package]]
  name = "icu_collections"
  version = "2.2.0"
-@@ -3096,7 +3052,7 @@ dependencies = [
+@@ -3096,7 +3040,7 @@ dependencies = [
  name = "ironrdp-rdcleanpath"
  version = "0.2.2"
  dependencies = [
@@ -180,7 +225,7 @@ index 9cccb13..1b2581d 100644
  ]
  
  [[package]]
-@@ -3543,7 +3499,6 @@ version = "0.0.0"
+@@ -3543,7 +3487,6 @@ version = "0.0.0"
  dependencies = [
   "anyhow",
   "base64",
@@ -188,7 +233,19 @@ index 9cccb13..1b2581d 100644
   "futures-channel",
   "futures-util",
   "getrandom 0.2.17",
-@@ -4754,8 +4709,6 @@ checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
+@@ -3586,9 +3529,9 @@ checksum = "a6cb138bb79a146c1bd460005623e142ef0181e3d0219cb493e02f7d08a35695"
+ 
+ [[package]]
+ name = "iso7816"
+-version = "0.1.4"
++version = "0.2.3"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "cd3c7e91da489667bb054f9cd2f1c60cc2ac4478a899f403d11dbc62189215b0"
++checksum = "36d1fab0893df61cc78eb30f1be9f4c206cbfcaef043ce2dd8d8351020ce0bf7"
+ dependencies = [
+  "heapless",
+ ]
+@@ -4754,8 +4697,6 @@ checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
  [[package]]
  name = "picky"
  version = "7.0.0-rc.25"
@@ -197,7 +254,7 @@ index 9cccb13..1b2581d 100644
  dependencies = [
   "aes 0.9.1",
   "aes-gcm 0.11.0-rc.4",
-@@ -4782,7 +4735,7 @@ dependencies = [
+@@ -4782,7 +4723,7 @@ dependencies = [
   "picky-asn1",
   "picky-asn1-der",
   "picky-asn1-x509",
@@ -206,7 +263,7 @@ index 9cccb13..1b2581d 100644
   "primeorder",
   "rand 0.10.2",
   "rand_core 0.10.1",
-@@ -4920,12 +4873,12 @@ dependencies = [
+@@ -4920,12 +4861,12 @@ dependencies = [
  
  [[package]]
  name = "pkcs1"
@@ -223,7 +280,7 @@ index 9cccb13..1b2581d 100644
  ]
  
  [[package]]
-@@ -4944,8 +4897,8 @@ version = "0.11.0"
+@@ -4944,8 +4885,8 @@ version = "0.11.0"
  source = "registry+https://github.com/rust-lang/crates.io-index"
  checksum = "451913da69c775a56034ea8d9003d27ee8948e12443eae7c038ba100a4f21cb7"
  dependencies = [
@@ -234,7 +291,7 @@ index 9cccb13..1b2581d 100644
  ]
  
  [[package]]
-@@ -5588,19 +5541,22 @@ dependencies = [
+@@ -5588,19 +5529,22 @@ dependencies = [
  
  [[package]]
  name = "rsa"
@@ -261,7 +318,7 @@ index 9cccb13..1b2581d 100644
   "zeroize",
  ]
  
-@@ -5882,7 +5838,7 @@ checksum = "d56d437c2f19203ce5f7122e507831de96f3d2d4d3be5af44a0b0a09d8a80e4d"
+@@ -5882,7 +5826,7 @@ checksum = "d56d437c2f19203ce5f7122e507831de96f3d2d4d3be5af44a0b0a09d8a80e4d"
  dependencies = [
   "base16ct",
   "ctutils",
@@ -270,7 +327,23 @@ index 9cccb13..1b2581d 100644
   "hybrid-array",
   "subtle",
   "zeroize",
-@@ -6252,12 +6208,12 @@ dependencies = [
+@@ -6231,15 +6175,6 @@ dependencies = [
+  "x11rb",
+ ]
+ 
+-[[package]]
+-name = "spin"
+-version = "0.9.8"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "6980e8d7511241f8acf4aebddbb1ff938df5eebe98691418c4468d0b72a96a67"
+-dependencies = [
+- "lock_api",
+-]
+-
+ [[package]]
+ name = "spki"
+ version = "0.7.3"
+@@ -6252,12 +6187,12 @@ dependencies = [
  
  [[package]]
  name = "spki"
@@ -286,7 +359,7 @@ index 9cccb13..1b2581d 100644
  ]
  
  [[package]]
-@@ -6269,8 +6225,6 @@ checksum = "3a0219bd7d979d58245a4f41f695e1ac9f8befdffadd7f61f1bae9e39abc6620"
+@@ -6269,8 +6204,6 @@ checksum = "3a0219bd7d979d58245a4f41f695e1ac9f8befdffadd7f61f1bae9e39abc6620"
  [[package]]
  name = "sspi"
  version = "0.21.3"
@@ -295,7 +368,7 @@ index 9cccb13..1b2581d 100644
  dependencies = [
   "async-dnssd",
   "async-recursion",
-@@ -6301,7 +6255,7 @@ dependencies = [
+@@ -6301,7 +6234,7 @@ dependencies = [
   "picky-asn1-der",
   "picky-asn1-x509",
   "picky-krb",
@@ -304,7 +377,7 @@ index 9cccb13..1b2581d 100644
   "portpicker",
   "primeorder",
   "rand 0.10.2",
-@@ -6461,7 +6415,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
+@@ -6461,7 +6394,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
  checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
  dependencies = [
   "fastrand",
@@ -313,7 +386,7 @@ index 9cccb13..1b2581d 100644
   "once_cell",
   "rustix 1.1.4",
   "windows-sys 0.61.2",
-@@ -7000,9 +6954,9 @@ checksum = "8ecb6da28b8a351d773b68d5825ac39017e680750f980f3a1a85cd8dd28a47c1"
+@@ -7000,9 +6933,9 @@ checksum = "8ecb6da28b8a351d773b68d5825ac39017e680750f980f3a1a85cd8dd28a47c1"
  
  [[package]]
  name = "url"
@@ -325,7 +398,7 @@ index 9cccb13..1b2581d 100644
  dependencies = [
   "form_urlencoded",
   "idna",
-@@ -7759,8 +7713,6 @@ dependencies = [
+@@ -7759,8 +7692,6 @@ dependencies = [
  [[package]]
  name = "winscard"
  version = "0.3.3"
@@ -334,7 +407,7 @@ index 9cccb13..1b2581d 100644
  dependencies = [
   "bitflags 2.13.1",
   "crypto-bigint",
-@@ -7850,8 +7802,8 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
+@@ -7850,8 +7781,8 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
  checksum = "105ef4642d9cb137ef83d623d0e4bf08b8adf69e9918ca904a174adb6d3d038b"
  dependencies = [
   "const-oid 0.10.2",

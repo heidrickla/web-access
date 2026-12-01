@@ -7,6 +7,11 @@ targets = ["wasm32-unknown-unknown"]
 exclude-dev = true
 
 [advisories]
+# cargo-deny's default reports unsound and unmaintained crates only where a workspace member depends
+# on them directly; IronRDP is the workspace here, so a transitive crate the client builds (heapless
+# under iso7816 under winscard) would pass. The security watch reports them all, and so does this.
+unsound = "all"
+unmaintained = "all"
 
 [licenses]
 allow = [
