@@ -199,41 +199,57 @@ fn a_client_patch_carries_no_lock_of_its_own() {
     }
 }
 
-/// client-graph/Cargo.lock is the patched IronRDP workspace's lock that scripts/build-client.sh
-/// copies out, which the security watch reads as data. It must hold every package of the graph
-/// deny-client-graph.json keeps, or the watch would audit less than the client is built from.
+/// (name, version, source) of each package; a path package has no source.
+type LockedPackage = (String, String, Option<String>);
+
+/// client-graph/Cargo.lock is the client's built graph written as a Cargo.lock (tools/client-lock),
+/// which the security watch reads as data. It must hold exactly the packages of the graph
+/// deny-client-graph.json keeps: fewer and the watch audits less than the client is built from, more
+/// and it reports advisories in crates of IronRDP's workspace the client never builds.
 #[test]
-fn the_client_lock_holds_every_package_of_the_client_graph() {
+fn the_client_lock_holds_exactly_the_packages_of_the_client_graph() {
     let root = root();
     let lock: toml::Value = toml::from_str(&read(&root.join("client-graph/Cargo.lock"))).unwrap();
-    let locked: BTreeSet<(String, String)> = lock["package"]
+    let key = |name: &str, version: &str, source: Option<&str>| -> LockedPackage {
+        (
+            name.to_owned(),
+            version.to_owned(),
+            source.map(str::to_owned),
+        )
+    };
+    let locked: BTreeSet<LockedPackage> = lock["package"]
         .as_array()
         .unwrap()
         .iter()
         .map(|p| {
-            (
-                p["name"].as_str().unwrap().to_string(),
-                p["version"].as_str().unwrap().to_string(),
+            key(
+                p["name"].as_str().unwrap(),
+                p["version"].as_str().unwrap(),
+                p.get("source").and_then(toml::Value::as_str),
             )
         })
         .collect();
     let graph = client_graph(root);
-    let missing: Vec<String> = graph["packages"]
+    let built: BTreeSet<LockedPackage> = graph["packages"]
         .as_array()
         .unwrap()
         .iter()
         .map(|p| {
-            (
-                p["name"].as_str().unwrap().to_string(),
-                p["version"].as_str().unwrap().to_string(),
+            key(
+                p["name"].as_str().unwrap(),
+                p["version"].as_str().unwrap(),
+                p["source"].as_str(),
             )
         })
-        .filter(|key| !locked.contains(key))
-        .map(|(name, version)| format!("{name} {version}"))
         .collect();
+    let missing: Vec<_> = built.difference(&locked).collect();
+    let extra: Vec<_> = locked.difference(&built).collect();
     assert!(
-        missing.is_empty(),
-        "client-graph/Cargo.lock lacks packages of deny-client-graph.json; rerun \
-         scripts/build-client.sh: {missing:?}"
+        missing.is_empty() && extra.is_empty(),
+        "client-graph/Cargo.lock differs from deny-client-graph.json; rerun scripts/build-client.sh \
+         (or tools/client-lock on the patched IronRDP lock). Missing {}: {missing:?}; not in the \
+         graph {}: {extra:?}",
+        missing.len(),
+        extra.len()
     );
 }

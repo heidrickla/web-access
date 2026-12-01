@@ -2,7 +2,7 @@
 # Rebuilds the browser client (web/ironrdp_web.js, web/ironrdp_web_bg.wasm) from IronRDP at the
 # pinned commit with patches/ironrdp.patch applied (README.md), checks its wasm32 dependency graph
 # against deny-client.toml, keeps that graph as deny-client-graph.json with a digest of the inputs
-# it was resolved from, and writes its licence
+# it was resolved from and as client-graph/Cargo.lock for the security watch, and writes its licence
 # page (web/notices-client.html). Linux, with rustup, wasm-pack 0.13.1, cargo-deny 0.20.2 and
 # cargo-about 0.9.2 on the PATH. The build is
 # reproducible: the same inputs give the digests recorded in README.md, which a test checks against
@@ -37,10 +37,6 @@ for krate in $CLIENT_PATCHES; do
     cp -r "$repo/patches/$krate" "$work/ironrdp/patches/"
 done
 git -C "$work/ironrdp" apply "$repo/patches/ironrdp.patch"
-# The patched workspace's lock, kept as data: the security watch reads it (osv-scanner) to audit the
-# client's crates, picky, sspi and winscard included, between rebuilds. tests/patched_crates.rs checks
-# it holds every package of deny-client-graph.json.
-cp "$work/ironrdp/Cargo.lock" "$repo/client-graph/Cargo.lock"
 cd "$work/ironrdp/crates/ironrdp-web"
 
 rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --target wasm32-unknown-unknown
@@ -53,6 +49,11 @@ cargo metadata --locked --format-version 1 --filter-platform wasm32-unknown-unkn
     | sed -e "s|$work/ironrdp|/ironrdp|g" -e "s|${CARGO_HOME:-$HOME/.cargo}|/cargo|g" \
         -e "1s|^{|{\"deny_patched_inputs\":\"$inputs\",|" > "$repo/deny-client-graph.json"
 (cd "$repo" && cargo run -q --offline --locked -p deny-patched -- --metadata deny-client-graph.json --foreign-workspace --config deny-client.toml)
+# The same graph as a Cargo.lock, with each package's checksum from the patched workspace's lock:
+# the security watch reads it as data (osv-scanner) to audit the client's crates, picky, sspi and
+# winscard included, between rebuilds, and none of IronRDP's crates the client does not build.
+# tests/patched_crates.rs checks it holds exactly the packages of deny-client-graph.json.
+(cd "$repo" && cargo run -q --offline --locked -p client-lock -- deny-client-graph.json "$work/ironrdp/Cargo.lock" > client-graph/Cargo.lock)
 wasm-pack build --target web --release -- --locked
 
 cp pkg/ironrdp_web.js pkg/ironrdp_web_bg.wasm pkg/ironrdp_web.d.ts "$repo/web/"
