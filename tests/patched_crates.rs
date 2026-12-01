@@ -202,7 +202,7 @@ fn a_client_patch_carries_no_lock_of_its_own() {
 /// (name, version, source) of each package; a path package has no source.
 type LockedPackage = (String, String, Option<String>);
 
-/// client-graph/Cargo.lock is the client's built graph written as a Cargo.lock (tools/client-lock),
+/// client-graph/Cargo.lock is the client's built graph written as a Cargo.lock (tools/client-graph),
 /// which the security watch reads as data. It must hold exactly the packages of the graph
 /// deny-client-graph.json keeps: fewer and the watch audits less than the client is built from, more
 /// and it reports advisories in crates of IronRDP's workspace the client never builds.
@@ -247,9 +247,62 @@ fn the_client_lock_holds_exactly_the_packages_of_the_client_graph() {
     assert!(
         missing.is_empty() && extra.is_empty(),
         "client-graph/Cargo.lock differs from deny-client-graph.json; rerun scripts/build-client.sh \
-         (or tools/client-lock on the patched IronRDP lock). Missing {}: {missing:?}; not in the \
+         (--graph-only writes the graph and the lock without a build). Missing {}: {missing:?}; not in the \
          graph {}: {extra:?}",
         missing.len(),
         extra.len()
+    );
+}
+
+/// deny-client-graph.json is the graph the client is built from, rooted at ironrdp-web: every package
+/// in it is reached from the root over normal and build edges. IronRDP's whole workspace (its other
+/// members, their dev-dependencies) is not the client, and an advisory there is not one in it.
+#[test]
+fn the_client_graph_is_what_ironrdp_web_builds() {
+    let graph = client_graph(root());
+    let root_id = graph["resolve"]["root"]
+        .as_str()
+        .expect("deny-client-graph.json has no resolve root");
+    let nodes: std::collections::HashMap<&str, &serde_json::Value> = graph["resolve"]["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| (n["id"].as_str().unwrap(), n))
+        .collect();
+    assert!(
+        root_id.contains("/crates/ironrdp-web#"),
+        "the graph's root is {root_id}, not ironrdp-web"
+    );
+    let mut reached = BTreeSet::from([root_id]);
+    let mut queue = vec![root_id];
+    while let Some(id) = queue.pop() {
+        for dep in nodes[id]["deps"].as_array().unwrap() {
+            let kinds = dep["dep_kinds"].as_array().unwrap();
+            assert!(
+                kinds
+                    .iter()
+                    .all(|k| k["kind"].is_null() || k["kind"].as_str() == Some("build")),
+                "{id} has a dev edge to {}",
+                dep["pkg"]
+            );
+            let to = dep["pkg"].as_str().unwrap();
+            if reached.insert(to) {
+                queue.push(to);
+            }
+        }
+    }
+    let unreached: Vec<&str> = graph["packages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["id"].as_str().unwrap())
+        .filter(|id| !reached.contains(id))
+        .collect();
+    assert!(
+        unreached.is_empty(),
+        "deny-client-graph.json holds {} packages ironrdp-web does not build, among them {:?}; \
+         rerun scripts/build-client.sh --graph-only",
+        unreached.len(),
+        &unreached[..unreached.len().min(5)]
     );
 }

@@ -98,7 +98,7 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Securit
 # tools/deny-patched runs the advisory check with the patched crates as their crates.io releases.
 # patches/ holds patched dependencies and tests/client-rsa is built inside an IronRDP clone: neither is a member.
 [workspace]
-members = ["tools/deny-patched", "tools/client-lock"]
+members = ["tools/deny-patched", "tools/client-graph"]
 exclude = ["patches", "tests/client-rsa"]
 
 [profile.release]
