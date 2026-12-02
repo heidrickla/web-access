@@ -1,8 +1,11 @@
-use picky_krb::constants::key_usages::{ACCEPTOR_SEAL, INITIATOR_SEAL};
+use picky_krb::constants::key_usages::{ACCEPTOR_SEAL, INITIATOR_SEAL, INITIATOR_SIGN};
 use picky_krb::crypto::CipherSuite;
+use picky_krb::crypto::aes::{AesSize, checksum_sha_aes};
+use picky_krb::gss_api::MicToken;
 
-use crate::kerberos::{EncryptionParams, KerberosConfig, KerberosState, test_data};
-use crate::{EncryptionFlags, Kerberos, SecurityBufferFlags, SecurityBufferRef, Sspi};
+use crate::kerberos::config::KdcResolution;
+use crate::kerberos::{EncryptionParams, KerberosConfig, KerberosState, test_data, utils};
+use crate::{EncryptionFlags, ErrorKind, Kerberos, SecurityBufferFlags, SecurityBufferRef, Sspi, SspiEx};
 
 #[test]
 fn stream_buffer_decryption() {
@@ -55,7 +58,7 @@ fn secbuffer_readonly_with_checksum() {
     let mut kerberos_server = Kerberos {
         state: KerberosState::Final,
         config: KerberosConfig {
-            kdc_url: None,
+            kdc_resolution: KdcResolution::KdcUrl(None),
             client_computer_name: "hostname".into(),
         },
         auth_identity: None,
@@ -69,12 +72,16 @@ fn secbuffer_readonly_with_checksum() {
         },
         seq_number: 681238048,
         realm: None,
-        kdc_url: None,
         channel_bindings: None,
         #[cfg(feature = "scard")]
         dh_parameters: None,
         krb5_user_to_user: false,
         server: Some(Box::new(test_data::fake_server_properties())),
+        remote_seq_number: 0,
+        clock_offset: time::Duration::ZERO,
+        iakerb_cookie: None,
+        iakerb_gss_transcript: Vec::new(),
+        remote_guard: None,
     };
 
     // RPC header
@@ -235,7 +242,7 @@ fn integrity_only_wrap_decryption() {
     let mut kerberos_client = Kerberos {
         state: KerberosState::Final,
         config: KerberosConfig {
-            kdc_url: None,
+            kdc_resolution: KdcResolution::KdcUrl(None),
             client_computer_name: "hostname".into(),
         },
         auth_identity: None,
@@ -249,12 +256,16 @@ fn integrity_only_wrap_decryption() {
         },
         seq_number: 0,
         realm: None,
-        kdc_url: None,
         channel_bindings: None,
         #[cfg(feature = "scard")]
         dh_parameters: None,
         krb5_user_to_user: false,
         server: None,
+        remote_seq_number: 0,
+        clock_offset: time::Duration::ZERO,
+        iakerb_cookie: None,
+        iakerb_gss_transcript: Vec::new(),
+        remote_guard: None,
     };
 
     let mut buffer = token_bytes;
@@ -266,4 +277,89 @@ fn integrity_only_wrap_decryption() {
     kerberos_client.decrypt_message(&mut message).unwrap();
 
     assert_eq!(message[1].data(), plaintext);
+}
+
+fn assert_mic_uses_aes_size(encryption_type: CipherSuite, aes_size: AesSize, key: &[u8]) {
+    let data = b"SPNEGO mechTypes";
+    let mut client = test_data::fake_client();
+    client.encryption_params.encryption_type = Some(encryption_type.clone());
+    client.encryption_params.sub_session_key = Some(key.to_vec().into());
+
+    let token = client
+        .generate_mic_token(data, crate::private::Sealed)
+        .expect("MIC generation should use the negotiated AES key size");
+    let mic_token = MicToken::decode(token.as_slice()).unwrap();
+
+    let mut checksum_input = data.to_vec();
+    checksum_input.extend_from_slice(&mic_token.header());
+    let expected_checksum = checksum_sha_aes(key, INITIATOR_SIGN, &checksum_input, &aes_size).unwrap();
+    assert_eq!(mic_token.checksum, expected_checksum);
+
+    let mut server = test_data::fake_server();
+    server.encryption_params.encryption_type = Some(encryption_type);
+    server.encryption_params.sub_session_key = Some(key.to_vec().into());
+    server.remote_seq_number = client.seq_number;
+    server
+        .verify_mic_token(&token, data, crate::private::Sealed)
+        .expect("MIC verification should use the negotiated AES key size");
+}
+
+#[test]
+fn aes128_mic_uses_aes128_checksum() {
+    let key = [
+        0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff,
+    ];
+
+    assert_mic_uses_aes_size(CipherSuite::Aes128CtsHmacSha196, AesSize::Aes128, &key);
+}
+
+#[test]
+fn aes256_mic_preserves_aes256_checksum() {
+    let key = [
+        0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x10, 0x21,
+        0x32, 0x43, 0x54, 0x65, 0x76, 0x87, 0x98, 0xa9, 0xba, 0xcb, 0xdc, 0xed, 0xfe, 0x0f,
+    ];
+
+    assert_mic_uses_aes_size(CipherSuite::Aes256CtsHmacSha196, AesSize::Aes256, &key);
+}
+
+#[test]
+fn aes128_subkey_mic_uses_subkey_size_with_aes256_ticket_enctype() {
+    let key = [
+        0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff,
+    ];
+
+    assert_mic_uses_aes_size(CipherSuite::Aes256CtsHmacSha196, AesSize::Aes128, &key);
+}
+
+#[test]
+fn initiator_accepts_mic_token_with_invalid_seq_number() {
+    let mut client = test_data::fake_client();
+    client.remote_seq_number = 10;
+
+    let data = b"SPNEGO mechTypes";
+    let sub_session_key = client.encryption_params.sub_session_key.clone().unwrap();
+    let mic_token = utils::generate_mic_token(false, 0, data.to_vec(), &sub_session_key, &AesSize::Aes256).unwrap();
+
+    client
+        .verify_mic_token(&mic_token, data, crate::private::Sealed)
+        .expect("MIC verification should succeed with seq number 0");
+}
+
+#[test]
+fn acceptor_rejects_mic_token_with_invalid_seq_number() {
+    let mut server = test_data::fake_server();
+    server.remote_seq_number = 10;
+
+    let data = b"SPNEGO mechTypes";
+    let sub_session_key = server.encryption_params.sub_session_key.clone().unwrap();
+    let mic_token = utils::generate_mic_token(true, 0, data.to_vec(), &sub_session_key, &AesSize::Aes256).unwrap();
+
+    assert_eq!(
+        server
+            .verify_mic_token(&mic_token, data, crate::private::Sealed)
+            .unwrap_err()
+            .error_type,
+        ErrorKind::InvalidToken
+    );
 }

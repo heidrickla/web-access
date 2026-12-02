@@ -15,8 +15,10 @@ use std::process::ExitCode;
 
 use serde_json::Value;
 
-/// (name, version) of a package, which is how cargo tree names it.
-type Name = (String, String);
+/// (name, version, from a path) of a package. cargo tree names a package by name and version and
+/// adds the directory of a path package, so a workspace member and a crates.io release of the same
+/// name and version (ironrdp-error 0.2.1 at IronRDP 90d07834) are told apart by the third field.
+type Name = (String, String, bool);
 
 /// What `cargo tree` reached from the client: each package with the union of the features it is
 /// built with (a package built for the host and for wasm32 can have two sets), and each edge.
@@ -26,8 +28,9 @@ struct Tree {
     edges: BTreeSet<(Name, Name)>,
 }
 
-/// Reads `cargo tree --prefix depth -f '{p}|{f}'`: a depth, `name vversion` and annotations, `|`,
-/// comma-separated features, and ` (*)` on a package whose dependencies were listed above.
+/// Reads `cargo tree --prefix depth -f '{p}|{f}'`: a depth, `name vversion` and annotations (a path
+/// package's directory among them), `|`, comma-separated features, and ` (*)` on a package whose
+/// dependencies were listed above.
 fn parse_tree(text: &str) -> Result<Tree, String> {
     let mut tree = Tree::default();
     let mut path: Vec<Name> = Vec::new();
@@ -46,7 +49,8 @@ fn parse_tree(text: &str) -> Result<Tree, String> {
         else {
             return Err(format!("a tree line names no package: {line}"));
         };
-        let key = (name.to_owned(), version.to_owned());
+        let from_path = words.any(|w| w.starts_with("(/"));
+        let key = (name.to_owned(), version.to_owned(), from_path);
         if depth > path.len() {
             return Err(format!("the tree skips a level at {line}"));
         }
@@ -94,7 +98,11 @@ fn built_graph(mut metadata: Value, tree: &Tree) -> Result<Value, String> {
         .as_array()
         .ok_or("the metadata has no packages array")?
     {
-        let name = (text(p, "name")?.to_owned(), text(p, "version")?.to_owned());
+        let name = (
+            text(p, "name")?.to_owned(),
+            text(p, "version")?.to_owned(),
+            p["source"].is_null(),
+        );
         let id = text(p, "id")?.to_owned();
         if ids.insert(name.clone(), id.clone()).is_some() && tree.features.contains_key(&name) {
             return Err(format!(
@@ -286,6 +294,11 @@ mod tests {
         json!({"id": id(name), "name": name, "version": "1.0.0", "source": CRATES_IO})
     }
 
+    /// A workspace member: a path package, which has no source.
+    fn member(name: &str) -> Value {
+        json!({"id": id(name), "name": name, "version": "1.0.0", "source": null})
+    }
+
     fn dep(to: &str, kinds: &[Option<&str>]) -> Value {
         let kinds: Vec<Value> = kinds
             .iter()
@@ -303,7 +316,8 @@ mod tests {
     /// dependency, `built` uses `native` behind a feature another member turned on, and `other`
     /// is a member the client does not use.
     fn workspace() -> Value {
-        let packages = ["app", "built", "native", "tester", "other"].map(package);
+        let mut packages = ["app", "built", "native", "tester", "other"].map(package);
+        packages[0] = member("app");
         json!({
             "packages": packages,
             "workspace_members": [id("app"), id("other")],
@@ -355,21 +369,49 @@ mod tests {
     #[test]
     fn a_package_built_twice_has_the_union_of_its_features() {
         let tree =
-            parse_tree("0app v1.0.0|\n1built v1.0.0|std\n1built v1.0.0|alloc (*)\n").unwrap();
-        let features = &tree.features[&("built".to_owned(), "1.0.0".to_owned())];
+            parse_tree("0app v1.0.0 (/w/app)|\n1built v1.0.0|std\n1built v1.0.0|alloc (*)\n")
+                .unwrap();
+        let features = &tree.features[&("built".to_owned(), "1.0.0".to_owned(), false)];
         assert_eq!(features.iter().collect::<Vec<_>>(), ["alloc", "std"]);
     }
 
     #[test]
+    fn a_member_and_a_release_of_the_same_name_and_version_are_told_apart() {
+        let mut metadata = workspace();
+        let release = format!("{CRATES_IO}#app@1.0.0-release");
+        metadata["packages"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"id": release, "name": "app", "version": "1.0.0", "source": CRATES_IO}));
+        let graph = built_graph(metadata, &parse_tree(TREE).unwrap()).unwrap();
+        assert_eq!(names(&graph, "packages"), ["app", "built"]);
+        assert!(
+            graph["packages"][0]["source"].is_null(),
+            "the member is kept"
+        );
+    }
+
+    #[test]
+    fn two_releases_of_the_same_name_and_version_are_refused() {
+        let mut metadata = workspace();
+        let twin = "git+https://example.org/built#built@1.0.0";
+        metadata["packages"].as_array_mut().unwrap().push(
+            json!({"id": twin, "name": "built", "version": "1.0.0", "source": "git+https://example.org/built"}),
+        );
+        let err = built_graph(metadata, &parse_tree(TREE).unwrap()).unwrap_err();
+        assert!(err.contains("two packages built 1.0.0"), "{err}");
+    }
+
+    #[test]
     fn a_tree_package_the_metadata_lacks_is_refused() {
-        let tree = parse_tree("0app v1.0.0|\n1built v1.0.1|\n").unwrap();
+        let tree = parse_tree("0app v1.0.0 (/w/app)|\n1built v1.0.1|\n").unwrap();
         let err = built_graph(workspace(), &tree).unwrap_err();
         assert!(err.contains("built 1.0.1"), "{err}");
     }
 
     #[test]
     fn a_tree_edge_the_metadata_lacks_is_refused() {
-        let tree = parse_tree("0app v1.0.0|\n1native v1.0.0|\n").unwrap();
+        let tree = parse_tree("0app v1.0.0 (/w/app)|\n1native v1.0.0|\n").unwrap();
         let err = built_graph(workspace(), &tree).unwrap_err();
         assert!(err.contains("app 1.0.0 -> native 1.0.0"), "{err}");
     }
@@ -380,7 +422,6 @@ version = 4
 [[package]]
 name = "app"
 version = "1.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
 
 [[package]]
 name = "built"

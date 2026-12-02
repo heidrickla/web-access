@@ -15,7 +15,7 @@ case "${1:-}" in
     "") ;;
     *) echo "usage: build-client.sh [--graph-only]" >&2; exit 2 ;;
 esac
-IRONRDP_COMMIT=9b151c4c2e47c6014e1e8e55909d4180aa8bdb99
+IRONRDP_COMMIT=90d07834c674981cb35b50ad3e8634cf978825cb
 # The crates of patches/ the client is built with, in place of IronRDP's crates.io releases.
 CLIENT_PATCHES="picky sspi winscard"
 export RUSTUP_TOOLCHAIN=1.98.1

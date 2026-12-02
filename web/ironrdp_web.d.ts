@@ -98,13 +98,24 @@ export enum IronErrorKind {
  * Detailed error information for RDCleanPath errors.
  *
  * When an RDCleanPath error occurs, this structure provides granular details
- * about the underlying cause, including HTTP status codes, Windows Socket errors,
- * and TLS alert codes.
+ * about the underlying cause, including the RDCleanPath error code, HTTP status codes,
+ * Windows Socket errors, and TLS alert codes.
  */
 export class RDCleanPathDetails {
     private constructor();
     free(): void;
     [Symbol.dispose](): void;
+    /**
+     * RDCleanPath error code sent by the proxy.
+     *
+     * Common values:
+     * - 1: General error
+     * - 100: Credential expired
+     * - 103: Target unreachable
+     *
+     * Codes 16384 to 32767 are implementation-specific: their meaning depends on the proxy.
+     */
+    readonly errorCode: number | undefined;
     /**
      * HTTP status code if the error originated from an HTTP response.
      *
@@ -190,9 +201,10 @@ export class SessionBuilder {
     remoteClipboardChangedCallback(callback: Function): SessionBuilder;
     renderCanvas(canvas: HTMLCanvasElement): SessionBuilder;
     serverDomain(server_domain: string): SessionBuilder;
-    setCursorStyleCallback(callback: Function): SessionBuilder;
     setCursorStyleCallbackContext(context: any): SessionBuilder;
+    setCursorStyleCallback(callback: Function): SessionBuilder;
     username(username: string): SessionBuilder;
+    webSocketProtocols(protocols: Array<any>): SessionBuilder;
 }
 
 export class SessionTerminationInfo {
@@ -210,12 +222,20 @@ export interface InitOutput {
     readonly memory: WebAssembly.Memory;
     readonly __wbg_clipboarddata_free: (a: number, b: number) => void;
     readonly __wbg_clipboarditem_free: (a: number, b: number) => void;
+    readonly __wbg_desktopsize_free: (a: number, b: number) => void;
     readonly __wbg_deviceevent_free: (a: number, b: number) => void;
+    readonly __wbg_extension_free: (a: number, b: number) => void;
+    readonly __wbg_get_desktopsize_height: (a: number) => number;
+    readonly __wbg_get_desktopsize_width: (a: number) => number;
     readonly __wbg_inputtransaction_free: (a: number, b: number) => void;
     readonly __wbg_ironerror_free: (a: number, b: number) => void;
+    readonly __wbg_rdcleanpathdetails_free: (a: number, b: number) => void;
+    readonly __wbg_rdpfile_free: (a: number, b: number) => void;
     readonly __wbg_session_free: (a: number, b: number) => void;
     readonly __wbg_sessionbuilder_free: (a: number, b: number) => void;
     readonly __wbg_sessionterminationinfo_free: (a: number, b: number) => void;
+    readonly __wbg_set_desktopsize_height: (a: number, b: number) => void;
+    readonly __wbg_set_desktopsize_width: (a: number, b: number) => void;
     readonly clipboarddata_addBinary: (a: number, b: number, c: number, d: number, e: number) => void;
     readonly clipboarddata_addText: (a: number, b: number, c: number, d: number, e: number) => void;
     readonly clipboarddata_create: () => number;
@@ -223,6 +243,7 @@ export interface InitOutput {
     readonly clipboarddata_items: (a: number) => [number, number];
     readonly clipboarditem_mimeType: (a: number) => [number, number];
     readonly clipboarditem_value: (a: number) => any;
+    readonly desktopsize_create: (a: number, b: number) => number;
     readonly deviceevent_keyPressed: (a: number) => number;
     readonly deviceevent_keyReleased: (a: number) => number;
     readonly deviceevent_mouseButtonPressed: (a: number) => number;
@@ -231,11 +252,23 @@ export interface InitOutput {
     readonly deviceevent_unicodePressed: (a: number) => number;
     readonly deviceevent_unicodeReleased: (a: number) => number;
     readonly deviceevent_wheelRotations: (a: number, b: number, c: number) => number;
+    readonly extension_create: (a: number, b: number, c: any) => number;
     readonly inputtransaction_addEvent: (a: number, b: number) => void;
     readonly inputtransaction_create: () => number;
     readonly ironerror_backtrace: (a: number) => [number, number];
     readonly ironerror_kind: (a: number) => number;
     readonly ironerror_rdcleanpathDetails: (a: number) => number;
+    readonly rdcleanpathdetails_errorCode: (a: number) => number;
+    readonly rdcleanpathdetails_httpStatusCode: (a: number) => number;
+    readonly rdcleanpathdetails_tlsAlertCode: (a: number) => number;
+    readonly rdcleanpathdetails_wsaErrorCode: (a: number) => number;
+    readonly rdpfile_create: () => number;
+    readonly rdpfile_getInt: (a: number, b: number, c: number) => number;
+    readonly rdpfile_getStr: (a: number, b: number, c: number) => [number, number];
+    readonly rdpfile_insertInt: (a: number, b: number, c: number, d: number) => void;
+    readonly rdpfile_insertStr: (a: number, b: number, c: number, d: number, e: number) => void;
+    readonly rdpfile_parse: (a: number, b: number, c: number) => void;
+    readonly rdpfile_write: (a: number) => [number, number];
     readonly session_applyInputs: (a: number, b: number) => [number, number];
     readonly session_desktopSize: (a: number) => number;
     readonly session_invokeExtension: (a: number, b: number) => [number, number, number];
@@ -262,35 +295,16 @@ export interface InitOutput {
     readonly sessionbuilder_setCursorStyleCallback: (a: number, b: any) => number;
     readonly sessionbuilder_setCursorStyleCallbackContext: (a: number, b: any) => number;
     readonly sessionbuilder_username: (a: number, b: number, c: number) => number;
+    readonly sessionbuilder_webSocketProtocols: (a: number, b: any) => number;
     readonly sessionterminationinfo_reason: (a: number) => [number, number];
     readonly setup: (a: number, b: number) => void;
-    readonly __wbg_rdpfile_free: (a: number, b: number) => void;
-    readonly rdpfile_create: () => number;
-    readonly rdpfile_getInt: (a: number, b: number, c: number) => number;
-    readonly rdpfile_getStr: (a: number, b: number, c: number) => [number, number];
-    readonly rdpfile_insertInt: (a: number, b: number, c: number, d: number) => void;
-    readonly rdpfile_insertStr: (a: number, b: number, c: number, d: number, e: number) => void;
-    readonly rdpfile_parse: (a: number, b: number, c: number) => void;
-    readonly rdpfile_write: (a: number) => [number, number];
-    readonly __wbg_desktopsize_free: (a: number, b: number) => void;
-    readonly __wbg_extension_free: (a: number, b: number) => void;
-    readonly __wbg_get_desktopsize_height: (a: number) => number;
-    readonly __wbg_get_desktopsize_width: (a: number) => number;
-    readonly __wbg_rdcleanpathdetails_free: (a: number, b: number) => void;
-    readonly __wbg_set_desktopsize_height: (a: number, b: number) => void;
-    readonly __wbg_set_desktopsize_width: (a: number, b: number) => void;
-    readonly desktopsize_create: (a: number, b: number) => number;
-    readonly extension_create: (a: number, b: number, c: any) => number;
-    readonly rdcleanpathdetails_httpStatusCode: (a: number) => number;
-    readonly rdcleanpathdetails_tlsAlertCode: (a: number) => number;
-    readonly rdcleanpathdetails_wsaErrorCode: (a: number) => number;
-    readonly wasm_bindgen_85738b101f1a918f___convert__closures_____invoke___wasm_bindgen_85738b101f1a918f___JsValue__core_ed718c3d60ebd546___result__Result_____wasm_bindgen_85738b101f1a918f___JsError___true_: (a: number, b: number, c: any) => [number, number];
-    readonly wasm_bindgen_85738b101f1a918f___convert__closures_____invoke___js_sys_8c3a5bacce8015a8___Function_fn_wasm_bindgen_85738b101f1a918f___JsValue_____wasm_bindgen_85738b101f1a918f___sys__Undefined___js_sys_8c3a5bacce8015a8___Function_fn_wasm_bindgen_85738b101f1a918f___JsValue_____wasm_bindgen_85738b101f1a918f___sys__Undefined_______true_: (a: number, b: number, c: any, d: any) => void;
-    readonly wasm_bindgen_85738b101f1a918f___convert__closures_____invoke___web_sys_2a71b2aa607f669f___features__gen_CloseEvent__CloseEvent______true_: (a: number, b: number, c: any) => void;
-    readonly wasm_bindgen_85738b101f1a918f___convert__closures_____invoke___web_sys_2a71b2aa607f669f___features__gen_CloseEvent__CloseEvent______true__2: (a: number, b: number, c: any) => void;
-    readonly wasm_bindgen_85738b101f1a918f___convert__closures_____invoke___web_sys_2a71b2aa607f669f___features__gen_CloseEvent__CloseEvent______true__3: (a: number, b: number, c: any) => void;
-    readonly wasm_bindgen_85738b101f1a918f___convert__closures_____invoke_______true_: (a: number, b: number) => void;
-    readonly wasm_bindgen_85738b101f1a918f___convert__closures_____invoke_______true__1_: (a: number, b: number) => void;
+    readonly wasm_bindgen_93cb1a437d623850___convert__closures_____invoke___js_sys_56db61ef644dc745___Function_fn_wasm_bindgen_93cb1a437d623850___JsValue_____wasm_bindgen_93cb1a437d623850___sys__Undefined___js_sys_56db61ef644dc745___Function_fn_wasm_bindgen_93cb1a437d623850___JsValue_____wasm_bindgen_93cb1a437d623850___sys__Undefined_______true_: (a: number, b: number, c: any, d: any) => void;
+    readonly wasm_bindgen_93cb1a437d623850___convert__closures_____invoke___wasm_bindgen_93cb1a437d623850___JsValue__core_ed718c3d60ebd546___result__Result_____wasm_bindgen_93cb1a437d623850___JsError___true_: (a: number, b: number, c: any) => [number, number];
+    readonly wasm_bindgen_93cb1a437d623850___convert__closures_____invoke___web_sys_da26a0cc57de8f45___features__gen_CloseEvent__CloseEvent______true_: (a: number, b: number, c: any) => void;
+    readonly wasm_bindgen_93cb1a437d623850___convert__closures_____invoke___web_sys_da26a0cc57de8f45___features__gen_CloseEvent__CloseEvent______true__69: (a: number, b: number, c: any) => void;
+    readonly wasm_bindgen_93cb1a437d623850___convert__closures_____invoke___web_sys_da26a0cc57de8f45___features__gen_CloseEvent__CloseEvent______true__70: (a: number, b: number, c: any) => void;
+    readonly wasm_bindgen_93cb1a437d623850___convert__closures_____invoke_______true_: (a: number, b: number) => void;
+    readonly wasm_bindgen_93cb1a437d623850___convert__closures_____invoke_______true__1_: (a: number, b: number) => void;
     readonly __wbindgen_malloc: (a: number, b: number) => number;
     readonly __wbindgen_realloc: (a: number, b: number, c: number, d: number) => number;
     readonly __wbindgen_exn_store: (a: number) => void;

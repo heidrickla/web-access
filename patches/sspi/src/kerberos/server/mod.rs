@@ -24,7 +24,7 @@ use self::generators::generate_ap_rep;
 use crate::builders::FilledAcceptSecurityContext;
 use crate::generator::YieldPointLocal;
 use crate::kerberos::DEFAULT_ENCRYPTION_TYPE;
-use crate::kerberos::client::extractors::extract_seq_number_from_ap_rep;
+use crate::kerberos::client::extractors::{decrypt_ap_rep, extract_seq_number_from_ap_rep};
 use crate::kerberos::flags::ApOptions;
 use crate::kerberos::messages::{decode_krb_message, generate_krb_message};
 use crate::kerberos::server::as_exchange::request_tgt;
@@ -34,6 +34,13 @@ use crate::{
     AcceptSecurityContextResult, BufferType, CredentialsBuffers, Error, ErrorKind, Kerberos, KerberosState, Result,
     Secret, SecurityBuffer, SecurityStatus, ServerRequestFlags, ServerResponseFlags, SspiImpl, Username,
 };
+
+#[derive(Debug, Copy, Clone, PartialEq)]
+pub enum KerberosServerState {
+    TgtExchange,
+    Preauthentication,
+    ApExchange,
+}
 
 /// Additional properties that are needed only for server-side Kerberos.
 #[derive(Debug, Clone)]
@@ -148,13 +155,29 @@ pub async fn accept_security_context(
     yield_point: &mut YieldPointLocal,
     builder: FilledAcceptSecurityContext<'_, <Kerberos as SspiImpl>::CredentialsHandle>,
 ) -> Result<AcceptSecurityContextResult> {
+    let mut state = match &server.state {
+        KerberosState::Server(state) => *state,
+        KerberosState::Failed => {
+            return Err(Error::new(
+                ErrorKind::InvalidHandle,
+                "Kerberos server is in failed state",
+            ));
+        }
+        wrong_state @ (KerberosState::Client(_) | KerberosState::Final) => {
+            return Err(Error::new(
+                ErrorKind::OutOfSequence,
+                format!("got wrong Kerberos state: {:?}", wrong_state),
+            ));
+        }
+    };
+
     let input = builder
         .input
         .as_ref()
         .ok_or_else(|| Error::new(ErrorKind::InvalidToken, "input buffers must be specified"))?;
     let input_token = SecurityBuffer::find_buffer(input, BufferType::Token)?;
 
-    if server.state == KerberosState::TgtExchange {
+    if state == KerberosServerState::TgtExchange {
         if let Ok(tgt_req) = if builder.context_requirements.contains(ServerRequestFlags::USE_DCE_STYLE) {
             picky_asn1_der::from_bytes::<TgtReq>(&input_token.buffer).map_err(Error::from)
         } else {
@@ -199,7 +222,7 @@ pub async fn accept_security_context(
             let output_token = SecurityBuffer::find_buffer_mut(builder.output, BufferType::Token)?;
             output_token.buffer = encoded_tgt_rep;
 
-            server.state = KerberosState::Preauthentication;
+            server.state = KerberosState::Server(KerberosServerState::Preauthentication);
 
             return Ok(AcceptSecurityContextResult {
                 status: SecurityStatus::ContinueNeeded,
@@ -214,7 +237,7 @@ pub async fn accept_security_context(
             // The client may send ApReq instead of TgtReq in the first message.
             // It means that the client wants to perform regular Kerberos without U2U.
             // In that case, we just move Kerberos state to the next one and process further.
-            server.state = KerberosState::Preauthentication;
+            state = KerberosServerState::Preauthentication;
         } else {
             return Err(Error::new(
                 ErrorKind::InvalidToken,
@@ -224,8 +247,8 @@ pub async fn accept_security_context(
     }
 
     let status =
-        match server.state {
-            KerberosState::Preauthentication => {
+        match state {
+            KerberosServerState::Preauthentication => {
                 let ap_req = if builder.context_requirements.contains(ServerRequestFlags::USE_DCE_STYLE) {
                     picky_asn1_der::from_bytes::<ApReq>(&input_token.buffer)?
                 } else {
@@ -304,6 +327,10 @@ pub async fn accept_security_context(
                     buf[4 - slice.len()..].copy_from_slice(slice);
                     u32::from_be_bytes(buf)
                 });
+
+                if let Some(seq) = authenticator_seq_number {
+                    server.remote_seq_number = seq;
+                }
 
                 // [3.2.3.  Receipt of KRB_AP_REQ Message](https://www.rfc-editor.org/rfc/rfc4120#section-3.2.3)
                 // The name and realm of the client from the ticket are compared against the same fields in the authenticator.
@@ -445,7 +472,7 @@ pub async fn accept_security_context(
                     let (status, encoded_ap_rep) =
                         if builder.context_requirements.contains(ServerRequestFlags::USE_DCE_STYLE) {
                             let encoded_ap_rep = picky_asn1_der::to_vec(&ap_rep)?;
-                            server.state = KerberosState::ApExchange;
+                            server.state = KerberosState::Server(KerberosServerState::ApExchange);
 
                             (SecurityStatus::ContinueNeeded, encoded_ap_rep)
                         } else {
@@ -494,7 +521,7 @@ pub async fn accept_security_context(
 
                 status
             }
-            KerberosState::ApExchange => {
+            KerberosServerState::ApExchange => {
                 if !builder.context_requirements.contains(ServerRequestFlags::USE_DCE_STYLE) {
                     return Err(Error::new(
                         ErrorKind::OutOfSequence,
@@ -509,13 +536,8 @@ pub async fn accept_security_context(
                     .session_key
                     .as_ref()
                     .ok_or_else(|| Error::new(ErrorKind::InternalError, "session key is not set"))?;
-                let seq_number = extract_seq_number_from_ap_rep(&ap_rep, session_key, &server.encryption_params)?;
-                let seq_number = u32::from_be_bytes(seq_number.try_into().map_err(|err| {
-                    Error::new(
-                        ErrorKind::InvalidToken,
-                        format!("invalid ApRep sequence number: {:?}", err),
-                    )
-                })?);
+                let ap_rep_enc_part = decrypt_ap_rep(&ap_rep, session_key, &server.encryption_params)?;
+                let seq_number = extract_seq_number_from_ap_rep(&ap_rep_enc_part)?;
 
                 let expected_seq_number = server.seq_number + 1;
                 if seq_number != expected_seq_number {
@@ -531,12 +553,7 @@ pub async fn accept_security_context(
 
                 SecurityStatus::Ok
             }
-            KerberosState::Final | KerberosState::TgtExchange => {
-                return Err(Error::new(
-                    ErrorKind::OutOfSequence,
-                    format!("got wrong Kerberos state: {:?}", server.state),
-                ));
-            }
+            KerberosServerState::TgtExchange => unreachable!("TgtExchange state is handled above"),
         };
 
     Ok(AcceptSecurityContextResult {

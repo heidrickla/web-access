@@ -13,7 +13,7 @@
 edition = "2024"
 rust-version = "1.85"
 name = "picky"
-version = "7.0.0-rc.25"
+version = "7.0.0-rc.27"
 authors = [
     "Benoît CORTIER <bcortier@devolutions.net>",
     "Jonathan Trepanier <jtrepanier@devolutions.net>",
@@ -135,7 +135,7 @@ version = "0.9"
 optional = true
 
 [dependencies.aes-gcm]
-version = "=0.11.0-rc.4"
+version = "0.11"
 optional = true
 
 [dependencies.aes-kw]
@@ -147,7 +147,7 @@ version = "=0.6.0-rc.8"
 optional = true
 
 [dependencies.base64]
-version = "0.22"
+version = "0.23"
 
 [dependencies.bcrypt-pbkdf]
 version = "0.11"
@@ -186,9 +186,6 @@ version = "0.2"
 version = "0.10"
 optional = true
 
-[dependencies.curve25519-dalek]
-version = "5.1"
-
 [dependencies.des]
 version = "0.9"
 optional = true
@@ -196,11 +193,8 @@ optional = true
 [dependencies.digest]
 version = "0.11"
 
-[dependencies.ecdsa]
-version = "=0.17.0-rc.22"
-
 [dependencies.ed25519-dalek]
-version = "=3.0.0-rc.1"
+version = "3"
 features = [
     "hazmat",
     "rand_core",
@@ -230,15 +224,15 @@ features = ["oid"]
 package = "md-5"
 
 [dependencies.p256]
-version = "=0.14.0-rc.14"
+version = "0.14"
 features = ["ecdh"]
 
 [dependencies.p384]
-version = "=0.14.0-rc.14"
+version = "0.14"
 features = ["ecdh"]
 
 [dependencies.p521]
-version = "=0.14.0-rc.14"
+version = "0.14"
 features = ["ecdh"]
 
 [dependencies.pbkdf2]
@@ -262,9 +256,6 @@ features = [
 [dependencies.pkcs1]
 version = "=0.8.0"
 
-[dependencies.primeorder]
-version = "=0.14.0-rc.14"
-
 [dependencies.rand]
 version = "0.10"
 
@@ -287,15 +278,6 @@ features = [
     "std",
     "pkcs1v15",
 ]
-
-[dependencies.rustcrypto-ff]
-version = "=0.14.0-rc.1"
-
-[dependencies.rustcrypto-ff_derive]
-version = "=0.14.0-rc.0"
-
-[dependencies.rustcrypto-group]
-version = "=0.14.0-rc.1"
 
 [dependencies.serde]
 version = "1"
@@ -325,7 +307,7 @@ version = "0.3"
 optional = true
 
 [dependencies.x25519-dalek]
-version = "=3.0.0-rc.1"
+version = "3"
 features = ["static_secrets"]
 
 [dependencies.zeroize]

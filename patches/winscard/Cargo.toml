@@ -12,7 +12,7 @@
 [package]
 edition = "2024"
 name = "winscard"
-version = "0.3.3"
+version = "0.4.1"
 authors = ["Devolutions Inc. <infos@devolutions.net>"]
 build = false
 autolib = false
@@ -39,7 +39,7 @@ name = "winscard"
 path = "src/lib.rs"
 
 [dependencies.base64]
-version = "0.22"
+version = "0.23"
 optional = true
 
 [dependencies.bitflags]
@@ -61,14 +61,14 @@ version = "0.2"
 version = "0.4"
 
 [dependencies.num-derive]
-version = "0.4"
+version = "0.5"
 
 [dependencies.num-traits]
 version = "0.2"
 default-features = false
 
 [dependencies.picky]
-version = "=7.0.0-rc.25"
+version = "=7.0.0-rc.27"
 features = ["x509"]
 default-features = false
 
@@ -103,7 +103,6 @@ default-features = false
 
 [dependencies.uuid]
 version = "1.23"
-features = ["v4"]
 default-features = false
 
 [dependencies.widestring]
@@ -126,6 +125,7 @@ features = ["rust_backend"]
 default-features = false
 
 [lints.clippy]
+as_conversions = "warn"
 as_pointer_underscore = "warn"
 as_ptr_cast_mut = "warn"
 as_underscore = "warn"

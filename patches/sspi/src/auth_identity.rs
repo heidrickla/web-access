@@ -174,8 +174,14 @@ impl Username {
     }
 
     /// Builds a down-level logon name from an account name and a NetBIOS domain name
+    ///
+    /// The account name may contain `@`: once the down-level format is established, the account
+    /// name is opaque. Windows itself accepts `MicrosoftAccount\user@example.com`, where the
+    /// entire e-mail address *is* the account name (a Microsoft account, not an AD UPN), and
+    /// rejecting the `@` here left such accounts with no representable form at all (#718).
     pub fn new_down_level_logon_name(account_name: &str, netbios_domain_name: &str) -> Result<Self, UsernameError> {
-        if account_name.contains(['\\', '@']) {
+        // NOTE: account names may contain `@` (Microsoft accounts, AD names with an embedded `@`)
+        if account_name.contains('\\') || (netbios_domain_name.is_empty() && account_name.contains('@')) {
             return Err(UsernameError::MixedFormat);
         }
 
@@ -200,14 +206,26 @@ impl Username {
         })
     }
 
+    pub(crate) fn new_qualified_down_level_logon_name(account_name: &str, netbios_domain_name: &str) -> Self {
+        Self {
+            value: format!("{netbios_domain_name}\\{account_name}"),
+            format: UserNameFormat::DownLevelLogonName,
+            sep_idx: Some(netbios_domain_name.len()),
+        }
+    }
+
     /// Attempts to guess the right name format for the account name/domain combo
     ///
     /// If no netbios domain name is provided, or if it is an empty string, the username will
-    /// be parsed as either a user principal name or a down-level logon name.
+    /// be parsed as either a user principal name or a down-level logon name. The same applies when
+    /// the netbios domain name is the local machine qualifier (`.`) and the account name is already
+    /// qualified, as in `AzureAD\user@example.com` (#766).
     ///
     /// It falls back to a down-level logon name when the format can’t be guessed.
     pub fn new(account_name: &str, netbios_domain_name: Option<&str>) -> Result<Self, UsernameError> {
         match netbios_domain_name {
+            // NOTE: `.` is the local machine qualifier in front of an already-qualified account name.
+            Some(".") if account_name.contains('\\') => Self::parse(account_name),
             Some(netbios_domain_name) if !netbios_domain_name.is_empty() => {
                 Self::new_down_level_logon_name(account_name, netbios_domain_name)
             }
@@ -219,7 +237,21 @@ impl Username {
     ///
     /// If there is no `\` or `@` separator, the value is considered to be a down-level logon name with
     /// an empty NetBIOS domain.
+    ///
+    /// A value containing both separators is a down-level logon name: the `\` takes precedence and
+    /// everything after it is the account name, so `MicrosoftAccount\user@example.com` parses as
+    /// NetBIOS domain `MicrosoftAccount` with account name `user@example.com` — matching how
+    /// Windows itself reads that qualification.
+    ///
+    /// A local machine qualifier (`.\`) in front of an already-qualified name is dropped, so
+    /// `.\AzureAD\user@example.com` parses the same as `AzureAD\user@example.com` (#766). A `.\`
+    /// in front of an unqualified account name is kept as its NetBIOS domain.
     pub fn parse(value: &str) -> Result<Self, UsernameError> {
+        let value = match value.strip_prefix(".\\") {
+            Some(qualified_name) if qualified_name.contains('\\') => qualified_name,
+            _ => value,
+        };
+
         match (value.split_once('\\'), value.rsplit_once('@')) {
             (None, None) => Ok(Self {
                 value: value.to_owned(),
@@ -714,6 +746,15 @@ impl CredentialsBuffers {
             _ => None,
         }
     }
+
+    pub fn extract_password(&self) -> Secret<String> {
+        Secret::new(match self {
+            CredentialsBuffers::AuthIdentity(auth_identity) => auth_identity.password.as_ref().as_ref().to_string(),
+            #[cfg(feature = "scard")]
+            CredentialsBuffers::SmartCard(smart_card) => smart_card.pin.as_ref().as_ref().to_string(),
+            CredentialsBuffers::Keytab(_keytab) => String::new(),
+        })
+    }
 }
 
 /// Generic enum that encapsulates credentials for any type of authentication
@@ -788,7 +829,11 @@ mod tests {
             let res = Username::parse(&value);
             prop_assume!(res.is_ok());
             let initial_username = res.unwrap();
-            assert_eq!(initial_username.inner(), value);
+
+            // A local machine qualifier in front of a qualified name is dropped (#766).
+            assert!(
+                initial_username.inner() == value || value.strip_prefix(".\\") == Some(initial_username.inner())
+            );
 
             // The "domain-ish" component, whatever its format-specific meaning is.
             let domain = match initial_username.parts() {
@@ -809,8 +854,9 @@ mod tests {
                 );
             }
 
-            // A down-level user name can't contain a @ in the account name
-            if !initial_username.account_name().contains('@') {
+            // With no NetBIOS domain, `Username::new` falls back to `parse`, which reads an `@` as
+            // a UPN separator — only that combination can't reconstruct as a down-level logon name.
+            if domain.is_some() || !initial_username.account_name().contains('@') {
                 let netbios_name = Username::new(initial_username.account_name(), domain).expect("NetBIOS");
                 assert_eq!(netbios_name.format(), UserNameFormat::DownLevelLogonName);
                 assert_eq!(netbios_name.account_name(), initial_username.account_name());
@@ -850,7 +896,9 @@ mod tests {
 
     #[test]
     fn down_level_logon_name_round_trip() {
-        proptest!(|(account_name in "[a-zA-Z0-9.]{1,3}", domain_name in "[A-Z0-9.]{1,3}")| {
+        // The account-name alphabet includes `@`: `DOMAIN\user@example.com` is a valid down-level
+        // logon name (the whole e-mail address is the account name — a Microsoft account, #718).
+        proptest!(|(account_name in "[a-zA-Z0-9@.]{1,3}", domain_name in "[A-Z0-9.]{1,3}")| {
             let username = Username::new_down_level_logon_name(&account_name, &domain_name).expect("down-level logon name");
 
             assert_eq!(username.account_name(), account_name);
@@ -886,6 +934,90 @@ mod tests {
 
             check_round_trip_property(&username);
         })
+    }
+
+    #[test]
+    fn down_level_logon_name_with_at_requires_a_domain() {
+        // Pins the fix in 2e05ed1 (Copilot's review finding, confirmed by @TheBestTvarynka):
+        // with no NetBIOS domain there is no `\` in the serialized string, so an `@`-bearing
+        // account name came back from an `AuthIdentityBuffers` round trip as a UPN, breaking the
+        // format-preservation invariant. The qualifier is what makes such a name representable.
+        assert_eq!(
+            Username::new_down_level_logon_name("frank@example.com", ""),
+            Err(UsernameError::MixedFormat),
+        );
+
+        // Qualified, the same account name is representable and survives the round trip.
+        let qualified =
+            Username::new_down_level_logon_name("frank@example.com", "MicrosoftAccount").expect("qualified");
+        assert_eq!(qualified.account_name(), "frank@example.com");
+        check_round_trip_property(&qualified);
+    }
+
+    /// #718: a Microsoft account's account name is the entire e-mail address. Every qualified way
+    /// of writing one must parse with the address intact, and the unqualified form keeps its
+    /// (AD-correct) UPN reading.
+    #[test]
+    fn microsoft_account_forms_are_representable() {
+        // `MicrosoftAccount\me@example.com` — the qualification Microsoft documents for users.
+        let qualified = Username::parse("MicrosoftAccount\\me@example.com").expect("qualified form");
+        assert_eq!(qualified.format(), UserNameFormat::DownLevelLogonName);
+        assert_eq!(qualified.account_name(), "me@example.com");
+        assert_eq!(
+            qualified.parts(),
+            UsernameParts::DownLevelLogonName(DownLevelLogonNameParts {
+                account_name: "me@example.com",
+                netbios_domain: Some("MicrosoftAccount"),
+            })
+        );
+        check_round_trip_property(&qualified);
+
+        // The same identity supplied as separate username + domain fields.
+        let split = Username::new("me@example.com", Some("MicrosoftAccount")).expect("split form");
+        assert_eq!(split, qualified);
+
+        // The unqualified e-mail alone still parses as a UPN: it is indistinguishable from an
+        // AD user principal name, and guessing "Microsoft account" would break AD logons.
+        let bare = Username::parse("me@example.com").expect("bare form");
+        assert_eq!(bare.format(), UserNameFormat::UserPrincipalName);
+        assert_eq!(bare.account_name(), "me");
+    }
+
+    /// #766: mstsc may prefix an already-qualified name with the local machine qualifier, as in
+    /// `.\AzureAD\user@example.com`. The `.\` is dropped, and the name is read as the qualified
+    /// name it precedes.
+    #[test]
+    fn local_qualifier_before_a_qualified_name_is_dropped() {
+        let expected = Username::parse("AzureAD\\user@example.com").expect("qualified form");
+
+        let local_qualified = Username::parse(".\\AzureAD\\user@example.com").expect("local-qualified form");
+        assert_eq!(local_qualified, expected);
+        assert_eq!(
+            local_qualified.parts(),
+            UsernameParts::DownLevelLogonName(DownLevelLogonNameParts {
+                account_name: "user@example.com",
+                netbios_domain: Some("AzureAD"),
+            })
+        );
+        check_round_trip_property(&local_qualified);
+
+        // The same identity supplied as separate username + domain fields.
+        let split = Username::new("AzureAD\\user@example.com", Some(".")).expect("split form");
+        assert_eq!(split, expected);
+
+        let buffers = AuthIdentityBuffers::from_utf8("AzureAD\\user@example.com", ".", "");
+        let identity = AuthIdentity::try_from(&buffers).expect("buffers form");
+        assert_eq!(identity.username, expected);
+
+        // A local account name keeps its `.` NetBIOS domain.
+        let local_account = Username::parse(".\\user").expect("local account");
+        assert_eq!(
+            local_account.parts(),
+            UsernameParts::DownLevelLogonName(DownLevelLogonNameParts {
+                account_name: "user",
+                netbios_domain: Some("."),
+            })
+        );
     }
 
     #[test]

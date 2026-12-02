@@ -305,7 +305,7 @@ Ubuntu's GNOME desktop ships an RDP server, GNOME Remote Desktop. Nothing is ins
 | 24.04 | 46 | Desktop Sharing, and Remote Login: login screen, own session |
 | 26.04 | 50 | as 24.04 |
 
-- GNOME Remote Desktop requires the graphics pipeline (EGFX) from GNOME 44; GNOME 47 removed the older path (gnome-remote-desktop MR !274). The client side is EGFX in `ironrdp-web`, the browser counterpart of IronRDP #1462. GNOME uses RemoteFX Progressive for a client without H.264.
+- GNOME Remote Desktop requires the graphics pipeline (EGFX) from GNOME 44; GNOME 47 removed the older path (gnome-remote-desktop MR !274). The client side is EGFX in `ironrdp-web` (IronRDP #2394, from IronRDP a8da54ba): every session offers the graphics pipeline with the capability sets that leave H.264 out, and decodes what comes back in the wasm. GNOME uses RemoteFX Progressive for a client without H.264, which the client decodes. Windows servers take the same pipeline. H.264 through WebCodecs (IronRDP #2551, the `gfx_h264` extension) is not turned on.
 - Remote Login takes two credentials: one shared RDP credential per machine (`grdctl --system rdp set-credentials`), then the user's own login at the GNOME login screen. The shared one is a per-connection credential, the case the proxy-side store is for.
 - xrdp is the alternative: an installed package, but a listening service rather than an agent. It logs in real Linux accounts through PAM, so pass-through holds. It needs an X11 desktop, which GNOME no longer provides from Ubuntu 26.04, so there it pairs with one such as Xfce.
 

@@ -64,7 +64,12 @@ pub mod network_client;
 pub mod ntlm;
 mod pk_init;
 pub mod pku2u;
+pub mod rcg;
 pub mod utf16string;
+
+/// Compatibility re-export; prefer [`rcg`].
+#[doc(no_inline)]
+pub use crate::rcg as remote_guard;
 
 mod auth_identity;
 mod ber;
@@ -117,15 +122,15 @@ use self::builders::{
     ChangePassword, FilledAcceptSecurityContext, FilledAcquireCredentialsHandle, FilledInitializeSecurityContext,
 };
 pub use self::kdc::{detect_kdc_host, detect_kdc_url};
-pub use self::kerberos::config::{KerberosConfig, KerberosServerConfig};
+pub use self::kerberos::config::{KdcResolution, KerberosConfig, KerberosServerConfig};
 pub use self::kerberos::{KERBEROS_VERSION, Kerberos, KerberosState};
 #[cfg(feature = "__test-data")]
 pub use self::negotiate::client::FALLBACK_ERROR_KINDS;
 pub use self::negotiate::{Negotiate, NegotiateConfig, NegotiatedProtocol};
 pub use self::ntlm::Ntlm;
 pub use self::ntlm::hash::{NTLM_HASH_PREFIX, NtlmHash, NtlmHashError};
-pub use self::pku2u::{Pku2u, Pku2uConfig, Pku2uState};
-pub use self::secret::Secret;
+pub use self::pku2u::{Pku2u, Pku2uConfig, Pku2uCredential, Pku2uPrivateKey, Pku2uState};
+pub use self::secret::{Secret, SecretPrivateKey};
 use crate::builders::{
     EmptyAcceptSecurityContext, EmptyAcquireCredentialsHandle, EmptyInitializeSecurityContext,
     InitializeSecurityContext,
@@ -2188,6 +2193,15 @@ pub enum ErrorKind {
     ApplicationProtocolMismatch = 0x8009_0367,
 }
 
+impl From<ErrorKind> for u32 {
+    fn from(value: ErrorKind) -> u32 {
+        #[expect(clippy::as_conversions, reason = "enum repr cast in From impl")]
+        {
+            value as u32
+        }
+    }
+}
+
 /// Holds the `ErrorKind` and the description of the SSPI-related error.
 #[derive(Debug, Clone)]
 pub struct Error {
@@ -2356,6 +2370,7 @@ impl From<GssApiMessageError> for Error {
         match err {
             GssApiMessageError::IoError(err) => Self::from(err),
             GssApiMessageError::InvalidId(_, _) => Self::new(ErrorKind::InvalidToken, err.to_string()),
+            GssApiMessageError::InvalidMechanismOid(_, _) => Self::new(ErrorKind::InvalidToken, err.to_string()),
             GssApiMessageError::InvalidMicFiller(_) => Self::new(ErrorKind::InvalidToken, err.to_string()),
             GssApiMessageError::InvalidWrapFiller(_) => Self::new(ErrorKind::InvalidToken, err.to_string()),
             GssApiMessageError::Asn1Error(_) => Self::new(ErrorKind::InvalidToken, err.to_string()),

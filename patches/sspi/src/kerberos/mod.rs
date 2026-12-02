@@ -7,9 +7,8 @@ mod pa_datas;
 pub mod server;
 #[cfg(test)]
 mod tests;
-mod utils;
+pub(crate) mod utils;
 
-use std::fmt::Debug;
 use std::sync::LazyLock;
 
 use picky_asn1::restricted_string::IA5String;
@@ -18,13 +17,14 @@ use picky_krb::crypto::aes::{AesSize, checksum_sha_aes};
 use picky_krb::crypto::{CipherSuite, DecryptWithoutChecksum, EncryptWithoutChecksum};
 use picky_krb::data_types::KerberosStringAsn1;
 use picky_krb::gss_api::WrapToken;
-use picky_krb::messages::KdcProxyMessage;
+use picky_krb::messages::{IAKerbCookie, KdcProxyMessage};
 use rand::rngs::{StdRng, SysRng};
 use rand_core::{Rng as _, SeedableRng as _};
+use time::{Duration, OffsetDateTime};
 use url::Url;
 
 pub use self::client::initialize_security_context;
-use self::config::KerberosConfig;
+use self::config::{KdcResolution, KerberosConfig};
 pub use self::encryption_params::EncryptionParams;
 pub use self::server::{ServerProperties, accept_security_context};
 use super::channel_bindings::ChannelBindings;
@@ -33,15 +33,20 @@ use crate::generator::{
     GeneratorAcceptSecurityContext, GeneratorChangePassword, GeneratorInitSecurityContext, NetworkRequest,
     YieldPointLocal,
 };
+use crate::kerberos::client::KerberosClientState;
+use crate::kerberos::server::KerberosServerState;
 use crate::network_client::NetworkProtocol;
 #[cfg(feature = "scard")]
 use crate::pk_init::DhParameters;
+/// Compatibility re-export; prefer the package-neutral [`crate::rcg`] module.
+#[doc(no_inline)]
+pub use crate::rcg as remote_guard;
 use crate::utils::{extract_encrypted_data, get_encryption_key, save_decrypted_data};
 use crate::{
     AcceptSecurityContextResult, AcquireCredentialsHandleResult, AuthIdentity, BufferType, ContextNames, ContextSizes,
     CredentialUse, Credentials, CredentialsBuffers, DecryptionFlags, Error, ErrorKind, PACKAGE_ID_NONE,
     PackageCapabilities, PackageInfo, Result, SecurityBuffer, SecurityBufferFlags, SecurityBufferRef,
-    SecurityPackageType, SecurityStatus, SessionKeys, Sspi, SspiEx, SspiImpl, detect_kdc_url,
+    SecurityPackageType, SecurityStatus, SessionKeys, Sspi, SspiEx, SspiImpl, detect_kdc_url, rcg,
 };
 
 pub const PKG_NAME: &str = "Kerberos";
@@ -57,12 +62,12 @@ pub const DEFAULT_ENCRYPTION_TYPE: CipherSuite = CipherSuite::Aes256CtsHmacSha19
 /// The RRC field is 12 if no encryption is requested or 28 if encryption is requested
 pub const RRC: u16 = 28;
 // wrap token header len
-pub const MAX_SIGNATURE: usize = 16;
+pub const MAX_SIGNATURE: u8 = 16;
 /// Required `TOKEN` buffer length during data encryption (`encrypt_message` method call).
 ///
 /// **Note**: Actual security trailer len is `SECURITY_TRAILER` + `EC`. The `EC` field is negotiated
 // during the authentication process.
-pub const SECURITY_TRAILER: usize = 60;
+pub const SECURITY_TRAILER: u8 = 60;
 
 /// [3.4.5.4.1 Kerberos Binding of GSS_WrapEx()](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-kile/e94b3acd-8415-4d0d-9786-749d0c39d550)
 ///
@@ -77,12 +82,13 @@ pub static PACKAGE_INFO: LazyLock<PackageInfo> = LazyLock::new(|| PackageInfo {
     comment: String::from("Kerberos Security Package"),
 });
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Default, Clone, PartialEq)]
 pub enum KerberosState {
-    TgtExchange,
-    Preauthentication,
-    ApExchange,
+    Client(Box<KerberosClientState>),
+    Server(KerberosServerState),
     Final,
+    #[default]
+    Failed,
 }
 
 #[derive(Debug, Clone)]
@@ -93,57 +99,81 @@ pub struct Kerberos {
     pub(crate) encryption_params: EncryptionParams,
     pub(crate) seq_number: u32,
     pub(crate) realm: Option<String>,
-    pub(crate) kdc_url: Option<Url>,
     pub(crate) channel_bindings: Option<ChannelBindings>,
     #[cfg(feature = "scard")]
     pub(crate) dh_parameters: Option<DhParameters>,
     pub(crate) krb5_user_to_user: bool,
     pub(crate) server: Option<Box<ServerProperties>>,
+    pub(crate) remote_seq_number: u32,
+    /// KDC time minus local time, learned from a clock-skew error during AS pre-authentication.
+    pub(crate) clock_offset: Duration,
+    /// Opaque data, if sent by the server, must be copied verbatim into the next [`IAKerbProxyMessage`](picky_krb::gss_api::IAKerbProxyMessage).
+    pub(crate) iakerb_cookie: IAKerbCookie,
+    /// Transcript of the `IAKerb` `GSS-API` tokens exchanged between the client and the server.
+    pub(crate) iakerb_gss_transcript: Vec<u8>,
+    /// Remote Credential Guard state. `None` unless Remote Credential Guard was explicitly enabled.
+    pub(crate) remote_guard: Option<Box<rcg::RemoteGuardState>>,
 }
 
 impl Kerberos {
     pub fn new_client_from_config(config: KerberosConfig) -> Result<Self> {
-        let kdc_url = config.kdc_url.clone();
         let mut rand = StdRng::try_from_rng(&mut SysRng)?;
 
         Ok(Self {
-            state: KerberosState::TgtExchange,
+            state: KerberosState::Client(Box::default()),
             config,
             auth_identity: None,
             encryption_params: EncryptionParams::default_for_client(),
             seq_number: rand.next_u32(),
             realm: None,
-            kdc_url,
             channel_bindings: None,
             #[cfg(feature = "scard")]
             dh_parameters: None,
             krb5_user_to_user: false,
             server: None,
+            remote_seq_number: 0,
+            clock_offset: Duration::ZERO,
+            iakerb_cookie: None,
+            iakerb_gss_transcript: Vec::new(),
+            remote_guard: None,
         })
     }
 
     pub fn new_server_from_config(config: KerberosConfig, server_properties: ServerProperties) -> Result<Self> {
-        let kdc_url = config.kdc_url.clone();
         let mut rand = StdRng::try_from_rng(&mut SysRng)?;
 
         Ok(Self {
-            state: KerberosState::TgtExchange,
+            state: KerberosState::Server(KerberosServerState::TgtExchange),
             config,
             auth_identity: None,
             encryption_params: EncryptionParams::default_for_server(),
             seq_number: rand.next_u32(),
             realm: None,
-            kdc_url,
             channel_bindings: None,
             #[cfg(feature = "scard")]
             dh_parameters: None,
             krb5_user_to_user: false,
             server: Some(Box::new(server_properties)),
+            remote_seq_number: 0,
+            clock_offset: Duration::ZERO,
+            iakerb_cookie: None,
+            iakerb_gss_transcript: Vec::new(),
+            remote_guard: None,
         })
     }
 
     pub fn is_client(&self) -> bool {
         self.server.is_none()
+    }
+
+    pub fn is_iakerb(&self) -> bool {
+        matches!(self.config.kdc_resolution, KdcResolution::IAKerb)
+    }
+
+    pub(crate) fn current_kdc_time(&self) -> Result<OffsetDateTime> {
+        OffsetDateTime::now_utc()
+            .checked_add(self.clock_offset)
+            .ok_or_else(|| Error::new(ErrorKind::TimeSkew, "KDC clock offset is out of range"))
     }
 
     pub fn config(&self) -> &KerberosConfig {
@@ -157,12 +187,17 @@ impl Kerberos {
 
     #[instrument(level = "debug", ret, skip(self))]
     pub fn get_kdc(&self) -> Option<(String, Url)> {
-        let realm = self.realm.to_owned()?;
-        if let Some(kdc_url) = &self.kdc_url {
-            Some((realm, kdc_url.to_owned()))
-        } else {
-            let kdc_url = detect_kdc_url(&realm)?;
-            Some((realm, kdc_url))
+        match &self.config.kdc_resolution {
+            KdcResolution::IAKerb => None,
+            KdcResolution::KdcUrl(kdc_url) => {
+                let realm = self.realm.to_owned()?;
+                if let Some(kdc_url) = kdc_url {
+                    Some((realm, kdc_url.to_owned()))
+                } else {
+                    let kdc_url = detect_kdc_url(&realm)?;
+                    Some((realm, kdc_url))
+                }
+            }
         }
     }
 
@@ -180,9 +215,17 @@ impl Kerberos {
     /// [`detect_kdc_url`], so that `SSPI_KDC_URL_<REALM>` environment overrides (and the system
     /// krb5.conf / DNS SRV records) are honored for the referral hop. This lets a single auth
     /// chase a referral into a child/trusted realm without changing the pinned home-realm KDC.
-    async fn send_for_realm(&self, yield_point: &mut YieldPointLocal, realm: &str, data: &[u8]) -> Result<Vec<u8>> {
+    pub(crate) async fn send_for_realm(
+        &self,
+        yield_point: &mut YieldPointLocal,
+        realm: &str,
+        data: &[u8],
+    ) -> Result<Vec<u8>> {
         let kdc_url = if self.realm.as_deref() == Some(realm) {
-            self.kdc_url.clone().or_else(|| detect_kdc_url(realm))
+            match &self.config.kdc_resolution {
+                KdcResolution::KdcUrl(kdc_url) => kdc_url.clone().or_else(|| detect_kdc_url(realm)),
+                KdcResolution::IAKerb => None,
+            }
         } else {
             detect_kdc_url(realm)
         }
@@ -219,7 +262,8 @@ impl Kerberos {
                 yield_point.suspend(request).await
             }
             NetworkProtocol::Udp => {
-                if data.len() < 4 {
+                // First 4 bytes are message length and it’s not included when using UDP
+                let Some(data) = data.get(4..) else {
                     return Err(Error::new(
                         ErrorKind::InternalError,
                         format!(
@@ -227,13 +271,12 @@ impl Kerberos {
                             data.len()
                         ),
                     ));
-                }
+                };
 
-                // First 4 bytes are message length and it’s not included when using UDP
                 let request = NetworkRequest {
                     protocol,
                     url: kdc_url,
-                    data: data[4..].to_vec(),
+                    data: data.to_vec(),
                 };
                 yield_point.suspend(request).await
             }
@@ -280,6 +323,10 @@ impl Sspi for Kerberos {
             ));
         }
 
+        if let Some(remote_guard) = self.remote_guard.as_deref_mut() {
+            return remote_guard.encrypt_message(message);
+        }
+
         trace!(encryption_params = ?self.encryption_params);
 
         // checks if the Token buffer present
@@ -301,7 +348,7 @@ impl Sspi for Kerberos {
 
         let key_usage = self.encryption_params.sspi_encrypt_key_usage;
 
-        let mut wrap_token = WrapToken::with_seq_number(seq_number as u64);
+        let mut wrap_token = WrapToken::with_seq_number(seq_number.into());
         if self.server.is_some() {
             // [Flags Field](https://datatracker.ietf.org/doc/html/rfc4121#section-4.2.2):
             //
@@ -368,7 +415,8 @@ impl Sspi for Kerberos {
         let security_trailer_len = self.query_context_sizes()?.security_trailer.try_into()?;
 
         let (token, data) = if raw_wrap_token.len() < security_trailer_len {
-            (raw_wrap_token.as_slice(), &[] as &[u8])
+            let empty_data: &[u8] = &[];
+            (raw_wrap_token.as_slice(), empty_data)
         } else {
             raw_wrap_token.split_at(security_trailer_len)
         };
@@ -393,6 +441,10 @@ impl Sspi for Kerberos {
                 ErrorKind::OutOfSequence,
                 format!("Kerberos context is not established: current state: {:?}", self.state),
             ));
+        }
+
+        if let Some(remote_guard) = self.remote_guard.as_deref_mut() {
+            return remote_guard.decrypt_message(message);
         }
 
         trace!(encryption_params = ?self.encryption_params);
@@ -516,11 +568,17 @@ impl Sspi for Kerberos {
             ));
         }
 
+        let security_trailer = if self.remote_guard.is_some() {
+            u32::from(SECURITY_TRAILER)
+        } else {
+            u32::from(SECURITY_TRAILER) + u32::from(self.encryption_params.ec)
+        };
+
         Ok(ContextSizes {
             max_token: PACKAGE_INFO.max_token_len,
-            max_signature: MAX_SIGNATURE as u32,
+            max_signature: MAX_SIGNATURE.into(),
             block: 0,
-            security_trailer: SECURITY_TRAILER as u32 + u32::from(self.encryption_params.ec),
+            security_trailer,
         })
     }
 
@@ -569,6 +627,13 @@ impl Sspi for Kerberos {
 
     #[instrument(level = "debug", fields(state = ?self.state), skip(self))]
     fn query_context_session_key(&self) -> Result<SessionKeys> {
+        if self.remote_guard.is_some() {
+            return Err(Error::new(
+                ErrorKind::UnsupportedFunction,
+                "the session key of a remote credential guard context cannot be exported",
+            ));
+        }
+
         Ok(SessionKeys {
             session_key: get_encryption_key(&self.encryption_params)?.clone(),
         })
@@ -723,7 +788,7 @@ impl<'a> Kerberos {
     }
 
     pub(crate) async fn accept_security_context_impl(
-        &'a mut self,
+        &mut self,
         yield_point: &mut YieldPointLocal,
         builder: crate::builders::FilledAcceptSecurityContext<'a, <Self as SspiImpl>::CredentialsHandle>,
     ) -> Result<AcceptSecurityContextResult> {
@@ -752,10 +817,37 @@ impl SspiEx for Kerberos {
     }
 
     fn verify_mic_token(&mut self, token: &[u8], data: &[u8], _: crate::private::Sealed) -> Result<()> {
-        utils::validate_mic_token(self.is_client(), token, &self.encryption_params, data)
+        if let Some(remote_guard) = self.remote_guard.as_deref_mut() {
+            return remote_guard.verify_mic(token, data).map_err(|mut error| {
+                error.description = format!("SPNEGO mechListMIC verification failed: {}", error.description);
+                error
+            });
+        }
+
+        // The sequence number verification is only enforced for the acceptor side.
+        // RFC 1964 §1.2.1 / RFC 4121 make sequence-number checking optional and tied to
+        // the `SEQUENCE_DETECT`/`REPLAY_DETECT` flags negotiated at context establishment.
+        // This client does not negotiate those flags.
+        // Additionally, Windows acceptor signs the SPNEGO mechListMIC with sequence number 0
+        // regardless of the AP-REP sequence number, so enforcing this on the initiator side
+        // breaks interop with the Windows implementation.
+        let enforce_sequence_number = !self.is_client();
+
+        utils::validate_mic_token(
+            self.is_client(),
+            enforce_sequence_number,
+            self.remote_seq_number.into(),
+            token,
+            &self.encryption_params,
+            data,
+        )
     }
 
     fn generate_mic_token(&mut self, data: &[u8], _: crate::private::Sealed) -> Result<Vec<u8>> {
+        if let Some(remote_guard) = self.remote_guard.as_deref_mut() {
+            return remote_guard.generate_mic(data);
+        }
+
         // Do not increment sequence number for MIC token if security context is not established.
         // We do not want to mess up the sequence number.
         let seq_number = if self.encryption_params.sub_session_key.is_some() {
@@ -768,7 +860,18 @@ impl SspiEx for Kerberos {
             .sub_session_key
             .as_ref()
             .ok_or_else(|| Error::new(ErrorKind::InternalError, "kerberos sub-session key is not set"))?;
-        utils::generate_mic_token(self.is_client(), u64::from(seq_number), data.to_vec(), session_key)
+        let aes_size = self
+            .encryption_params
+            .active_key_aes_size()
+            .or_else(|| self.encryption_params.aes_size())
+            .unwrap_or(AesSize::Aes256);
+        utils::generate_mic_token(
+            self.is_client(),
+            u64::from(seq_number),
+            data.to_vec(),
+            session_key,
+            &aes_size,
+        )
     }
 }
 
@@ -786,6 +889,7 @@ pub mod test_data {
 
     use super::{EncryptionParams, KerberosConfig, KerberosState};
     use crate::kerberos::ServerProperties;
+    use crate::kerberos::config::KdcResolution;
     use crate::{AuthIdentityBuffers, CredentialsBuffers, Kerberos, Secret, Utf16String, ZeroizedUtf16String};
 
     const SESSION_KEY: &[u8] = &[
@@ -801,7 +905,7 @@ pub mod test_data {
         Kerberos {
             state: KerberosState::Final,
             config: KerberosConfig {
-                kdc_url: None,
+                kdc_resolution: KdcResolution::KdcUrl(None),
                 client_computer_name: "hostname".into(),
             },
             auth_identity: Some(CredentialsBuffers::AuthIdentity(AuthIdentityBuffers {
@@ -819,12 +923,16 @@ pub mod test_data {
             },
             seq_number: 1234,
             realm: None,
-            kdc_url: None,
             channel_bindings: None,
             #[cfg(feature = "scard")]
             dh_parameters: None,
             krb5_user_to_user: false,
             server: None,
+            remote_seq_number: 0,
+            clock_offset: time::Duration::ZERO,
+            iakerb_cookie: None,
+            iakerb_gss_transcript: Vec::new(),
+            remote_guard: None,
         }
     }
 
@@ -851,7 +959,7 @@ pub mod test_data {
         Kerberos {
             state: KerberosState::Final,
             config: KerberosConfig {
-                kdc_url: None,
+                kdc_resolution: KdcResolution::KdcUrl(None),
                 client_computer_name: "hostname".into(),
             },
             auth_identity: None,
@@ -865,12 +973,16 @@ pub mod test_data {
             },
             seq_number: 0,
             realm: None,
-            kdc_url: None,
             channel_bindings: None,
             #[cfg(feature = "scard")]
             dh_parameters: None,
             krb5_user_to_user: false,
             server: Some(Box::new(fake_server_properties())),
+            remote_seq_number: 0,
+            clock_offset: time::Duration::ZERO,
+            iakerb_cookie: None,
+            iakerb_gss_transcript: Vec::new(),
+            remote_guard: None,
         }
     }
 }
