@@ -29,3 +29,10 @@ installer/*.wixpdb
 # A self-signed localhost pair the TLS tests include; it protects nothing.
 !tests/fixtures/*.pem
 settings.local.json
+
+# Agent files do not ship; contributor guidance is docs/contributing.md. Anchored to the root so the
+# lowercase docs/contributing.md is not matched on a case-insensitive checkout.
+/CLAUDE.md
+/AGENTS.md
+/CONTRIBUTING.md
+/.cursorrules

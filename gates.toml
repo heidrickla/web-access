@@ -1,0 +1,38 @@
+# The gates `ship land` runs on the staged tree: the steps of .gitea/workflows/ci.yml, in its order.
+# Mutation testing (cargo mutants --in-diff) is left to the author of a change and is not listed.
+
+[[gate]]
+name = "fmt"
+command = ["cargo", "fmt", "--check"]
+
+[[gate]]
+name = "lint"
+command = ["cargo", "clippy", "--offline", "--locked", "--workspace", "--all-targets", "--", "-D", "warnings"]
+
+[[gate]]
+name = "test"
+command = ["cargo", "nextest", "run", "--offline", "--locked", "--workspace"]
+
+[[gate]]
+name = "signin"
+command = ["cargo", "test", "--offline", "--locked", "--", "sso::", "saml::", "refusals::", "auth::"]
+
+[[gate]]
+name = "permit"
+command = ["bash", "tests/permit_guards.sh"]
+
+[[gate]]
+name = "socket"
+command = ["cargo", "test", "--offline", "--locked", "-j", "2", "--test", "socket_boundary"]
+
+[[gate]]
+name = "js"
+command = ["bash", "tests/js/run.sh"]
+
+[[gate]]
+name = "deny"
+command = ["cargo", "deny", "check"]
+
+[[gate]]
+name = "patched-deny"
+command = ["bash", "-c", "cargo run --offline --locked -q -p deny-patched -- --config deny.toml -- --offline --locked && cargo run --offline --locked -q -p deny-patched -- --metadata deny-client-graph.json --foreign-workspace --config deny-client.toml"]
