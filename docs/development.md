@@ -1,4 +1,4 @@
-# Contributing
+# Development
 
 Fixes and features are welcome as pull requests. Open an issue first for anything that changes behaviour.
 

@@ -43,7 +43,7 @@ The first command asks for the account's password twice. Browse to `http://127.0
 | `docs/client.md` | the browser client, its pinned build and its dependency checks |
 | `docs/upgrading.md` | upgrading the MSI, rolling back, and from 0.1 and 0.2 |
 | `docs/decisions.md` | what was ruled out, what is settled, and the roadmap |
-| `docs/contributing.md` | building, the gates, and conventions for contributions |
+| `docs/development.md` | building, the gates, and conventions for contributions |
 | `CHANGELOG.md` | notable changes by version |
 | `LICENSE` | MIT |
 
@@ -268,7 +268,7 @@ The service reports running only once it has read the config, opened the databas
 
 ## Contributing
 
-Build, gates and conventions: `docs/contributing.md`. Upgrading an installed proxy: `docs/upgrading.md`.
+Build, gates and conventions: `docs/development.md`. Upgrading an installed proxy: `docs/upgrading.md`.
 
 ## License
 

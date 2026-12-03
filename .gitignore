@@ -30,9 +30,8 @@ installer/*.wixpdb
 !tests/fixtures/*.pem
 settings.local.json
 
-# Agent files do not ship; contributor guidance is docs/contributing.md. Anchored to the root so the
-# lowercase docs/contributing.md is not matched on a case-insensitive checkout.
-/CLAUDE.md
-/AGENTS.md
-/CONTRIBUTING.md
-/.cursorrules
+# Agent files do not ship; building, the gates and conventions are in docs/development.md.
+CLAUDE.md
+AGENTS.md
+CONTRIBUTING.md
+.cursorrules
