@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # Rebuilds the browser client (web/ironrdp_web.js, web/ironrdp_web_bg.wasm) from IronRDP at the
-# pinned commit with patches/ironrdp.patch applied (README.md), checks its wasm32 dependency graph
+# pinned commit with patches/ironrdp.patch applied (docs/client.md), checks its wasm32 dependency graph
 # against deny-client.toml, keeps the graph the client is built from as deny-client-graph.json with a
 # digest of the inputs it was resolved from and as client-graph/Cargo.lock for the security watch,
 # and writes its licence page (web/notices-client.html). Linux, with rustup, wasm-pack 0.13.1,
 # cargo-deny 0.20.2 and cargo-about 0.9.2 on the PATH. The build is reproducible: the same inputs
-# give the digests recorded in README.md, which a test checks against the committed files.
+# give the digests recorded in docs/client.md, which a test checks against the committed files.
 # With --graph-only it stops after the graph, its lock and their checks, which need no build: that is
 # how the two files are written again when only the graph changes.
 set -euo pipefail

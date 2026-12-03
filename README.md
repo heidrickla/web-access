@@ -1,10 +1,51 @@
 # web-access
 
-Browser-based RDP with no third party in the session. Users sign in with their Active Directory account, see the servers an administrator assigned to them, and click one to get its desktop. The RDP client runs in the browser as WebAssembly; the proxy signs users in, keeps the server lists and saved credentials, and relays sessions. Files crossing the clipboard are held on the proxy until the anti-malware product registered with Windows has scanned them.
+Browser-based RDP with no third party in the session: users sign in with their Active Directory account, see the servers an administrator assigned to them, and click one to get its desktop.
 
-Design record: `docs/architecture.md`.
+![The server list, grouped](docs/screenshots/servers.png)
 
-Run the proxy on an internal network or behind an authenticating front end. A connection slot covers the accepted socket and its RDP or LDAPS leg until both close. The kernel send-queue budget is 512 KiB per slot on Linux and 544 KiB on Windows, or 512 MiB and 544 MiB at the default 1,024 slots and 2 GiB and 2.125 GiB at 4,096. See [Resource bounds](docs/bounds.md).
+The RDP client runs in the browser as WebAssembly. The proxy signs users in, keeps the server lists and saved credentials, and relays sessions. Files crossing the clipboard are held on the proxy until the anti-malware product registered with Windows has scanned them. Run the proxy on an internal network or behind an authenticating front end.
+
+## Quickstart
+
+Try it on one machine, with a local account and no directory, from a clone (Rust 1.98.1, the version CI builds with; the dependency tree is vendored, so the build needs no network):
+
+    cat > config.toml <<'EOF'
+    listen = "127.0.0.1:8443"
+    allow_local_accounts = true
+
+    [tls]
+    verify = "insecure"
+    EOF
+    cargo run --release -- local-account config.toml devtest --admin
+    cargo run --release -- config.toml
+
+The first command asks for the account's password twice. Browse to `http://127.0.0.1:8443/`: the sign-in page appears, and signing in as `devtest` opens the server list, with `/admin` for the administrator pages. `verify = "insecure"` accepts any RDP server certificate and is for trying it out; production uses `verify = "ca"` (see Configuration). If the second command stops with "address already in use", change the port in `listen`. To install on Windows Server, see Installing below.
+
+## Requirements
+
+| | |
+|---|---|
+| Proxy host | Windows Server for the MSI and the service; Linux builds and runs from source (the Linux CI job covers it) |
+| Build from source | Rust 1.98.1; `wasm32-unknown-unknown` and wasm-pack only to rebuild the browser client |
+| Directory | Active Directory reachable over LDAPS for password sign-in; optional when local accounts are allowed |
+| Single sign-on | a SAML 2.0 identity provider (ADFS, Entra ID) and the directory's service account |
+| File scanning | an anti-malware product that registers with AMSI (Trellix, Defender) on Windows, or a scanner command |
+| Targets | Windows servers reachable on TCP 3389 from the proxy; nothing installed on them |
+| Browsers | a current browser with WebAssembly; nothing installed on the accessing machine |
+
+## Documentation
+
+| Page | Holds |
+|---|---|
+| `docs/architecture.md` | design record and decisions |
+| `docs/bounds.md` | resource bounds, including the kernel send-queue budget per connection slot |
+| `docs/client.md` | the browser client, its pinned build and its dependency checks |
+| `docs/upgrading.md` | upgrading the MSI, rolling back, and from 0.1 and 0.2 |
+| `docs/decisions.md` | what was ruled out, what is settled, and the roadmap |
+| `docs/contributing.md` | building, the gates, and conventions for contributions |
+| `CHANGELOG.md` | notable changes by version |
+| `LICENSE` | MIT |
 
 ## Shape
 
@@ -20,8 +61,8 @@ Run the proxy on an internal network or behind an authenticating front end. A co
 | Single sign-on | `src/saml.rs`, `src/sso.rs` | SAML 2.0 service provider for the site's identity provider; the account is found by the SID it sends |
 | Sessions and connect tickets | `src/auth.rs` | 24-hour persistent sign-in; single-use ticket per connection |
 | Server lists, assignments | `src/store.rs`, `src/policy.rs` | SQLite; a user reaches exactly the servers assigned to them |
-| Saved credentials | `src/vault.rs` | AES-256-GCM under a master key wrapped by DPAPI and by a recovery passphrase |
-| Admin pages | `src/admin.rs`, `web/admin.*` | users, servers, groups, activity, migration |
+| Saved credentials | `src/vault.rs` | AES-256-GCM under a master key wrapped by DPAPI (a key file in the data directory off Windows) and by a recovery passphrase |
+| Admin pages | `src/admin.rs`, `web/admin.*` | users, servers, groups, activity, settings, migration |
 | Export and import | `src/migrate.rs` | a zip that moves everything, saved credentials included, to a new host |
 | Relay | `src/proxy.rs` | RDCleanPath handshake, then bytes |
 | Wake-on-LAN | `src/wake.rs` | the magic packet to a sleeping server, then its port tried until it answers |
@@ -40,6 +81,7 @@ The pages are dark by default; the button beside Sign out switches to a light th
 | Sign in | Your servers | Opening a server |
 |---|---|---|
 | ![The sign-in page](docs/screenshots/sign-in.png) | ![The server list, grouped](docs/screenshots/servers.png) | ![The server sign-in dialog with Save credentials](docs/screenshots/connect.png) |
+
 
 ## Administering it
 
@@ -67,7 +109,7 @@ A server with a MAC address is woken before a connection. The MAC address is wri
 | Wake step | |
 |---|---|
 | Probe | TCP to the server's host and port, resolved as a connection resolves it, 1.5 s; an answer is "awake" and nothing is sent |
-| Packets | the magic packet (six 0xFF bytes, then the MAC address 16 times) to UDP port 9 at the wake address, three times a second apart |
+| Packets | the magic packet (six 0xFF bytes, then the MAC address 16 times) to UDP port 9 at the wake address, three packets a second apart |
 | Wait | the port tried every 2 s for up to 90 s: "woke" with the seconds taken, or "did not answer" |
 | Record | one `server.wake` Activity entry for each wake that sent packets, recorded after its network flight without holding a flight place; requests for a server already being woken wait for that wake |
 
@@ -183,81 +225,15 @@ Append `chain.pem` to `proxy-cert.pem`. Keep the key file in the data directory,
 
 A renewal needs no restart: the files are read again within a minute of changing, and new connections get the new certificate. A pair that does not load (a key that does not match, a half-written file) is refused with an error in the log and the previous certificate stays in use. The log gives the certificate's expiry at start and at each reload, and warns once a day from 30 days before it. A browser that refuses the certificate shows in the log as `TLS handshake failed`, at most one line a minute.
 
-## Build
-
-    cargo check --all-targets
-    cargo test
-    cargo run -- config.toml
-
-The dependency tree is vendored, so this builds with no network at all. `.cargo/config.toml` points Cargo at `vendor/`; `Cargo.lock` is committed, because vendoring without a lockfile pins nothing.
-
-Two settings keep the vendored tree intact:
-
-| Setting | Without it |
-|---|---|
-| `!vendor/**` in `.gitignore` | the `*.pem` and `*.key` rules drop vendored files, and Cargo's per-file checksums fail on a fresh clone |
-| `vendor/** -text` in `.gitattributes` | `eol=lf` rewrites upstream CRLF files, changing the bytes `.cargo-checksum.json` covers |
-
-After changing dependencies: `cargo vendor`, then `cargo build --offline` and `cargo test --offline` from a fresh clone with the crate cache emptied.
-
-Gates before a push:
-
-| Gate | Command |
-|---|---|
-| format | `cargo fmt --check` |
-| lint | `cargo clippy --offline --workspace --all-targets -- -D warnings`; for the Linux cfg from Windows, `cargo-zigbuild clippy --offline --target x86_64-unknown-linux-musl --all-targets -- -D warnings` |
-| test | `cargo nextest run --offline --workspace` |
-| page scripts | `bash tests/js/run.sh` |
-| dependencies | `cargo deny check` (advisories, licenses, bans, sources; `deny.toml`) |
-| patched dependencies | `cargo run --offline -p deny-patched -- --config deny.toml -- --offline`, and `cargo run --offline -p deny-patched -- --metadata deny-client-graph.json --foreign-workspace --config deny-client.toml` for the client |
-| mutation | `cargo mutants --in-diff <diff>` for the lines a change touches |
-
-CI (`.github/workflows/ci.yml`) runs format, lint, test, page scripts, dependencies and patched dependencies on Linux, and lint and test on Windows where the host has a Windows runner (GitHub). The Windows job also runs the certificate-store test (`without_a_bundle_a_chain_windows_distrusts_is_refused`, ignored elsewhere): it adds a test root to LocalMachine\Root and its intermediate to LocalMachine\Disallowed, so it runs only on a disposable machine with `WEB_ACCESS_STORE_TEST=1`.
-
-## Why not the obvious things
-
-| Ruled out | Reason |
-|---|---|
-| Cloudflare Access browser RDP | external dependency; the estate this targets is internal only |
-| Apache Guacamole | the Java webapp, database and extension framework are most of it, and none of it is wanted |
-| Microsoft RD Web Client | RDS role infrastructure and CALs |
-| Teleport | a platform where a component was wanted |
-| MeshCentral, Devolutions Gateway as a product | agent-based reach, not the shape being built |
-
-## Settled
-
-- The RDP client runs client-side in WASM, not server-side.
-- RDCleanPath is acceptable. Session confidentiality from the proxy is not a requirement on an internal network.
-- Direct reach. The proxy opens TCP to the target. No agents, no connectors, nothing installed on any target, so appliances and vendor-supported nodes are in scope.
-- Users sign in with their Active Directory accounts, by password or through the site's SAML identity provider; the proxy host is not domain-joined.
-- Each user's server list is maintained by hand on the proxy, per user.
-- Credentials pass through to the server unless the user saves them; saved ones are kept encrypted on the proxy, per user and per server, and move with an export.
-- Files crossing the clipboard are scanned on the proxy, inline, by the anti-malware product registered with Windows; only a clean verdict passes.
-- MIT OR Apache-2.0 upstream, so the licence question is closed.
-
-## Roadmap
-
-Future additions. RDP comes first. Design for each is in `docs/architecture.md`.
-
-| Addition | What it takes |
-|---|---|
-| Linux desktops | the client offers the graphics pipeline (EGFX) that GNOME Remote Desktop, built into Ubuntu, requires, and decodes the RemoteFX Progressive it sends without H.264; H.264 through WebCodecs comes next. xrdp is the alternative |
-| SSH | a raw-forward proxy mode; Go's SSH client compiled to WASM, on xterm.js |
-| VNC | the same raw-forward mode; noVNC |
-| Telnet | the same raw-forward mode; xterm.js plus option negotiation |
-| Kerberos for RDP | a KDC proxy endpoint; `ironrdp-web` already takes the URL |
-| HTTP(S) web interfaces | a reverse proxy: a new component, not a relay mode |
-| Availability under a flood | a ledger of every resource each entry point holds, inside hyper, tokio, rustls and ldap3 as well as this code, each with its bound, and adversarial tests over live sockets in CI |
-
 ## Windows installer
 
-`installer/` builds an MSI, deployable the way an organisation already deploys things (GPO, SCCM, Intune) with a real uninstall and upgrade path. On a Windows host with the Rust MSVC toolchain and the .NET SDK:
+`installer/` builds an MSI, deployable the way an organization already deploys things (GPO, SCCM, Intune) with a real uninstall and upgrade path. On a Windows host with the Rust MSVC toolchain and the .NET SDK:
 
     powershell -ExecutionPolicy Bypass -File installer/build.ps1
 
 It builds the proxy, takes the version from `Cargo.toml`, stamps the source revision into the binary, and writes `installer/web-access-proxy-<version>.msi`. It refuses a tree with uncommitted changes unless given `-Dev`. A release is built from its tag, `v<version>`.
 
-`installer/upgrade-test.ps1` checks a package on a clean Windows Server: the upgrade from 0.2.0 with the service running, a rebuild of the same version over a broken config, uninstall, and `REMOTE_ADDRESSES`. Its header names the files it expects in `C:\wa`.
+`installer/upgrade-test.ps1` checks a package on a clean Windows Server: an upgrade from the previous release with the service running, a rebuild of the same version over a broken config, uninstall, and `REMOTE_ADDRESSES`. Its header names the files it expects in `C:\wa`.
 
 | | |
 |---|---|
@@ -269,7 +245,7 @@ It builds the proxy, takes the version from `Cargo.toml`, stamps the source revi
 | Service arguments | `--service "[ProgramData]\web-access\config.toml"` |
 | First install | the service is not started: the config has to be written first |
 | Upgrade | the new version is installed, then the old one removed; the service is stopped, replaced and started again. A start that fails (a config still to be edited) is in the service log and does not fail the upgrade; an upgrade that fails leaves the old version installed |
-| Firewall | one exception, `web-access RDP proxy`, for `web-access-proxy.exe`, not a port, because the port comes from the config. An upgrade keeps it; the upgrade from 0.2 removes 0.2's rule, `web-access proxy`. Remote addresses from `REMOTE_ADDRESSES`: any by default, or a comma-separated list of addresses and subnets; remembered for upgrades and kept on uninstall, so a reinstall uses it too |
+| Firewall | one exception, `web-access RDP proxy`, for `web-access-proxy.exe`, not a port, because the port comes from the config. An upgrade keeps it. Remote addresses from `REMOTE_ADDRESSES`: any by default, or a comma-separated list of addresses and subnets; remembered for upgrades and kept on uninstall, so a reinstall uses it too |
 
 ### Installing
 
@@ -290,70 +266,10 @@ Then:
 
 The service reports running only once it has read the config, opened the database and bound its port; a start that cannot do all three fails where it was started. The reason is in `C:\ProgramData\web-access\web-access-proxy-<yyyy>-<mm>-<dd>.log`, one file per UTC day; the newest 30 are kept.
 
-### Upgrading
+## Contributing
 
-1. On the Migration tab, export (or stop the service and copy `C:\ProgramData\web-access`).
-2. `msiexec /i web-access-proxy-<new version>.msi /qn /l*v upgrade.log`. The new version is installed, the old one removed, and the service started again. A newer schema is applied at its first start, and the database as it was is kept as `backup-schema<N>-<time>.db`.
-3. Check the log for the `listening` line and the version on the Migration tab.
+Build, gates and conventions: `docs/contributing.md`. Upgrading an installed proxy: `docs/upgrading.md`.
 
-To go back: uninstall, install the previous MSI, stop the service, move `web-access.db`, `web-access.db-wal` and `web-access.db-shm` out of the data directory together, rename the `backup-schema<N>-<time>.db` copy to `web-access.db`, and start the service. A database migrated by a newer version is refused by an older one.
-
-Upgrading from 0.2 or earlier keeps `config.toml`: those packages registered the same config component. The program moves from `C:\Program Files (x86)\web-access` to `C:\Program Files\web-access`, so a scheduled task that names the old path needs the new one. From 0.1, add `[directory]`, `admins` and `[https]` to it after the upgrade, then `Start-Service WebAccessProxy`; its `[[target]]` entries are imported once into an "Imported" group, and `[[policy]]` is no longer read.
-
-WiX v5 specifically. v6 and v7 require accepting the Open Source Maintenance Fee EULA, which is a licensing decision with a fee attached for commercial use. v5 is the last version without that gate and uses the same schema. The Firewall and Util extensions must be version-pinned to match the toolset.
-
-## The browser client
-
-"Clientless" means nothing is installed on the accessing machine, not that no client exists. The RDP client is `ironrdp-web` compiled to WebAssembly and delivered by the proxy itself.
-
-| | |
-|---|---|
-| `web/ironrdp_web_bg.wasm` | the client, built by `scripts/build-client.sh` |
-| `web/ironrdp_web.js` | wasm-bindgen glue |
-| `web/index.html`, `web/app.js` | sign-in, the server list, the session |
-| `web/admin.html`, `web/admin.js` | the admin pages |
-| `web/app.css` | every page; dark by default, with a light theme |
-| `web/theme.js` | every page: applies the stored theme before the page paints, and the header's theme button |
-| `web/notices.html`, `web/notices-client.html` | third-party licences of the proxy and of the client, served at `/notices` and `/notices-client` and installed beside the binary |
-
-The client is built from a pinned IronRDP commit, and the build is reproducible: a clean clone gives the same bytes when the crate cache is at the same path, since the wasm's panic locations name each registry crate's source file under CARGO_HOME. These digests are from a build with CARGO_HOME `/home/lewis/.cargo`. A test checks the committed files against them.
-
-| | |
-|---|---|
-| IronRDP | `90d07834c674981cb35b50ad3e8634cf978825cb` (2026-12-01), crate `ironrdp-web` |
-| Patched | `patches/ironrdp.patch`, with `patches/picky`, `patches/sspi` and `patches/winscard` (below) |
-| Toolchain | Rust 1.98.1, target `wasm32-unknown-unknown`, wasm-pack 0.13.1 (`--target web --release`), wasm-bindgen 0.2.126 and wasm-opt 117 |
-| `ironrdp_web_bg.wasm` | sha256 `cdde3da177ad48d4501ec91d41930e715647359b8c0adc11d855d204f9cf9a03` |
-| `ironrdp_web.js` | sha256 `762bd6c34eacb3be122a2b79aba6cbce73fe7bb1b239acf11c0ff7741b519618` |
-
-`scripts/build-client.sh` (Linux, with cargo-deny and cargo-about) clones that commit, applies the patch, checks the client's wasm32 dependency graph against `deny-client.toml`, keeps the client's built graph as `deny-client-graph.json` with a digest of the inputs it was resolved from and as `client-graph/Cargo.lock`, builds the client, copies it into `web/`, and writes `web/notices-client.html`.
-
-The client's built graph is what `ironrdp-web` compiles for wasm32: the packages `cargo tree -p ironrdp-web --target wasm32-unknown-unknown -e normal,build` reaches, with only those normal and build edges and each package's features as that build has them. `cargo metadata` cannot root its resolve at one member, and IronRDP's whole workspace (every member, dev-dependencies, features unified across members) is about twice the client, so `tools/client-graph` reduces the workspace's metadata to the tree: at IronRDP 90d07834 that is 262 packages of 569. A path package and a crates.io release of the same name and version (`ironrdp-error` 0.2.1, a member and the release `now-proto-pdu` uses) are told apart by the directory cargo tree prints for the path one. The graph is the one source for both files: `deny-client-graph.json` is the metadata the advisory check reads, and `client-graph/Cargo.lock` is the same packages with name, version, source and checksum from the patched workspace's lock, which the security watch reads as data, so it audits the crates the client is built from and none of IronRDP's other crates.
-
-cargo deny matches advisories and yanks only to crates.io packages, so a crate taken from a path or a git source drops out of its advisory check: `patches/tsp-ltv` and the IronRDP git crates in the proxy, and `patches/picky`, `patches/sspi` and `patches/winscard` in the client. IronRDP's own crates drop out too in the client, where they are the workspace the graph is resolved in. `tools/deny-patched` runs `cargo deny check advisories` again on the graph's `cargo metadata` with each such crate given the crates.io source, so it is checked as the release of the same name and version. It reads which crates those are from the resolve graph on every run: a crate that a dependency asks for from crates.io or git and that resolves to a path is a patch, and a crate that resolves to a member of our own workspace that way is refused, since it would go unchecked. So a new or bumped patch needs no change to it. For the client it reads `deny-client-graph.json`, written by the build that made the served files, with the build machine's paths replaced, and `--foreign-workspace` checks IronRDP's workspace members as their releases too; where cargo-deny finds no crates.io index entry for a member (`ironrdp-web` 0.0.0 was never published, and cargo-deny 0.20.2 looks only in the machine's index cache) it warns `index-failure` for the yank check alone, and the member's advisories are matched by name and version as for any other crate. CI checks both graphs on every push. `tests/patched_crates.rs` fails when a crate in `patches/` is not at the version one of the two graphs uses, and when the digest `deny-client-graph.json` records (the IronRDP commit, `patches/ironrdp.patch` and every file of the client's patched crates) differs from the committed inputs, which is how a client patch or commit changed without rebuilding the client shows. It also fails when `client-graph/Cargo.lock` holds other packages than `deny-client-graph.json`. `scripts/build-client.sh --graph-only` writes both files again, and runs both checks, without building the client: resolving the graph needs no build.
-
-The patch keeps the client out of the advisories its pinned dependencies carry, so `deny-client.toml` ignores none. It reports unsound and unmaintained crates anywhere in the client's graph, not only those an IronRDP crate depends on directly, as the security watch does. picky 7.0.0-rc.27, sspi 0.23.1 and winscard 0.4.1, the releases IronRDP pins, hold rsa at 0.10.0-rc.18 (RUSTSEC-2023-0071, RSA timing). `patches/picky`, `patches/sspi` and `patches/winscard` are the published sources of those releases, moved to rsa 0.10.0. They are copied without the published lock, changelog and agent files. sspi and winscard change only manifests: the rsa requirement, sspi's macOS-only pkcs1 pin to 0.8.0, winscard's use of the now opt-in `pkcs1v15` feature (rsa #778), and winscard's iso7816 requirement from 0.1 to 0.2, which takes heapless 0.9.4 in place of 0.7.17 (RUSTSEC-2026-0574 to RUSTSEC-2026-0582, unsound). iso7816 0.2.0 changed only its heapless; the `Aid`, `Command` and `Instruction` API winscard uses is the same, and 0.2.2 made `Aid::matches` refuse an AID whose bytes past the truncated prefix differ, and winscard's tests (`select_command`, `invalid_select_command` and the other 12) pass on it. picky also takes pkcs1 0.8.0 and the `pkcs1v15` feature, copies the primes out of the `Odd<BoxedUint>` that `primes()` now returns in its SSH encoder and key generator (rsa #735), and expects only an error, not a particular one, from its test that decrypts a JWE with the wrong RSA key, since PKCS#1 v1.5 decryption now returns a synthetic key instead of a padding error (rsa #726). The patch adds IronRDP's `[patch.crates-io]` pointing at them and carries the lock change: rsa 0.10.0-rc.18 to 0.10.0, pkcs1 0.8.0-rc.4 to 0.8.0, crypto-bigint 0.7.10 to 0.7.11 and ctutils 0.4.6 to 0.4.8; rsa's new dependencies on hmac 0.13.0, sha2 0.11.1 and crypto-common 0.2.2, and zeroize under block-buffer 0.12.1 and digest 0.11.3; iso7816 0.1.4 to 0.2.3, heapless 0.7.17 to 0.9.4 and hash32 0.2.1 to 0.3.1, with atomic-polyfill and spin's lock_api edge removed; curve25519-dalek 5.0.0 to 5.1.0 (RUSTSEC-2026-0620); url 2.5.8 to 2.5.9 and form_urlencoded 1.2.2 to 1.2.3 (RUSTSEC-2026-0592); picky, sspi and winscard as path packages; and chrono with iana-time-zone, iana-time-zone-haiku and android_system_properties removed. Cargo's re-resolve also moved the windows-sys and socket2 edges of errno, nu-ansi-term, quinn, quinn-udp, rustix, tempfile, winapi-util and winreg; those were set back to IronRDP's, and `cargo metadata --locked` accepts the lock. Apart from iso7816 0.2.3, heapless 0.9.4 and hash32 0.3.1, every crate the new edges reach was in the lock already. It also drops chrono (RUSTSEC-2026-0543, unmaintained), which `ironrdp-web` named only to set a feature no other crate in its graph reads. The client's exports are unchanged. `tests/client-rsa/run.sh` (Linux x86_64) builds one harness against both graphs, each from a committed lock, and compares what it prints: the certificate parse `ironrdp-web` does (x509-cert, then the key bytes it hands to CredSSP) and picky's, on 16 certificates with every truncation and single-bit flip; picky's PKCS#1 v1.5 signing and verification with four hashes, and its certificate building and chain verification, on ten 2048- and 4096-bit keys; rsa's PKCS#1 v1.5 and OAEP encryption and decryption; the raw private operation winscard's emulated card signs with, called through rsa's hazmat API as winscard calls it; picky's two edited paths, key generation and the SSH private-key encoder; and a key with 768- and 1280-bit primes, imported as winscard imports a card key. It builds neither sspi nor winscard and runs nothing as wasm32. At IronRDP 90d07834, of its 44,551 lines (44,550 after), 277 differ. Five are the one behavior change for smart-card keys: rsa 0.10.0 takes a two-prime private key only when each prime fits in half the modulus, so a card key with unbalanced primes no longer imports and cannot sign, where 0.10.0-rc.18 took it. rsa 0.10.0 also refuses an even prime and returns a failed precomputation as an error, which rc.18 ignored; no key in the harness reaches either. The other 272 come from fixes in the new releases: a PKCS#1 v1.5 decryption with a wrong key or a damaged ciphertext returns a synthetic plaintext (rsa #726), a signature one or two bytes short of the modulus no longer verifies (rsa #722), and picky refuses a 512-bit RSA certificate key as an RSA key (rsa #576). IronRDP itself now locks der 0.8.3, so the certificate parse no longer differs. Every unaltered certificate, every truncation, every signature, every ciphertext, every OAEP result and every line of picky's edited paths is the same. `scripts/notices.sh` writes `web/notices.html` from this crate's graph; run it after changing dependencies.
-
-The client resolves curve25519-dalek 5.1.0 through its existing picky and sspi patches. Its Ed25519 and X25519 producer versions, Rust implementation, features and public exports are unchanged. The client lock, recorded graph and served files are generated together.
-
-Every page asset is a separate file: the proxy sends `default-src 'self'`, which forbids inline `<style>`, `<script>`, style attributes and event handlers. A test asserts no page carries one. All are embedded with `include_bytes!`, so a deployment is one MSI and one service, and the served client cannot drift from the proxy it talks to.
-
-`build.rs` gzips each asset and names it by a hash of its content. The proxy sends the gzip to a browser that accepts it, with an ETag and `Cache-Control: no-cache`: every load asks again, so an upgrade is picked up at once, and an unchanged asset costs a 304. API answers are `no-store`.
-
-The client's API maps onto the proxy's design: `SessionBuilder.destination()` carries the server id, never an address, and `authToken()` carries the single-use connect ticket.
-
-Keyboard: a character typed alone goes through `unicodePressed`, so the remote's layout does not matter. A shortcut (Ctrl, Alt or Meta held, without AltGr) and every non-printable key go by scancode from the key's position, and a key is released by the route that pressed it. Lock keys are synchronised on the first key after the desktop takes focus. Fullscreen requests keyboard lock, so Esc and Windows-key shortcuts reach the remote. A key in no table is dropped rather than guessed at.
-
-Errors: the proxy reports a server it could not reach as the Windows socket error and a refused certificate as its TLS alert, over RDCleanPath; the page names both. The proxy log carries the full reason.
-
-## Conventions
-
-- No credential, host address or site detail belongs in this repository. It is a general tool and the network it might be deployed into is not described here.
-- Upstream is `Devolutions/IronRDP`, MIT OR Apache-2.0. Reuse the crates. Do not vendor a fork without writing down why, in `docs/architecture.md`.
-- Commit subjects are declarative sentences, no prefixes.
-- LF only.
-- Docs describe design, build and use. What is broken, missing, untested or weak goes stale within hours on a moving project, so it does not go in these files.
-
-## Licence
+## License
 
 MIT. See `LICENSE`.

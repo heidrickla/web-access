@@ -2705,7 +2705,7 @@ pub mod tests {
     }
 
     /// scripts/build-client.sh reproduces these bytes from the pinned IronRDP commit, and
-    /// README.md records the same digests.
+    /// docs/client.md records the same digests.
     #[test]
     fn the_served_client_is_the_recorded_build() {
         let sha = |path: &str| {
@@ -2716,7 +2716,7 @@ pub mod tests {
                 .map(|b| format!("{b:02x}"))
                 .collect::<String>()
         };
-        let readme = include_str!("../README.md");
+        let recorded_in = include_str!("../docs/client.md");
         for (path, recorded) in [
             (
                 "/ironrdp_web_bg.wasm",
@@ -2729,8 +2729,8 @@ pub mod tests {
         ] {
             assert_eq!(sha(path), recorded, "{path} is not the recorded build");
             assert!(
-                readme.contains(recorded),
-                "README.md does not record {path}"
+                recorded_in.contains(recorded),
+                "docs/client.md does not record {path}"
             );
         }
     }
