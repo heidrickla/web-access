@@ -777,6 +777,8 @@ async fn read_tpkt<S: AsyncRead + Unpin>(stream: &mut S) -> Result<Vec<u8>, std:
 
 /// Build the TLS client side from config.
 pub fn tls_setup(cfg: &Tls) -> Result<TlsSetup, SessionError> {
+    let builder = crate::tls::ring_client_builder()
+        .map_err(|e| SessionError::Tls(format!("TLS provider: {e}")))?;
     let config = match cfg.verify {
         VerifyMode::Ca => {
             let path = cfg
@@ -798,13 +800,11 @@ pub fn tls_setup(cfg: &Tls) -> Result<TlsSetup, SessionError> {
                     "tls.ca_bundle: {path} holds no certificate"
                 )));
             }
-            rustls::ClientConfig::builder()
-                .with_root_certificates(roots)
-                .with_no_client_auth()
+            builder.with_root_certificates(roots).with_no_client_auth()
         }
         VerifyMode::Insecure => {
             warn!("tls.verify = insecure: the target's certificate is NOT checked, so name resolution is the only thing deciding which machine this reaches");
-            rustls::ClientConfig::builder()
+            builder
                 .dangerous()
                 .with_custom_certificate_verifier(Arc::new(insecure::AcceptAny))
                 .with_no_client_auth()
@@ -1649,7 +1649,8 @@ mod tests {
             include_str!("../tests/fixtures/server-key.pem").as_bytes(),
         )
         .unwrap();
-        let server = rustls::ServerConfig::builder()
+        let server = crate::tls::ring_server_builder()
+            .unwrap()
             .with_no_client_auth()
             .with_single_cert(certs, key)
             .unwrap();
@@ -1660,7 +1661,8 @@ mod tests {
             let (s, _) = listener.accept().await.unwrap();
             let _ = acceptor.accept(s).await;
         });
-        let client = rustls::ClientConfig::builder()
+        let client = crate::tls::ring_client_builder()
+            .unwrap()
             .with_root_certificates(rustls::RootCertStore::empty())
             .with_no_client_auth();
         let tcp = TcpStream::connect(addr).await.unwrap();

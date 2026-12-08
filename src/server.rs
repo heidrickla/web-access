@@ -1456,7 +1456,8 @@ mod tests {
             .collect::<Result<Vec<_>, _>>()
             .unwrap();
         let key = PrivateKeyDer::from_pem_slice(TEST_KEY.as_bytes()).unwrap();
-        let cfg = rustls::ServerConfig::builder()
+        let cfg = crate::tls::ring_server_builder()
+            .unwrap()
             .with_no_client_auth()
             .with_single_cert(certs, key)
             .unwrap();

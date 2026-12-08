@@ -42,6 +42,8 @@ Upstream is `Devolutions/IronRDP`, MIT OR Apache-2.0.
 
 The proxy's own transport is tokio, `tokio-rustls` for TLS to the target and on the listener, and `tokio-tungstenite` for the WebSocket. Devolutions Gateway is the reference implementation of the proxy half.
 
+The HTTPS listener selects the AWS-LC rustls provider and prefers the hybrid X25519MLKEM768 TLS 1.3 key exchange. Clients that do not offer it can still negotiate X25519. The existing ECDSA certificate and renewal path remain in use; the hybrid key exchange does not require a new long-lived key. RDP and directory TLS clients select the ring provider explicitly so the listener's provider choice cannot change their outbound handshakes.
+
 ## What is written here
 
 A gateway with a relay at its centre:

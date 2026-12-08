@@ -353,7 +353,8 @@ impl Directory {
     /// For tests: never contacted, so it needs no CA bundle.
     #[cfg(test)]
     pub fn unconnected(cfg: &DirectoryConfig) -> Self {
-        let tls = rustls::ClientConfig::builder()
+        let tls = crate::tls::ring_client_builder()
+            .unwrap()
             .with_root_certificates(rustls::RootCertStore::empty())
             .with_no_client_auth();
         Self {
@@ -906,7 +907,8 @@ mod tests {
             "{dir}/tests/fixtures/server-key.pem"
         ))
         .unwrap();
-        let server = rustls::ServerConfig::builder()
+        let server = crate::tls::ring_server_builder()
+            .unwrap()
             .with_no_client_auth()
             .with_single_cert(certs, key)
             .unwrap();
@@ -1000,7 +1002,8 @@ mod tests {
             .collect();
         let key =
             rustls_pki_types::PrivateKeyDer::from_pem_slice(DC_SERVER_KEY.as_bytes()).unwrap();
-        let server = rustls::ServerConfig::builder()
+        let server = crate::tls::ring_server_builder()
+            .unwrap()
             .with_no_client_auth()
             .with_single_cert(chain, key)
             .unwrap();

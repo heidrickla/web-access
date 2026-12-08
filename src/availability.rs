@@ -64,7 +64,8 @@ pub(crate) fn test_acceptor() -> tokio_rustls::TlsAcceptor {
         include_str!("../tests/fixtures/localhost-key.pem").as_bytes(),
     )
     .unwrap();
-    let cfg = rustls::ServerConfig::builder()
+    let cfg = crate::tls::ring_server_builder()
+        .unwrap()
         .with_no_client_auth()
         .with_single_cert(certs, key)
         .unwrap();
@@ -73,7 +74,8 @@ pub(crate) fn test_acceptor() -> tokio_rustls::TlsAcceptor {
 
 fn tls_connector() -> tokio_rustls::TlsConnector {
     let _ = rustls::crypto::ring::default_provider().install_default();
-    let cfg = rustls::ClientConfig::builder()
+    let cfg = crate::tls::ring_client_builder()
+        .unwrap()
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(crate::proxy::insecure::AcceptAny))
         .with_no_client_auth();

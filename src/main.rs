@@ -29,6 +29,7 @@ mod directory;
 mod heap;
 mod https;
 mod live;
+mod tls;
 // Used by the Windows service; built and tested everywhere.
 #[cfg(feature = "guard-directory-fixed-owner")]
 mod guard_directory_fixed_owner;

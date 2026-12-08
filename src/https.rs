@@ -48,7 +48,7 @@ fn load(files: &Https) -> Result<(CertifiedKey, i64), String> {
         pem::Error::NoItemsFound => format!("{} holds no private key", files.key),
         e => format!("{}: {e}", files.key),
     })?;
-    let key = CertifiedKey::from_der(certs, key, &rustls::crypto::ring::default_provider())
+    let key = CertifiedKey::from_der(certs, key, &rustls::crypto::aws_lc_rs::default_provider())
         .map_err(|e| format!("{} and {}: {e}", files.cert, files.key))?;
     Ok((key, not_after))
 }
@@ -135,9 +135,13 @@ impl ResolvesServerCert for Certificate {
 }
 
 pub fn server_config(cert: Arc<Certificate>) -> rustls::ServerConfig {
-    let mut config = rustls::ServerConfig::builder()
-        .with_no_client_auth()
-        .with_cert_resolver(cert);
+    let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .expect("AWS-LC supports the configured TLS versions")
+    .with_no_client_auth()
+    .with_cert_resolver(cert);
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
     config
 }
@@ -206,6 +210,64 @@ mod tests {
 
     fn leaf(cert: &Certificate) -> Vec<u8> {
         cert.current.read().unwrap().cert[0].to_vec()
+    }
+
+    #[tokio::test]
+    async fn listener_accepts_hybrid_and_classical_tls_clients() {
+        assert_eq!(
+            rustls::crypto::aws_lc_rs::default_provider().kx_groups[0].name(),
+            rustls::NamedGroup::X25519MLKEM768,
+            "the listener must prefer hybrid key exchange"
+        );
+        let cert = Certificate::open(&Https {
+            cert: format!("{FIX}server-cert.pem"),
+            key: format!("{FIX}server-key.pem"),
+        })
+        .unwrap();
+        let server = Arc::new(server_config(cert));
+
+        for group in [
+            rustls::NamedGroup::X25519MLKEM768,
+            rustls::NamedGroup::X25519,
+        ] {
+            let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+            provider
+                .kx_groups
+                .retain(|candidate| candidate.name() == group);
+            assert_eq!(provider.kx_groups.len(), 1, "missing TLS group {group:?}");
+            let mut roots = rustls::RootCertStore::empty();
+            roots
+                .add(
+                    rustls::pki_types::CertificateDer::from_pem_file(format!(
+                        "{FIX}server-cert.pem"
+                    ))
+                    .unwrap(),
+                )
+                .unwrap();
+            let client = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+            let (client_io, server_io) = tokio::io::duplex(16 * 1024);
+            let client = tokio_rustls::TlsConnector::from(Arc::new(client)).connect(
+                rustls::pki_types::ServerName::try_from("localhost").unwrap(),
+                client_io,
+            );
+            let server = tokio_rustls::TlsAcceptor::from(Arc::clone(&server)).accept(server_io);
+            let (client, server) = tokio::join!(client, server);
+            let client = client.unwrap();
+            server.unwrap();
+            assert_eq!(
+                client
+                    .get_ref()
+                    .1
+                    .negotiated_key_exchange_group()
+                    .unwrap()
+                    .name(),
+                group
+            );
+        }
     }
 
     #[test]
