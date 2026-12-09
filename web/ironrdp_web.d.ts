@@ -298,11 +298,11 @@ export interface InitOutput {
     readonly sessionbuilder_webSocketProtocols: (a: number, b: any) => number;
     readonly sessionterminationinfo_reason: (a: number) => [number, number];
     readonly setup: (a: number, b: number) => void;
-    readonly wasm_bindgen_93cb1a437d623850___convert__closures_____invoke___js_sys_56db61ef644dc745___Function_fn_wasm_bindgen_93cb1a437d623850___JsValue_____wasm_bindgen_93cb1a437d623850___sys__Undefined___js_sys_56db61ef644dc745___Function_fn_wasm_bindgen_93cb1a437d623850___JsValue_____wasm_bindgen_93cb1a437d623850___sys__Undefined_______true_: (a: number, b: number, c: any, d: any) => void;
+    readonly wasm_bindgen_93cb1a437d623850___convert__closures_____invoke___js_sys_5aae8388cbb0d77b___Function_fn_wasm_bindgen_93cb1a437d623850___JsValue_____wasm_bindgen_93cb1a437d623850___sys__Undefined___js_sys_5aae8388cbb0d77b___Function_fn_wasm_bindgen_93cb1a437d623850___JsValue_____wasm_bindgen_93cb1a437d623850___sys__Undefined_______true_: (a: number, b: number, c: any, d: any) => void;
     readonly wasm_bindgen_93cb1a437d623850___convert__closures_____invoke___wasm_bindgen_93cb1a437d623850___JsValue__core_ed718c3d60ebd546___result__Result_____wasm_bindgen_93cb1a437d623850___JsError___true_: (a: number, b: number, c: any) => [number, number];
-    readonly wasm_bindgen_93cb1a437d623850___convert__closures_____invoke___web_sys_da26a0cc57de8f45___features__gen_CloseEvent__CloseEvent______true_: (a: number, b: number, c: any) => void;
-    readonly wasm_bindgen_93cb1a437d623850___convert__closures_____invoke___web_sys_da26a0cc57de8f45___features__gen_CloseEvent__CloseEvent______true__69: (a: number, b: number, c: any) => void;
-    readonly wasm_bindgen_93cb1a437d623850___convert__closures_____invoke___web_sys_da26a0cc57de8f45___features__gen_CloseEvent__CloseEvent______true__70: (a: number, b: number, c: any) => void;
+    readonly wasm_bindgen_93cb1a437d623850___convert__closures_____invoke___web_sys_d62ddded9b2d1f89___features__gen_CloseEvent__CloseEvent______true_: (a: number, b: number, c: any) => void;
+    readonly wasm_bindgen_93cb1a437d623850___convert__closures_____invoke___web_sys_d62ddded9b2d1f89___features__gen_CloseEvent__CloseEvent______true__69: (a: number, b: number, c: any) => void;
+    readonly wasm_bindgen_93cb1a437d623850___convert__closures_____invoke___web_sys_d62ddded9b2d1f89___features__gen_CloseEvent__CloseEvent______true__70: (a: number, b: number, c: any) => void;
     readonly wasm_bindgen_93cb1a437d623850___convert__closures_____invoke_______true_: (a: number, b: number) => void;
     readonly wasm_bindgen_93cb1a437d623850___convert__closures_____invoke_______true__1_: (a: number, b: number) => void;
     readonly __wbindgen_malloc: (a: number, b: number) => number;
