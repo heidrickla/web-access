@@ -265,7 +265,7 @@ fn the_client_lock_holds_exactly_the_packages_of_the_client_graph() {
 fn the_patched_rsa_fixture_uses_the_shipped_client_pins() {
     let root = root();
     let client = locked_packages(&root.join("client-graph/Cargo.lock"));
-    let fixture = locked_packages(&root.join("tests/client-rsa/after.lock"));
+    let fixture = locked_packages(&root.join("tests/client-rsa/Cargo.lock"));
     let client_names: BTreeSet<_> = client.iter().map(|(name, ..)| name).collect();
     let mismatched: Vec<_> = fixture
         .iter()
@@ -273,7 +273,7 @@ fn the_patched_rsa_fixture_uses_the_shipped_client_pins() {
         .collect();
     assert!(
         mismatched.is_empty(),
-        "tests/client-rsa/after.lock has different pins for shipped packages: {mismatched:?}. \
+        "tests/client-rsa/Cargo.lock has different pins for shipped packages: {mismatched:?}. \
          Refresh both fixture locks with tests/client-rsa/run.sh --update-locks."
     );
 }
