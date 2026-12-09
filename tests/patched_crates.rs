@@ -202,6 +202,30 @@ fn a_client_patch_carries_no_lock_of_its_own() {
 /// (name, version, source) of each package; a path package has no source.
 type LockedPackage = (String, String, Option<String>);
 
+fn package_key(name: &str, version: &str, source: Option<&str>) -> LockedPackage {
+    (
+        name.to_owned(),
+        version.to_owned(),
+        source.map(str::to_owned),
+    )
+}
+
+fn locked_packages(path: &Path) -> BTreeSet<LockedPackage> {
+    let lock: toml::Value = toml::from_str(&read(path)).unwrap();
+    lock["package"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| {
+            package_key(
+                p["name"].as_str().unwrap(),
+                p["version"].as_str().unwrap(),
+                p.get("source").and_then(toml::Value::as_str),
+            )
+        })
+        .collect()
+}
+
 /// client-graph/Cargo.lock is the client's built graph written as a Cargo.lock (tools/client-graph),
 /// which the security watch reads as data. It must hold exactly the packages of the graph
 /// deny-client-graph.json keeps: fewer and the watch audits less than the client is built from, more
@@ -209,33 +233,14 @@ type LockedPackage = (String, String, Option<String>);
 #[test]
 fn the_client_lock_holds_exactly_the_packages_of_the_client_graph() {
     let root = root();
-    let lock: toml::Value = toml::from_str(&read(&root.join("client-graph/Cargo.lock"))).unwrap();
-    let key = |name: &str, version: &str, source: Option<&str>| -> LockedPackage {
-        (
-            name.to_owned(),
-            version.to_owned(),
-            source.map(str::to_owned),
-        )
-    };
-    let locked: BTreeSet<LockedPackage> = lock["package"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|p| {
-            key(
-                p["name"].as_str().unwrap(),
-                p["version"].as_str().unwrap(),
-                p.get("source").and_then(toml::Value::as_str),
-            )
-        })
-        .collect();
+    let locked = locked_packages(&root.join("client-graph/Cargo.lock"));
     let graph = client_graph(root);
     let built: BTreeSet<LockedPackage> = graph["packages"]
         .as_array()
         .unwrap()
         .iter()
         .map(|p| {
-            key(
+            package_key(
                 p["name"].as_str().unwrap(),
                 p["version"].as_str().unwrap(),
                 p["source"].as_str(),
@@ -251,6 +256,25 @@ fn the_client_lock_holds_exactly_the_packages_of_the_client_graph() {
          graph {}: {extra:?}",
         missing.len(),
         extra.len()
+    );
+}
+
+/// The patched differential fixture shares the shipped client's dependency pins. Its upstream
+/// baseline and the rest of the IronRDP workspace are checked by tests/client-rsa/run.sh.
+#[test]
+fn the_patched_rsa_fixture_uses_the_shipped_client_pins() {
+    let root = root();
+    let client = locked_packages(&root.join("client-graph/Cargo.lock"));
+    let fixture = locked_packages(&root.join("tests/client-rsa/after.lock"));
+    let client_names: BTreeSet<_> = client.iter().map(|(name, ..)| name).collect();
+    let mismatched: Vec<_> = fixture
+        .iter()
+        .filter(|package| client_names.contains(&package.0) && !client.contains(*package))
+        .collect();
+    assert!(
+        mismatched.is_empty(),
+        "tests/client-rsa/after.lock has different pins for shipped packages: {mismatched:?}. \
+         Refresh both fixture locks with tests/client-rsa/run.sh --update-locks."
     );
 }
 
