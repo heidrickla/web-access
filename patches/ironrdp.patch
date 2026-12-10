@@ -1,5 +1,5 @@
 diff --git a/Cargo.lock b/Cargo.lock
-index f4aa7b3..bbfde11 100644
+index f4aa7b3..a6e0175 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
 @@ -182,15 +182,6 @@ version = "0.2.2"
@@ -106,6 +106,18 @@ index f4aa7b3..bbfde11 100644
  ]
  
  [[package]]
+@@ -1605,9 +1576,9 @@ checksum = "d0881ea181b1df73ff77ffaaf9c7544ecc11e82fba9b5f27b262a3c73a332555"
+ 
+ [[package]]
+ name = "ecdsa"
+-version = "0.17.0"
++version = "0.17.1"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "c0681a4fc24c767085329728d8dfba959af91228aa4610cca4f8ce317ba46ae0"
++checksum = "b31635845eb6b8be1cc614f7362b617641f5cac177e88da15cc759461c832d53"
+ dependencies = [
+  "der 0.8.3",
+  "digest 0.11.3",
 @@ -1856,9 +1827,9 @@ checksum = "aa9a19cbb55df58761df49b23516a86d432839add4af60fc256da840f66ed35b"
  
  [[package]]
@@ -198,6 +210,18 @@ index f4aa7b3..bbfde11 100644
  dependencies = [
   "heapless",
  ]
+@@ -5149,9 +5092,9 @@ dependencies = [
+ 
+ [[package]]
+ name = "p521"
+-version = "0.14.0"
++version = "0.14.1"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "4ad64cc32c2dc466317c12ee5853e61f159f9eab1fe7efade0395dc2e7b43449"
++checksum = "8e6634cd83c1e13e476d1ffefb06c9c070ec60c3f556cd6f5191fe495759dc08"
+ dependencies = [
+  "base16ct",
+  "ecdsa",
 @@ -5249,8 +5192,6 @@ checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
  [[package]]
  name = "picky"

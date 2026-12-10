@@ -11,9 +11,9 @@
 
 [package]
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.87"
 name = "ecdsa"
-version = "0.17.0"
+version = "0.17.1"
 authors = ["RustCrypto Developers"]
 build = false
 autolib = false
@@ -41,7 +41,6 @@ categories = [
 ]
 license = "Apache-2.0 OR MIT"
 repository = "https://github.com/RustCrypto/signatures"
-resolver = "2"
 
 [package.metadata.docs.rs]
 all-features = true
@@ -61,6 +60,7 @@ default = ["digest"]
 der = ["dep:der"]
 dev = [
     "algorithm",
+    "der",
     "digest/dev",
     "elliptic-curve/dev",
 ]
@@ -108,7 +108,7 @@ optional = true
 default-features = false
 
 [dependencies.elliptic-curve]
-version = "0.14"
+version = "0.14.2"
 features = ["sec1"]
 default-features = false
 
@@ -143,7 +143,7 @@ version = "1.5"
 default-features = false
 
 [dev-dependencies.elliptic-curve]
-version = "0.14"
+version = "0.14.2"
 features = ["dev"]
 default-features = false
 

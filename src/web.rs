@@ -2720,7 +2720,7 @@ pub mod tests {
         for (path, recorded) in [
             (
                 "/ironrdp_web_bg.wasm",
-                "99da207c204cb916ee72a9906618dea366d893a7b338652f658d9263a2c0e752",
+                "f4c16265bc4437eb0af2c3bf3ba42dbc96f7e59bd30dd2c82454f98318357aa6",
             ),
             (
                 "/ironrdp_web.js",

@@ -11,9 +11,9 @@
 
 [package]
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.87"
 name = "p521"
-version = "0.14.0"
+version = "0.14.1"
 authors = ["RustCrypto Developers"]
 build = false
 autolib = false
@@ -129,24 +129,26 @@ path = "tests/projective.rs"
 name = "field"
 path = "benches/field.rs"
 harness = false
+required-features = ["arithmetic"]
 
 [[bench]]
 name = "scalar"
 path = "benches/scalar.rs"
 harness = false
+required-features = ["arithmetic"]
 
 [dependencies.base16ct]
 version = "1"
 
 [dependencies.ecdsa-core]
-version = "0.17"
+version = "0.17.1"
 features = ["der"]
 optional = true
 default-features = false
 package = "ecdsa"
 
 [dependencies.elliptic-curve]
-version = "0.14.1"
+version = "0.14.3"
 features = ["sec1"]
 default-features = false
 
@@ -185,7 +187,7 @@ default-features = false
 version = "0.7"
 
 [dev-dependencies.ecdsa-core]
-version = "0.17"
+version = "0.17.1"
 features = ["dev"]
 default-features = false
 package = "ecdsa"

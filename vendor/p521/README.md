@@ -11,6 +11,47 @@ Pure Rust implementation of the NIST P-521 (a.k.a. secp521r1) elliptic curve.
 
 [Documentation][docs-link]
 
+## 🚨WARNING: P-521 keys used with prehash signing may need to be rotated!
+
+**Rotate a P-521 key before signing again if any signer used it with `ecdsa`
+0.17.0-rc.23 or 0.17.0 to deterministically sign a prehash of 66 bytes or more,
+or if you cannot rule out that use.**
+
+**Keys used exclusively for ordinary P-521/SHA-512 signing can stay in use.**
+`Signer::sign` hashes messages of any length to 64 bytes. The same guidance
+applies if every prehash signed deterministically with the key was at most
+65 bytes, including an unpadded SHA-512 digest passed to `sign_prehash`.
+
+Check the resolved `ecdsa` version in `Cargo.lock` for each signer that shared
+the key, including applications using `p521` 0.14.0. Applications on `p521` 0.14.0
+can select the fix with `cargo update -p ecdsa --precise 0.17.1`.
+
+The affected path includes `PrehashSigner::sign_prehash`,
+`SigningKey::sign_prehash_recoverable`, and `DigestSigner` with a digest that
+produces 66 bytes or more. Left-padding a SHA-512 digest to 66 bytes also
+takes this path. Pass the original 64-byte digest to the prehash API.
+
+On an affected version, an attacker who can obtain signatures on two specially
+chosen long prehashes can force RFC 6979 nonce reuse and recover the key.
+Constructing such a pair by choosing messages for a fixed cryptographic hash
+would require two distinct digest outputs that RFC 6979 maps to the same nonce
+input.
+
+Across the upgrade, signing the same long prehash once with each version can
+expose the key to anyone with both signatures and the prehash. For example,
+this can happen with `DigestSigner` when the same key signs the same message
+on both versions using SHAKE256 configured for 66 bytes of output. An old
+signature on a specially chosen long prehash can also share a nonce with an
+ordinary SHA-512 signature under the same key.
+
+For keys requiring rotation, stop all old signers, update the resolved
+`ecdsa` dependency to 0.17.1 or later, and resume signing with a fresh key.
+Replace or revoke the old signing credential wherever it is trusted.
+
+Fresh randomized signing avoids this deterministic nonce reuse. Old signatures
+over long prehashes, including randomized signatures, can still fail
+verification after the upgrade. See [the original report][p521-prehash].
+
 ## ⚠️ Security Warning
 
 The elliptic curve arithmetic contained in this crate has never been
@@ -28,61 +69,6 @@ USE AT YOUR OWN RISK!
 - [Elliptic Curve Diffie-Hellman (ECDH)][ECDH]: gated under the `ecdh` feature.
 - [Elliptic Curve Digital Signature Algorithm (ECDSA)][ECDSA]: gated under the
   `ecdsa` feature.
-
-## PKCS#8 Key Encoding
-
-PKCS#8 is a private key format with support for multiple algorithms. It can be
-encoded as binary DER or text PEM.
-
-You can recognize PEM encoded PKCS#8 private keys because they do not have an
-algorithm name in the type label, e.g.:
-
-```text
------BEGIN PRIVATE KEY-----
-```
-
-PKCS#8 support is gated under the `pkcs8` feature. The `pem` feature, which is
-enabled by default, adds PEM decoding and also enables `pkcs8`.
-
-The same pattern is used by the other curve crates in this repository which
-re-export `pkcs8`.
-
-The following traits can be used to decode/encode secret and public keys as
-PKCS#8/SPKI. Note that [`pkcs8`] is re-exported from `p521` when the `pkcs8`
-feature is enabled:
-
-- [`pkcs8::DecodePrivateKey`]: decode private keys from PKCS#8
-- [`pkcs8::EncodePrivateKey`]: encode private keys to PKCS#8
-- [`pkcs8::DecodePublicKey`]: decode public keys from SPKI
-- [`pkcs8::EncodePublicKey`]: encode public keys to SPKI
-
-For private keys, [`SecretKey::from_der`] and [`SecretKey::from_pem`] provide
-convenience methods which can decode PKCS#8 keys. Use the trait methods above
-when the input is expected to be specifically PKCS#8.
-
-### Example
-
-```rust
-# fn main() -> Result<(), Box<dyn std::error::Error>> {
-# #[cfg(feature = "pem")]
-# {
-use p521::SecretKey;
-
-// WARNING: Do not hardcode private keys in your source code. This is for demonstration purposes only.
-let pem = r#"-----BEGIN PRIVATE KEY-----
-MIHuAgEAMBAGByqGSM49AgEGBSuBBAAjBIHWMIHTAgEBBEIByaZTgvsr3gfiXU71
-+Au6v1YYaPtUWe4FCJ38cCutPzCvcwvPHV2nGcoPhYsBH//k6csxIXM8QA7iOgyg
-PlcACgWhgYkDgYYABABr4iMOYmF94apb1qW8QWvU7dzvyO1ViCmIjYIE9sELyDJc
-ZH18n2gLXxV3ixCUONKI7zRNXKZK8yehHvkeRK1nFwDRl3sC7JFsxGoypRgwZjyU
-wlSMrGNHcHqvicQG5RhY23YF/kLB397onuEibmoDhiknKcnuRgFQ7atqU5Grcz+Y
-LQ==
------END PRIVATE KEY-----"#;
-let secret_key = SecretKey::from_pem(pem)?;
-# let _ = secret_key;
-# }
-# Ok(())
-# }
-```
 
 ## About P-521
 
@@ -113,16 +99,17 @@ dual licensed as above, without any additional terms or conditions.
 [crate-link]: https://crates.io/crates/p521
 [docs-image]: https://docs.rs/p521/badge.svg
 [docs-link]: https://docs.rs/p521/
-[build-image]: https://github.com/RustCrypto/elliptic-curves/actions/workflows/p521.yml/badge.svg
+[build-image]: https://github.com/RustCrypto/elliptic-curves/actions/workflows/p521.yml/badge.svg?branch=master&event=push
 [build-link]: https://github.com/RustCrypto/elliptic-curves/actions/workflows/p521.yml
 [license-image]: https://img.shields.io/badge/license-Apache2.0/MIT-blue.svg
-[rustc-image]: https://img.shields.io/badge/rustc-1.85+-blue.svg
+[rustc-image]: https://img.shields.io/badge/rustc-1.87+-blue.svg
 [chat-image]: https://img.shields.io/badge/zulip-join_chat-blue.svg
 [chat-link]: https://rustcrypto.zulipchat.com/#narrow/stream/260040-elliptic-curves
 
 [//]: # (links)
 
 [RustCrypto]: https://github.com/rustcrypto/
+[p521-prehash]: https://github.com/RustCrypto/signatures/issues/1450
 [`elliptic-curve`]: https://github.com/RustCrypto/traits/tree/master/elliptic-curve
 [ECDH]: https://en.wikipedia.org/wiki/Elliptic-curve_Diffie-Hellman
 [ECDSA]: https://en.wikipedia.org/wiki/Elliptic_Curve_Digital_Signature_Algorithm
