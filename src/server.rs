@@ -1802,10 +1802,13 @@ mod tests {
             &path,
             &FixedSocketBudget::for_test(),
             async move {
+                let (started, running) = tokio::sync::oneshot::channel();
                 tokio::task::spawn_blocking(move || {
+                    started.send(()).unwrap();
                     std::thread::sleep(Duration::from_millis(300));
                     *seen2.lock().unwrap() = Some(lock_for(&path2).is_err());
                 });
+                running.await.unwrap();
             },
             || {},
         )
