@@ -158,6 +158,7 @@ pub fn trust_anchor_subjects(store: &super::TrustStore) -> Vec<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::crypto::test_support::CertificateSigner;
     use crate::crypto::verify::SignaturePolicy;
 
     /// Build (issuer, leaf) where the leaf is signed by the issuer with SHA-1
@@ -167,27 +168,22 @@ mod tests {
     fn issuer_and_sha1_leaf() -> (Certificate, Certificate) {
         use der::asn1::BitString;
         use der::{Any, Decode};
-        use rsa::pkcs1v15::SigningKey;
-        use rsa::signature::Keypair;
-        use rsa::{Pkcs1v15Sign, RsaPrivateKey};
+        use rsa::{Pkcs1v15Sign, PrivateKey};
         use sha1::{Digest, Sha1};
-        use sha2::Sha256;
         use spki::AlgorithmIdentifierOwned;
         use x509_cert::builder::{Builder, CertificateBuilder, Profile};
         use x509_cert::name::Name;
         use x509_cert::serial_number::SerialNumber;
-        use x509_cert::spki::SubjectPublicKeyInfoOwned;
         use x509_cert::time::Validity;
 
-        let mut rng = rand::thread_rng();
+        let mut rng = rand::rng();
         let validity =
             Validity::from_now(std::time::Duration::from_secs(3650 * 24 * 3600)).unwrap();
 
         // Self-signed SHA-256 issuer.
-        let issuer_key = RsaPrivateKey::new(&mut rng, 2048).unwrap();
-        let issuer_signer = SigningKey::<Sha256>::new(issuer_key.clone());
-        let issuer_spki =
-            SubjectPublicKeyInfoOwned::from_key(issuer_signer.verifying_key()).unwrap();
+        let issuer_key = PrivateKey::new(&mut rng, 2048).unwrap();
+        let issuer_signer = CertificateSigner::new(issuer_key.clone());
+        let issuer_spki = CertificateSigner::public_key_info(&issuer_key).unwrap();
         let issuer_name: Name = "CN=Legacy Issuer,O=tsp-ltv tests".parse().unwrap();
         let issuer = CertificateBuilder::new(
             Profile::Root,
@@ -203,11 +199,8 @@ mod tests {
 
         // Leaf issued by the issuer; build a well-formed TBS with SHA-256, then
         // re-sign that TBS with the issuer key under SHA-1.
-        let leaf_key = RsaPrivateKey::new(&mut rng, 2048).unwrap();
-        let leaf_spki = SubjectPublicKeyInfoOwned::from_key(
-            SigningKey::<Sha256>::new(leaf_key).verifying_key(),
-        )
-        .unwrap();
+        let leaf_key = PrivateKey::new(&mut rng, 2048).unwrap();
+        let leaf_spki = CertificateSigner::public_key_info(&leaf_key).unwrap();
         let leaf_subject: Name = "CN=Legacy Leaf,O=tsp-ltv tests".parse().unwrap();
         let base = CertificateBuilder::new(
             Profile::Leaf {

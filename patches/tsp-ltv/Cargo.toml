@@ -158,21 +158,24 @@ version = "0.14"
 features = ["ecdsa"]
 
 [dev-dependencies.rand]
-version = "0.8"
+version = "0.10"
 
 [dev-dependencies.rcgen]
 version = "=0.13.2"
 
 [dev-dependencies.rsa]
-version = "0.9"
-features = ["sha2"]
+version = "0.10"
+features = ["pkcs1v15"]
 
 [dev-dependencies.sha1]
-version = "0.10"
+version = "0.11"
 features = ["oid"]
 
 [dev-dependencies.sha2]
-version = "0.10"
+version = "0.11"
+
+[dev-dependencies.signature]
+version = "2"
 
 [dev-dependencies.tempfile]
 version = "3"

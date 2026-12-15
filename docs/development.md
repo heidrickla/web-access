@@ -10,6 +10,8 @@ Fixes and features are welcome as pull requests. Open an issue first for anythin
 
 The dependency tree is vendored, so this builds with no network at all. `.cargo/config.toml` points Cargo at `vendor/`; `Cargo.lock` is committed, because vendoring without a lockfile pins nothing.
 
+When refreshing a library under `patches/`, leave out its standalone `Cargo.lock`. The proxy resolves those libraries through the root lock. The browser build applies `patches/ironrdp.patch` to the pinned IronRDP workspace and records the packages it builds in `client-graph/Cargo.lock`. Run `cargo test --locked --test patched_crates` to check the patch inputs and locks.
+
 Two settings keep the vendored tree intact:
 
 | Setting | Without it |

@@ -1039,10 +1039,10 @@ mod tests {
     /// given hash and salt length.
     fn pss_algid<D>(salt_len: u8) -> spki::AlgorithmIdentifierOwned
     where
-        D: const_oid::AssociatedOid,
+        D: rsa::pkcs8::AssociatedOid,
     {
-        use der::Encode;
         use rsa::pkcs1::RsaPssParams;
+        use rsa::pkcs8::der::Encode;
         let params = RsaPssParams::new::<D>(salt_len);
         let params_der = params.to_der().unwrap();
         spki::AlgorithmIdentifierOwned {
@@ -1060,8 +1060,8 @@ mod tests {
         use rsa::signature::{RandomizedSigner, SignatureEncoding};
         use sha2::Sha256;
 
-        let key = rsa::RsaPrivateKey::new(&mut rand::thread_rng(), 2048).unwrap();
-        let spki_der = rsa::RsaPublicKey::from(&key)
+        let key = rsa::PrivateKey::new(&mut rand::rng(), 2048).unwrap();
+        let spki_der = rsa::PublicKey::from(&key)
             .to_public_key_der()
             .unwrap()
             .as_bytes()
@@ -1069,7 +1069,7 @@ mod tests {
 
         let msg = b"tbs bytes to be signed with PSS";
         let signing = SigningKey::<Sha256>::new_with_salt_len(key, 48);
-        let sig = signing.sign_with_rng(&mut rand::thread_rng(), msg).to_vec();
+        let sig = signing.sign_with_rng(&mut rand::rng(), msg).to_vec();
 
         // Correct salt length declared -> verifies.
         let matching = verify_signature_by_algid(msg, &sig, &spki_der, &pss_algid::<Sha256>(48));

@@ -1581,6 +1581,7 @@ mod tests {
 
     // ── RFC 3161 token signature verification (C-1 fix) ──────────────────
 
+    use crate::crypto::test_support::CertificateSigner;
     use cms::cert::CertificateChoices;
     use cms::content_info::{CmsVersion, ContentInfo};
     use cms::signed_data::{
@@ -1589,7 +1590,7 @@ mod tests {
     use der::asn1::{Any, SetOfVec};
     use der::{Decode, Tag};
     use rsa::pkcs8::DecodePrivateKey;
-    use rsa::RsaPrivateKey;
+    use rsa::PrivateKey;
     use spki::AlgorithmIdentifierOwned;
     use std::sync::OnceLock;
     use x509_cert::attr::Attribute;
@@ -1613,16 +1614,16 @@ mod tests {
         Certificate::from_der(&der).unwrap()
     }
 
-    fn load_key(pem: &str) -> RsaPrivateKey {
+    fn load_key(pem: &str) -> PrivateKey {
         let der = pem_rfc7468::decode_vec(pem.as_bytes()).unwrap().1;
-        RsaPrivateKey::from_pkcs8_der(&der).unwrap()
+        PrivateKey::from_pkcs8_der(&der).unwrap()
     }
 
     fn intermediate_cert() -> Certificate {
         load_cert(INTERMEDIATE_CERT_PEM)
     }
 
-    fn intermediate_key() -> RsaPrivateKey {
+    fn intermediate_key() -> PrivateKey {
         load_key(INTERMEDIATE_KEY_PEM)
     }
 
@@ -1632,32 +1633,26 @@ mod tests {
     /// intermediate CA, so it chains to the committed test root.
     struct TsaIdentity {
         cert: Certificate,
-        key: RsaPrivateKey,
+        key: PrivateKey,
     }
 
     fn tsa_identity() -> &'static TsaIdentity {
-        use rsa::pkcs1v15::SigningKey;
-        use rsa::signature::Keypair;
-        use sha2::Sha256;
         use x509_cert::builder::{Builder, CertificateBuilder, Profile};
         use x509_cert::ext::pkix::ExtendedKeyUsage;
         use x509_cert::name::Name;
         use x509_cert::serial_number::SerialNumber;
-        use x509_cert::spki::SubjectPublicKeyInfoOwned;
         use x509_cert::time::Validity;
 
         static ID: OnceLock<TsaIdentity> = OnceLock::new();
         ID.get_or_init(|| {
             // Generate the TSA keypair at runtime.
-            let mut rng = rand::thread_rng();
-            let tsa_key = RsaPrivateKey::new(&mut rng, 2048).expect("RSA keygen");
-            let tsa_signing = SigningKey::<Sha256>::new(tsa_key.clone());
-            let spki = SubjectPublicKeyInfoOwned::from_key(tsa_signing.verifying_key())
-                .expect("SPKI from key");
+            let mut rng = rand::rng();
+            let tsa_key = PrivateKey::new(&mut rng, 2048).expect("RSA keygen");
+            let spki = CertificateSigner::public_key_info(&tsa_key).expect("SPKI from key");
 
             // Issue the TSA cert from the committed intermediate CA.
             let issuer = intermediate_cert();
-            let ca_signer = SigningKey::<Sha256>::new(intermediate_key());
+            let ca_signer = CertificateSigner::new(intermediate_key());
             let profile = Profile::Leaf {
                 issuer: issuer.tbs_certificate.subject.clone(),
                 enable_key_agreement: false,
@@ -1676,9 +1671,7 @@ mod tests {
             builder
                 .add_extension(&ExtendedKeyUsage(vec![ID_KP_TIME_STAMPING]))
                 .expect("add EKU");
-            let cert = builder
-                .build::<rsa::pkcs1v15::Signature>()
-                .expect("sign cert");
+            let cert = builder.build().expect("sign cert");
 
             TsaIdentity { cert, key: tsa_key }
         })
@@ -1688,7 +1681,7 @@ mod tests {
         tsa_identity().cert.clone()
     }
 
-    fn tsa_key() -> RsaPrivateKey {
+    fn tsa_key() -> PrivateKey {
         tsa_identity().key.clone()
     }
 
@@ -1763,7 +1756,7 @@ mod tests {
     /// so the token's signature will not verify.
     fn build_signed_token(
         signer_cert: &Certificate,
-        signer_key: &RsaPrivateKey,
+        signer_key: &PrivateKey,
         extra_certs: &[Certificate],
         hash: &[u8],
         nonce: u64,
@@ -1787,7 +1780,7 @@ mod tests {
     #[allow(clippy::too_many_arguments)]
     fn build_signed_token_gt(
         signer_cert: &Certificate,
-        signer_key: &RsaPrivateKey,
+        signer_key: &PrivateKey,
         extra_certs: &[Certificate],
         hash: &[u8],
         nonce: u64,
@@ -2078,20 +2071,16 @@ mod tests {
         // runs on the always-compiled CMS path (no trust store, no `ltv`), so
         // it proves both build configurations enforce the TSA-must-not-be-a-CA
         // requirement (PR #17 review).
-        use rsa::pkcs1v15::SigningKey;
-        use rsa::signature::Keypair;
-        use sha2::Sha256;
         use x509_cert::builder::{Builder, CertificateBuilder, Profile};
         use x509_cert::ext::pkix::ExtendedKeyUsage;
         use x509_cert::name::Name;
         use x509_cert::serial_number::SerialNumber;
-        use x509_cert::spki::SubjectPublicKeyInfoOwned;
         use x509_cert::time::Validity;
 
-        let mut rng = rand::thread_rng();
-        let ca_key = RsaPrivateKey::new(&mut rng, 2048).expect("RSA keygen");
-        let ca_signing = SigningKey::<Sha256>::new(ca_key.clone());
-        let spki = SubjectPublicKeyInfoOwned::from_key(ca_signing.verifying_key()).expect("SPKI");
+        let mut rng = rand::rng();
+        let ca_key = PrivateKey::new(&mut rng, 2048).expect("RSA keygen");
+        let ca_signing = CertificateSigner::new(ca_key.clone());
+        let spki = CertificateSigner::public_key_info(&ca_key).expect("SPKI");
         let subject: Name = "CN=Rogue CA TSA,O=tsp-ltv tests".parse().unwrap();
         let validity =
             Validity::from_now(std::time::Duration::from_secs(3650 * 24 * 3600)).unwrap();
@@ -2108,9 +2097,7 @@ mod tests {
         builder
             .add_extension(&ExtendedKeyUsage(vec![ID_KP_TIME_STAMPING]))
             .expect("add EKU");
-        let ca_cert = builder
-            .build::<rsa::pkcs1v15::Signature>()
-            .expect("sign cert");
+        let ca_cert = builder.build().expect("sign cert");
 
         let hash = vec![0x66u8; 32];
         let token = build_signed_token(&ca_cert, &ca_key, &[], &hash, 1, false);
@@ -2208,9 +2195,10 @@ mod tests {
     /// the given hash and salt length, mirroring what a TSA emits.
     fn pss_algid<D>(salt_len: u8) -> AlgorithmIdentifierOwned
     where
-        D: const_oid::AssociatedOid,
+        D: rsa::pkcs8::AssociatedOid,
     {
         use rsa::pkcs1::RsaPssParams;
+        use rsa::pkcs8::der::Encode;
         let params = RsaPssParams::new::<D>(salt_len);
         let params_der = params.to_der().unwrap();
         AlgorithmIdentifierOwned {
@@ -2227,7 +2215,7 @@ mod tests {
         use sha2::Sha256;
 
         let key = tsa_key();
-        let spki_der = rsa::RsaPublicKey::from(&key)
+        let spki_der = rsa::PublicKey::from(&key)
             .to_public_key_der()
             .unwrap()
             .as_bytes()
@@ -2236,7 +2224,7 @@ mod tests {
         // Sign with RSA-PSS / SHA-256 using the default salt length (= 32).
         let signing = SigningKey::<Sha256>::new(key);
         let msg = b"the DER-encoded signed attributes";
-        let mut rng = rand::thread_rng();
+        let mut rng = rand::rng();
         let sig = signing.sign_with_rng(&mut rng, msg).to_vec();
 
         let algid = pss_algid::<Sha256>(32);
@@ -2264,7 +2252,7 @@ mod tests {
         use sha2::Sha256;
 
         let key = tsa_key();
-        let spki_der = rsa::RsaPublicKey::from(&key)
+        let spki_der = rsa::PublicKey::from(&key)
             .to_public_key_der()
             .unwrap()
             .as_bytes()
@@ -2273,7 +2261,7 @@ mod tests {
         // Sign with a 48-byte salt (default for SHA-256 is 32).
         let signing = SigningKey::<Sha256>::new_with_salt_len(key, 48);
         let msg = b"the DER-encoded signed attributes";
-        let mut rng = rand::thread_rng();
+        let mut rng = rand::rng();
         let sig = signing.sign_with_rng(&mut rng, msg).to_vec();
 
         // With the matching saltLength in the params, verification succeeds.
@@ -2324,7 +2312,7 @@ mod tests {
         use sha2::Sha256;
 
         let key = tsa_key();
-        let spki_der = rsa::RsaPublicKey::from(&key)
+        let spki_der = rsa::PublicKey::from(&key)
             .to_public_key_der()
             .unwrap()
             .as_bytes()
@@ -2413,26 +2401,22 @@ mod tests {
         use crate::crypto::verify::SignaturePolicy;
         use der::asn1::BitString;
         use der::{Any, Decode, Encode};
-        use rsa::pkcs1v15::SigningKey;
-        use rsa::signature::Keypair;
-        use rsa::{Pkcs1v15Sign, RsaPrivateKey};
+        use rsa::{Pkcs1v15Sign, PrivateKey};
         use sha1::{Digest as _, Sha1};
-        use sha2::Sha256;
         use spki::AlgorithmIdentifierOwned;
         use x509_cert::builder::{Builder, CertificateBuilder, Profile};
         use x509_cert::name::Name;
         use x509_cert::serial_number::SerialNumber;
-        use x509_cert::spki::SubjectPublicKeyInfoOwned;
         use x509_cert::time::Validity;
 
-        let mut rng = rand::thread_rng();
+        let mut rng = rand::rng();
         let validity =
             Validity::from_now(std::time::Duration::from_secs(3650 * 24 * 3600)).unwrap();
         let issuer_name: Name = "CN=Ambiguous Issuer,O=tsp-ltv tests".parse().unwrap();
 
-        let self_signed = |name: &Name, key: &RsaPrivateKey, serial: u8| {
-            let signer = SigningKey::<Sha256>::new(key.clone());
-            let spki = SubjectPublicKeyInfoOwned::from_key(signer.verifying_key()).unwrap();
+        let self_signed = |name: &Name, key: &PrivateKey, serial: u8| {
+            let signer = CertificateSigner::new(key.clone());
+            let spki = CertificateSigner::public_key_info(key).unwrap();
             CertificateBuilder::new(
                 Profile::Root,
                 SerialNumber::new(&[serial]).unwrap(),
@@ -2447,18 +2431,15 @@ mod tests {
         };
 
         // Real issuer and a decoy sharing the same subject but a different key.
-        let real_key = RsaPrivateKey::new(&mut rng, 2048).unwrap();
+        let real_key = PrivateKey::new(&mut rng, 2048).unwrap();
         let real_issuer = self_signed(&issuer_name, &real_key, 0x01);
-        let decoy_key = RsaPrivateKey::new(&mut rng, 2048).unwrap();
+        let decoy_key = PrivateKey::new(&mut rng, 2048).unwrap();
         let decoy = self_signed(&issuer_name, &decoy_key, 0x02);
 
         // Leaf issued by the real issuer, re-signed with SHA-1.
-        let leaf_key = RsaPrivateKey::new(&mut rng, 2048).unwrap();
-        let leaf_spki = SubjectPublicKeyInfoOwned::from_key(
-            SigningKey::<Sha256>::new(leaf_key).verifying_key(),
-        )
-        .unwrap();
-        let real_signer = SigningKey::<Sha256>::new(real_key.clone());
+        let leaf_key = PrivateKey::new(&mut rng, 2048).unwrap();
+        let leaf_spki = CertificateSigner::public_key_info(&leaf_key).unwrap();
+        let real_signer = CertificateSigner::new(real_key.clone());
         let base = CertificateBuilder::new(
             Profile::Leaf {
                 issuer: issuer_name.clone(),

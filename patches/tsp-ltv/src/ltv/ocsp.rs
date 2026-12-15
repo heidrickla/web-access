@@ -2002,7 +2002,7 @@ mod tests {
         let key_der = pem_rfc7468::decode_vec(issuer_key_pem.as_bytes())
             .unwrap()
             .1;
-        let private_key = rsa::RsaPrivateKey::from_pkcs8_der(&key_der).unwrap();
+        let private_key = rsa::PrivateKey::from_pkcs8_der(&key_der).unwrap();
         let signing_key = SigningKey::<Sha256>::new(private_key);
         let signature: rsa::pkcs1v15::Signature = signing_key.sign(&tbs_der);
         let sig_bytes = signature.to_vec();

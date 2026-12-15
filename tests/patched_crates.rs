@@ -181,22 +181,25 @@ fn the_client_graph_was_resolved_from_the_committed_inputs() {
     );
 }
 
-/// .cargo/config.toml makes vendor/ the only crates.io source for every directory of the checkout,
-/// and vendor/ holds the proxy's graph alone, so a lock beside a client patch cannot resolve here
-/// (the security watch audits each Cargo.lock in its own directory with --locked). The client's
-/// patched crates are resolved by IronRDP's lock in patches/ironrdp.patch, and CI checks that graph.
+/// A patch is a library input. Cargo resolves it in the consuming workspace, with the
+/// proxy lock or IronRDP's lock. Standalone upstream locks describe a different build.
 #[test]
-fn a_client_patch_carries_no_lock_of_its_own() {
-    let root = root();
-    for krate in build_setting(root, "CLIENT_PATCHES").split_whitespace() {
-        let lock = root.join("patches").join(krate).join("Cargo.lock");
-        assert!(
-            !lock.exists(),
-            "{} cannot resolve against vendor/; the client graph is IronRDP's lock in \
-             patches/ironrdp.patch",
-            lock.display()
-        );
+fn patches_use_their_consumers_lockfiles() {
+    let mut stray = Vec::new();
+    for entry in std::fs::read_dir(root().join("patches")).unwrap() {
+        let path = entry.unwrap().path();
+        if !path.join("Cargo.toml").is_file() {
+            continue;
+        }
+        let lock = path.join("Cargo.lock");
+        if lock.try_exists().unwrap() {
+            stray.push(lock);
+        }
     }
+    assert!(
+        stray.is_empty(),
+        "keep only the consuming workspace locks, omit standalone patch locks: {stray:?}"
+    );
 }
 
 /// (name, version, source) of each package; a path package has no source.

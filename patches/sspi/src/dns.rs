@@ -353,14 +353,11 @@ cfg_if::cfg_if! {
 cfg_if::cfg_if! {
     if #[cfg(feature="dns_resolver")] {
         use hickory_resolver::TokioResolver;
-        use hickory_resolver::system_conf::read_system_conf;
-        use hickory_resolver::config::{ResolverConfig, NameServerConfig, ResolverOpts};
-        use hickory_resolver::proto::xfer::Protocol;
-        use hickory_resolver::name_server::GenericConnector;
-        use hickory_proto::runtime::TokioRuntimeProvider;
-        use std::env;
-        use std::net::{IpAddr,SocketAddr};
-        use std::str::FromStr;
+        use hickory_resolver::config::{ConnectionConfig, NameServerConfig, ResolverConfig};
+        #[cfg(not(target_os="windows"))]
+        use hickory_resolver::config::ResolverOpts;
+        use hickory_resolver::net::runtime::TokioRuntimeProvider;
+        use hickory_resolver::proto::rr::RData;
         use url::Url;
 
         fn get_dns_name_server_from_url(url: &str) -> Option<NameServerConfig> {
@@ -370,89 +367,94 @@ cfg_if::cfg_if! {
                 url.to_string()
             };
 
-            if let Ok(url) = Url::parse(&url)
-                && let Some(url_host) = url.host_str() {
-                    let url_port = url.port().unwrap_or(53);
-                    let protocol = match url.scheme().to_lowercase().as_str() {
-                        "tcp" => Protocol::Tcp,
-                        "udp" => Protocol::Udp,
-                        _ => Protocol::Udp,
-                    };
-                    if let Ok(ip_addr) = IpAddr::from_str(url_host) {
-                        let socket_addr = SocketAddr::new(ip_addr, url_port);
-                        return Some(NameServerConfig {
-                            socket_addr,
-                            protocol,
-                            tls_dns_name: None,
-                            trust_negative_responses: false,
-                            http_endpoint: None,
-                            bind_addr: None
-                        });
-                    }
-                }
-
-            None
+            let url = Url::parse(&url).ok()?;
+            let ip = url.host_str()?.parse().ok()?;
+            let mut connection = if url.scheme() == "tcp" {
+                ConnectionConfig::tcp()
+            } else {
+                ConnectionConfig::udp()
+            };
+            if let Some(port) = url.port() {
+                connection.port = port;
+            }
+            Some(NameServerConfig::new(ip, false, vec![connection]))
         }
 
-        fn get_dns_resolver_from_name_servers(name_servers: Vec<String>) -> TokioResolver {
-            let mut resolver_config = ResolverConfig::new();
-
-            for name_server_url in name_servers {
-                if let Some(name_server) = get_dns_name_server_from_url(&name_server_url) {
-                    resolver_config.add_name_server(name_server);
-                }
-            }
-
-            let mut resolver_options = ResolverOpts::default();
-            resolver_options.validate = false;
-
-            TokioResolver::builder_with_config(resolver_config, GenericConnector::new(TokioRuntimeProvider::new()))
-                .with_options(resolver_options)
-                .build()
+        fn get_dns_resolver_from_name_servers<'a>(name_servers: impl Iterator<Item = &'a str>) -> Option<TokioResolver> {
+            let config = ResolverConfig::from_name_servers(name_servers.filter_map(get_dns_name_server_from_url).collect());
+            TokioResolver::builder_with_config(config, TokioRuntimeProvider::default()).build().ok()
         }
 
         #[cfg(target_os="windows")]
         fn get_dns_resolver(domain: &str) -> Option<TokioResolver> {
             let name_servers = get_name_servers_for_domain(domain);
-            Some(get_dns_resolver_from_name_servers(name_servers))
+            get_dns_resolver_from_name_servers(name_servers.iter().map(String::as_str))
         }
 
         #[cfg(not(target_os="windows"))]
         fn get_dns_resolver(_domain: &str) -> Option<TokioResolver> {
-            if let Ok(name_server_list) = env::var("SSPI_DNS_URL") {
-                let name_servers: Vec<String> = name_server_list
-                    .split(',').map(|c|c.trim()).filter(|x| !x.is_empty()).map(String::from).collect();
-                Some(get_dns_resolver_from_name_servers(name_servers))
-            } else if let Ok((resolver_config, resolver_options)) = read_system_conf() {
-                Some(TokioResolver::builder_with_config(resolver_config, GenericConnector::new(TokioRuntimeProvider::new()))
-                    .with_options(resolver_options)
-                    .build())
-            } else {
-                None
+            if let Ok(name_server_list) = std::env::var("SSPI_DNS_URL") {
+                return get_dns_resolver_from_name_servers(name_server_list.split(',').map(str::trim));
             }
+
+            let (mut config, options) = get_system_dns_config()?;
+            for server in &mut config.name_servers {
+                server.trust_negative_responses = false;
+            }
+            TokioResolver::builder_with_config(config, TokioRuntimeProvider::default())
+                .with_options(options)
+                .build()
+                .ok()
+        }
+
+        #[cfg(not(any(target_os="windows", target_os="android")))]
+        fn get_system_dns_config() -> Option<(ResolverConfig, ResolverOpts)> {
+            hickory_resolver::system_conf::read_system_conf().ok()
+        }
+
+        #[cfg(target_os="android")]
+        fn get_system_dns_config() -> Option<(ResolverConfig, ResolverOpts)> {
+            use hickory_resolver::proto::rr::Name;
+            use std::time::Duration;
+
+            // Keep resolv.conf support for native Android processes without a Java context.
+            let contents = std::fs::read_to_string("/etc/resolv.conf").ok()?;
+            let parsed = resolv_conf::Config::parse(contents).ok()?;
+            if parsed.nameservers.is_empty() {
+                return None;
+            }
+            let servers = parsed.nameservers.iter().map(|ip| NameServerConfig::udp_and_tcp(ip.into())).collect();
+            let domain = parsed.get_system_domain().and_then(|name| name.parse::<Name>().ok());
+            let search = parsed.get_last_search_or_domain()
+                .filter(|name| *name != "--")
+                .map(Name::from_str_relaxed)
+                .collect::<Result<Vec<_>, _>>()
+                .ok()?;
+
+            let config = ResolverConfig::from_parts(domain, search, servers);
+            let mut options = ResolverOpts::default();
+            options.ndots = usize::try_from(parsed.ndots).ok()?;
+            options.timeout = Duration::from_secs(u64::from(parsed.timeout));
+            options.attempts = usize::try_from(parsed.attempts).ok()?;
+            options.edns0 = parsed.edns0;
+            Some((config, options))
         }
 
         pub(crate) fn detect_kdc_hosts_from_dns_resolver(domain: &str) -> Vec<String> {
             let mut kdc_hosts = Vec::new();
 
             if let Some(resolver) = get_dns_resolver(domain) {
-                if let Ok(records) = execute_future(resolver.srv_lookup(format!("_kerberos._tcp.{domain}"))) {
-                    for record in records {
-                        let port = record.port();
-                        let target_name = record.target().to_string();
-                        let target_name = target_name.trim_end_matches('.').to_string();
-                        let kdc_host = format!("tcp://{}:{}", target_name, port);
-                        kdc_hosts.push(kdc_host);
-                    }
-                }
-
-                if let Ok(records) = execute_future(resolver.srv_lookup(format!("_kerberos._udp.{domain}"))) {
-                    for record in records {
-                        let port = record.port();
-                        let target_name = record.target().to_string();
-                        let target_name = target_name.trim_end_matches('.').to_string();
-                        let kdc_host = format!("udp://{}:{}", target_name, port);
-                        kdc_hosts.push(kdc_host);
+                for protocol in ["tcp", "udp"] {
+                    if let Ok(lookup) = execute_future(resolver.srv_lookup(format!("_kerberos._{protocol}.{domain}"))) {
+                        kdc_hosts.extend(lookup.answers().iter().filter_map(|record| {
+                            if let RData::SRV(record) = &record.data {
+                                let target = record.target.to_string();
+                                let target = target.trim_end_matches('.');
+                                Some(format!("{protocol}://{target}:{}", record.port))
+                            } else {
+                                None
+                            }
+                        }));
                     }
                 }
             }
