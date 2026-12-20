@@ -1979,7 +1979,12 @@ mod tests {
             app.store.flag(META_FREEZE_PENDING).unwrap(),
             "the freeze stopped being pending before the archive was handed over"
         );
+        assert!(
+            app.export_lock.try_lock().is_err(),
+            "the next export could start before the archive was handed over"
+        );
         delivery.hand_over().await.unwrap();
+        assert!(app.export_lock.try_lock().is_ok());
         assert!(
             !app.store.flag(META_FREEZE_PENDING).unwrap(),
             "a handed-over freeze stayed pending"
@@ -2011,28 +2016,40 @@ mod tests {
     #[tokio::test]
     async fn a_delivery_lifts_its_freeze_unless_handed_over() {
         let app = test_app();
-        let (_, cookie) = signed_in(&app, "boss");
-        app.vault.set_recovery(&app.store, None, PASS).unwrap();
-        let delivery = export_supervised(&app, token_of(&cookie), PASS.into(), true)
-            .await
-            .unwrap();
-        assert!(app.frozen());
-        drop(delivery);
+        let delivery = || {
+            let one = app.export_lock.clone().try_lock_owned().unwrap();
+            app.store.set_flag(META_FROZEN, true).unwrap();
+            app.store.set_flag(META_FREEZE_PENDING, true).unwrap();
+            Delivery {
+                export: migrate::Export {
+                    file_name: "delivery.zip".into(),
+                    bytes: Vec::new(),
+                    manifest: migrate::test_manifest(b""),
+                },
+                undo: Some(FreezeUndo(Some((app.clone(), app.generation(), one)))),
+            }
+        };
+        drop(delivery());
         assert!(
             app.export_lock.try_lock().is_err(),
             "the next export could start before the freeze was settled"
         );
-        until("the dropped archive lifts its freeze", || !app.frozen()).await;
-        until("the export lock comes free", || {
-            app.export_lock.try_lock().is_ok()
-        })
-        .await;
-        export_supervised(&app, token_of(&cookie), PASS.into(), true)
-            .await
-            .unwrap()
-            .into_export();
-        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let settled =
+            tokio::time::timeout(std::time::Duration::from_secs(30), app.export_lock.lock())
+                .await
+                .expect("the export lock did not come free");
+        assert!(!app.frozen(), "the dropped archive left its freeze");
+        assert!(!app.store.flag(META_FREEZE_PENDING).unwrap());
+        drop(settled);
+
+        let exported = delivery().hand_over().await.unwrap();
+        assert_eq!(exported.file_name, "delivery.zip");
+        assert!(
+            app.export_lock.try_lock().is_ok(),
+            "handover queued cleanup"
+        );
         assert!(app.frozen(), "a delivered export lost its freeze");
+        assert!(!app.store.flag(META_FREEZE_PENDING).unwrap());
     }
 
     /// An export whose database an import replaced after its snapshot records nothing in the new one.
@@ -2086,36 +2103,63 @@ mod tests {
         );
     }
 
-    /// Exports run one at a time. Timed against an unobstructed export on the same host.
-    #[tokio::test]
-    async fn exports_run_one_at_a_time() {
-        let app = test_app();
-        let (_, cookie) = signed_in(&app, "boss");
-        app.vault.set_recovery(&app.store, None, PASS).unwrap();
-        let start = std::time::Instant::now();
-        export_supervised(&app, token_of(&cookie), PASS.into(), false)
-            .await
+    /// A second export waits for the export lock before it can queue for the database gate.
+    #[test]
+    fn exports_run_one_at_a_time() {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .max_blocking_threads(1)
+            .build()
             .unwrap()
-            .into_export();
-        let unobstructed = start.elapsed();
+            .block_on(async {
+                let app = test_app();
+                let (_, cookie) = signed_in(&app, "boss");
+                app.vault.set_recovery(&app.store, None, PASS).unwrap();
 
-        let one = app.export_lock.lock().await;
-        let app2 = app.clone();
-        let token = token_of(&cookie);
-        let task =
-            tokio::spawn(async move { export_supervised(&app2, token, PASS.into(), true).await });
-        tokio::time::sleep(unobstructed * 3).await;
-        assert!(
-            !task.is_finished(),
-            "an export ran while another held the export lock"
-        );
-        assert!(
-            !app.frozen(),
-            "an export froze the proxy while another held the export lock"
-        );
-        drop(one);
-        task.await.unwrap().unwrap().into_export();
-        assert!(app.frozen());
+                let first = app.export_lock.lock().await;
+                let edit = app.gate.read().await;
+                let requester = Requester(Arc::new(AtomicBool::new(false)));
+                let mut second = std::pin::pin!(export_task(
+                    app.clone(),
+                    token_of(&cookie),
+                    PASS.into(),
+                    true,
+                    requester.0.clone(),
+                ));
+                assert!(futures_util::poll!(second.as_mut()).is_pending());
+                // The first poll submitted verification. The marker runs behind it
+                // on the only blocking worker.
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(30),
+                    tokio::task::spawn_blocking(|| {}),
+                )
+                .await
+                .expect("the blocking worker did not finish verification")
+                .unwrap();
+
+                assert!(futures_util::poll!(second.as_mut()).is_pending());
+                assert!(
+                    app.gate.try_read().is_ok(),
+                    "an export queued for the database gate before it held the export lock"
+                );
+                assert!(!app.frozen());
+                drop(first);
+                assert!(futures_util::poll!(second.as_mut()).is_pending());
+                assert!(
+                    app.gate.try_read().is_err(),
+                    "the second export did not advance to the database gate"
+                );
+                assert!(!app.frozen());
+
+                drop(requester);
+                drop(edit);
+                let Err(error) = second.await else {
+                    panic!("an abandoned export started");
+                };
+                assert_eq!(error.status, StatusCode::REQUEST_TIMEOUT);
+                assert!(!app.frozen());
+                assert!(app.export_lock.try_lock().is_ok());
+            });
     }
 
     /// A freezing export takes the gate exclusively, so no edit lands between freeze and snapshot.
