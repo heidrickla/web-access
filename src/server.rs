@@ -1026,6 +1026,8 @@ mod tests {
 
     use rustls_pki_types::{CertificateDer, PrivateKeyDer};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    #[cfg(any(target_os = "linux", windows))]
+    use tokio::sync::{Mutex, MutexGuard};
 
     fn hash_of(cookie: &str) -> Vec<u8> {
         crate::auth::token_hash(cookie.split_once('=').unwrap().1)
@@ -1088,29 +1090,68 @@ mod tests {
     }
 
     #[cfg(any(target_os = "linux", windows))]
-    #[tokio::test]
-    async fn delayed_loopback_setup_fails_at_the_startup_deadline() {
+    const STARTUP_TEST_BUDGET: Duration = Duration::from_secs(1);
+
+    #[cfg(any(target_os = "linux", windows))]
+    fn pause_startup_worker(gate: &Mutex<()>, entered: &std::sync::atomic::AtomicUsize) {
+        entered.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        drop(gate.blocking_lock());
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    async fn expect_startup_deadline(
+        check: impl Future<Output = Result<(), String>>,
+        worker: &Semaphore,
+        entered: &std::sync::atomic::AtomicUsize,
+        release: MutexGuard<'_, ()>,
+    ) {
         let started = std::time::Instant::now();
-        let worker = startup_worker();
-        let error = check_acks_with(
-            &FixedSocketBudget::for_test(),
-            &worker,
-            Acks::enable_socket,
-            |permit, addr| {
-                std::thread::sleep(Duration::from_secs(2));
-                socket::StartupTcp::connect(permit, addr)
-            },
-            Socket::figures,
-            Duration::from_secs(1),
-        )
-        .await
-        .unwrap_err();
+        let limit = Duration::from_millis(1500);
+        let error = tokio::time::timeout(limit, check)
+            .await
+            .expect("startup did not time out while its worker was blocked")
+            .unwrap_err();
         assert!(error.contains("deadline"), "{error}");
-        assert!(started.elapsed() < Duration::from_millis(1500));
+        let elapsed = started.elapsed();
+        assert!(
+            (STARTUP_TEST_BUDGET..limit).contains(&elapsed),
+            "{elapsed:?}"
+        );
+        assert_eq!(entered.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(worker.available_permits(), 0);
+
+        // The worker waits on this guard until the deadline, or until the test unwinds.
+        drop(release);
         let _worker_done = tokio::time::timeout(Duration::from_secs(3), worker.acquire())
             .await
-            .expect("the delayed loopback worker did not return")
+            .expect("the delayed startup worker did not return")
             .unwrap();
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    #[tokio::test]
+    async fn delayed_loopback_setup_fails_at_the_startup_deadline() {
+        static GATE: Mutex<()> = Mutex::const_new(());
+        static CONNECTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let worker = startup_worker();
+        let release = GATE.lock().await;
+        expect_startup_deadline(
+            check_acks_with(
+                &FixedSocketBudget::for_test(),
+                &worker,
+                Acks::enable_socket,
+                |permit, addr| {
+                    pause_startup_worker(&GATE, &CONNECTS);
+                    socket::StartupTcp::connect(permit, addr)
+                },
+                Socket::figures,
+                STARTUP_TEST_BUDGET,
+            ),
+            &worker,
+            &CONNECTS,
+            release,
+        )
+        .await;
     }
 
     /// A count that reads back anything but the bytes written does not start either.
@@ -1133,6 +1174,7 @@ mod tests {
     #[cfg(any(target_os = "linux", windows))]
     #[tokio::test]
     async fn delayed_exact_readback_fails_at_the_startup_deadline() {
+        static GATE: Mutex<()> = Mutex::const_new(());
         static READS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         fn delayed(socket: &Socket, acks: &Acks) -> Option<crate::pace::Figures> {
             let exact = socket.figures(acks);
@@ -1140,61 +1182,52 @@ mod tests {
                 exact.as_ref().map(|f| f.acknowledged),
                 Some(ACKS_CHECK_BYTES as u64)
             );
-            READS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            std::thread::sleep(Duration::from_secs(2));
+            pause_startup_worker(&GATE, &READS);
             exact
         }
-        READS.store(0, std::sync::atomic::Ordering::SeqCst);
-        let started = std::time::Instant::now();
         let worker = startup_worker();
-        let error = check_acks_with(
-            &FixedSocketBudget::for_test(),
+        let release = GATE.lock().await;
+        expect_startup_deadline(
+            check_acks_with(
+                &FixedSocketBudget::for_test(),
+                &worker,
+                Acks::enable_socket,
+                socket::StartupTcp::connect,
+                delayed,
+                STARTUP_TEST_BUDGET,
+            ),
             &worker,
-            Acks::enable_socket,
-            socket::StartupTcp::connect,
-            delayed,
-            Duration::from_secs(1),
+            &READS,
+            release,
         )
-        .await
-        .unwrap_err();
-        assert!(error.contains("deadline"), "{error}");
-        assert!(started.elapsed() < Duration::from_millis(1500));
-        assert_eq!(READS.load(std::sync::atomic::Ordering::SeqCst), 1);
-        let _worker_done = tokio::time::timeout(Duration::from_secs(3), worker.acquire())
-            .await
-            .expect("the delayed readback worker did not return")
-            .unwrap();
+        .await;
     }
 
     #[cfg(any(target_os = "linux", windows))]
     #[tokio::test]
     async fn delayed_synchronous_setup_fails_at_the_startup_deadline() {
+        static GATE: Mutex<()> = Mutex::const_new(());
         static SETUPS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         fn delayed(stream: &Socket) -> std::io::Result<Acks> {
-            SETUPS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            std::thread::sleep(Duration::from_secs(2));
+            pause_startup_worker(&GATE, &SETUPS);
             Acks::enable_socket(stream)
         }
-        SETUPS.store(0, std::sync::atomic::Ordering::SeqCst);
-        let started = std::time::Instant::now();
         let worker = startup_worker();
-        let error = check_acks_with(
-            &FixedSocketBudget::for_test(),
+        let release = GATE.lock().await;
+        expect_startup_deadline(
+            check_acks_with(
+                &FixedSocketBudget::for_test(),
+                &worker,
+                delayed,
+                socket::StartupTcp::connect,
+                Socket::figures,
+                STARTUP_TEST_BUDGET,
+            ),
             &worker,
-            delayed,
-            socket::StartupTcp::connect,
-            Socket::figures,
-            Duration::from_secs(1),
+            &SETUPS,
+            release,
         )
-        .await
-        .unwrap_err();
-        assert!(error.contains("deadline"), "{error}");
-        assert!(started.elapsed() < Duration::from_millis(1500));
-        assert_eq!(SETUPS.load(std::sync::atomic::Ordering::SeqCst), 1);
-        let _worker_done = tokio::time::timeout(Duration::from_secs(3), worker.acquire())
-            .await
-            .expect("the delayed setup worker did not return")
-            .unwrap();
+        .await;
     }
 
     #[cfg(any(target_os = "linux", windows))]
