@@ -503,7 +503,7 @@ button.srv:focus-visible { outline: none; }
 
 /* ---- server sign-in dialog --------------------------------------------------------------- */
 
-dialog#signin, dialog#renew {
+dialog#signin, dialog#renew, dialog#cert {
   border: 1px solid var(--border-strong);
   border-radius: var(--r-lg);
   background: var(--surface);
@@ -513,11 +513,17 @@ dialog#signin, dialog#renew {
   box-shadow: var(--shadow-lg);
 }
 dialog::backdrop { background: rgba(5, 7, 12, .6); backdrop-filter: blur(4px); }
-#signin-form, #renew-form { padding: 26px 26px 22px; display: flex; flex-direction: column; gap: 14px; }
-#signin h2, #renew h2 { margin: 0 0 2px; font-size: 18px; font-weight: 650; letter-spacing: -.01em; }
+#signin-form, #renew-form, #cert-form { padding: 26px 26px 22px; display: flex; flex-direction: column; gap: 14px; }
+#signin h2, #renew h2, #cert h2 { margin: 0 0 2px; font-size: 18px; font-weight: 650; letter-spacing: -.01em; }
 #signin-note { color: var(--warn); background: var(--warn-soft); border-radius: var(--r-sm); padding: 8px 11px; }
-#signin .actions, #renew .actions { display: flex; gap: 8px; justify-content: flex-end; margin-top: 6px; }
-#signin .actions button, #renew .actions button { min-height: 36px; }
+#signin .actions, #renew .actions, #cert .actions { display: flex; gap: 8px; justify-content: flex-end; margin-top: 6px; }
+#signin .actions button, #renew .actions button, #cert .actions button { min-height: 36px; }
+dialog#cert { width: min(560px, calc(100vw - 32px)); }
+#cert-note { color: var(--warn); background: var(--warn-soft); border-radius: var(--r-sm); padding: 8px 11px; }
+#cert-details { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 6px 14px; margin: 0; font-size: 13px; }
+#cert-details dt { color: var(--text-3); }
+#cert-details dd { margin: 0; overflow-wrap: anywhere; }
+#cert-details dd.digest { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; }
 #offline .empty { display: flex; flex-direction: column; align-items: center; gap: 12px; }
 #offline .empty p { margin: 0; }
 

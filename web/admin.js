@@ -494,15 +494,61 @@ function renderServers() {
       el('td', { text: groupName(s.group_id) }),
       el('td', { text: s.domain || '' }),
       el('td', { text: s.mac ? s.mac + (s.wake_address ? ' at ' + s.wake_address : '') : '' }),
+      certCell(s),
       el('td', { class: 'num', text: String(s.assigned) }),
       el('td', { class: 'actions' },
         el('button', { class: 'ghost', text: 'Edit', onclick: () => editServer(s) }),
         el('button', { class: 'danger', text: 'Delete', onclick: () => deleteServer(s) }))));
   }
-  moreRow(body, hidden, 8);
+  moreRow(body, hidden, 9);
 }
 
 $('server-filter').addEventListener('input', debounced(renderServers));
+
+/// A certificate as one line: who it names, and the start of its SHA-256.
+function certLine(c) {
+  const who = c.readable ? (c.subject || c.issuer || '') : 'unreadable certificate';
+  return who + ' ' + c.sha256.slice(0, 23) + '…';
+}
+
+/// The certificate trusted for a server alone, and one its connection refused, with what can be done.
+function certCell(s) {
+  const td = el('td', {});
+  const cert = s.cert || {};
+  if (cert.pinned) {
+    td.append(el('div', { text: 'Trusted: ' + certLine(cert.pinned), title: cert.pinned.sha256 }));
+  }
+  if (cert.seen) {
+    td.append(el('div', { text: 'Refused: ' + certLine(cert.seen), title: cert.seen.sha256 }),
+      el('button', { class: 'ghost', text: 'Trust…', onclick: () => trustCert(s, cert.seen) }));
+  }
+  if (cert.pinned) td.append(el('button', { class: 'ghost', text: 'Forget', onclick: () => forgetCert(s) }));
+  return td;
+}
+
+async function trustCert(s, c) {
+  const when = secs => new Date(secs * 1000).toLocaleString();
+  const lines = c.readable
+    ? [`Subject: ${c.subject}`, `Issuer: ${c.issuer}${c.self_signed ? ' (self-signed)' : ''}`,
+      `Names: ${(c.names || []).join(', ') || 'none'}`, `Valid: ${when(c.not_before)} to ${when(c.not_after)}`]
+    : ['The certificate could not be read.'];
+  lines.push(`SHA-256: ${c.sha256}`);
+  if (!confirm(`Trust this certificate for ${s.name} alone? Compare the SHA-256 with the one the server shows.\n\n${lines.join('\n')}`)) return;
+  try {
+    await api('POST', `/api/admin/servers/${s.id}/certificate`, { sha256: c.sha256 });
+    say('certificate trusted for ' + s.name);
+    await loaders.servers();
+  } catch (err) { fail(err); }
+}
+
+async function forgetCert(s) {
+  if (!confirm(`Stop trusting the certificate trusted for ${s.name}? Its next connection is checked against the CA bundle alone, and a certificate it does not vouch for asks again.`)) return;
+  try {
+    await api('DELETE', `/api/admin/servers/${s.id}/certificate`);
+    say('certificate forgotten for ' + s.name);
+    await loaders.servers();
+  } catch (err) { fail(err); }
+}
 
 function editServer(s) {
   editing = s.id;

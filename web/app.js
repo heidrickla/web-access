@@ -361,6 +361,16 @@ const TLS_WORDS = {
   48: 'the server\'s certificate was issued by an authority this proxy does not trust',
 };
 
+/// A server certificate the proxy refused, which an administrator may trust for that server: one
+/// from an authority it does not trust, one it otherwise rejects, or one out of its dates.
+const CERT_ALERTS = new Set([42, 45, 48]);
+function certificateRefused(err) {
+  try {
+    const d = err && typeof err.rdcleanpathDetails === 'function' ? err.rdcleanpathDetails() : null;
+    return !!d && CERT_ALERTS.has(d.tlsAlertCode);
+  } catch { return false; }
+}
+
 /// Credential problems, for which asking for the password again can help.
 function isCredentialError(err) {
   const kind = errorKind(err);
@@ -1063,7 +1073,23 @@ async function connectTo(server, id) {
       }
     }
 
-    const outcome = await runSession(server, ticket, creds);
+    let outcome = await runSession(server, ticket, creds);
+    // A certificate the proxy does not trust is shown. Once an administrator trusts it, the same
+    // credentials are tried again with a fresh ticket; they are cleared whatever happens.
+    if (outcome.certificate) {
+      try {
+        if (await offerCertificate(server)) {
+          ticket = (await api('POST', '/api/connect', { server: id })).ticket;
+          outcome = await runSession(server, ticket, creds);
+        }
+      } catch (err) {
+        if (err instanceof SignedOut) return showLogin('Your sign-in has expired. Sign in again.');
+        return say('could not open ' + server.name + ': ' + err.message, true);
+      } finally {
+        creds.password = '';   // tried again or not, never kept
+      }
+      if (outcome.certificate) return;
+    }
     if (outcome.connected) {
       // The proxy records the end once it sees the socket close, a moment after the client does,
       // so the list is loaded again shortly to pick up the Reconnect marker.
@@ -1086,10 +1112,61 @@ async function connectTo(server, id) {
   }
 }
 
+/// Show the certificate a server presented that the proxy refused. For an administrator, trusting
+/// it for this server; true once trusted, so the connection can be tried again.
+async function offerCertificate(server) {
+  const c = await api('GET', '/api/me/servers/' + server.id + '/certificate');
+  if (!c || !c.seen) return false;   // none kept: the proxy log says why
+  const seen = c.seen;
+  const when = secs => new Date(secs * 1000).toLocaleString();
+  const rows = seen.readable ? [
+    ['Subject', seen.subject],
+    ['Issuer', seen.self_signed ? seen.issuer + ' (self-signed)' : seen.issuer],
+    ['Names', (seen.names || []).join(', ') || 'none'],
+    ['Valid', when(seen.not_before) + ' to ' + when(seen.not_after)],
+    ['SHA-256', seen.sha256, 'digest'],
+  ] : [['SHA-256', seen.sha256, 'digest']];
+  if (c.pinned) rows.push(['Trusted until now', c.pinned.sha256, 'digest']);
+  const details = $('cert-details');
+  details.replaceChildren();
+  for (const [term, value, cls] of rows) {
+    const dt = document.createElement('dt');
+    dt.textContent = term;
+    const dd = document.createElement('dd');
+    dd.textContent = value;
+    if (cls) dd.className = cls;
+    details.append(dt, dd);
+  }
+  $('cert-title').textContent = 'Certificate of ' + server.name;
+  $('cert-note').textContent = c.pinned
+    ? server.name + ' presented a different certificate from the one trusted for it. It may have been renewed, or another machine may be answering in its place.'
+    : server.name + ' presented a certificate this proxy does not trust.';
+  $('cert-hint').textContent = c.can_trust
+    ? 'Compare the SHA-256 with the one the server shows before trusting it. It is trusted for ' + server.name + ' alone, for everyone who opens it, until it changes.'
+    : 'An administrator can trust it for this server. Give them the SHA-256 above.';
+  $('cert-trust').hidden = !c.can_trust;
+  const dialog = $('cert');
+  dialog.returnValue = '';
+  const answer = await new Promise(resolve => {
+    const done = () => { dialog.removeEventListener('close', done); resolve(dialog.returnValue); };
+    dialog.addEventListener('close', done);
+    dialog.showModal();
+    $(c.can_trust ? 'cert-trust' : 'cert-cancel').focus();
+  });
+  if (answer !== 'trust' || !c.can_trust) return false;
+  await api('POST', '/api/admin/servers/' + server.id + '/certificate', { sha256: seen.sha256 });
+  say('trusted the certificate of ' + server.name + '; connecting again');
+  return true;
+}
+
+$('cert-cancel').addEventListener('click', () => $('cert').close('cancel'));
+
 /// Connect, run until the session ends, and report whether a desktop was ever reached.
 async function runSession(server, ticket, creds) {
   // connected: a desktop was reached. credentials: refused for the credentials, not the network.
-  const outcome = { connected: false, credentials: false };
+  // certificate: refused for a server certificate an administrator may trust; the password is then
+  // left for the caller, which may try again with it.
+  const outcome = { connected: false, credentials: false, certificate: false };
   let mine = null;   // this attempt's session; the page's state is cleared only while it is current
   let stopNotices = () => {};
   say('connecting to ' + server.name);
@@ -1170,10 +1247,11 @@ async function runSession(server, ticket, creds) {
     say('disconnected from ' + server.name + (why ? ': ' + why : ''));
   } catch (err) {
     outcome.credentials = !outcome.connected && isCredentialError(err);
+    outcome.certificate = !outcome.connected && certificateRefused(err);
     const text = describe(err);
     say((outcome.connected ? 'session with ' + server.name + ' ended: ' : 'could not connect to ' + server.name + ': ') + text, true);
   } finally {
-    creds.password = '';
+    if (!outcome.certificate) creds.password = '';
     stopNotices();
     if (session === mine) {
       for (const t of fitTimers.splice(0)) clearTimeout(t);

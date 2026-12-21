@@ -6,6 +6,7 @@ Notable changes, newest first. Versions follow semantic versioning; the MSI and 
 
 ### Added
 
+- A server certificate the CA bundle does not vouch for is shown when a connection is refused for it: subject, issuer, names, validity and SHA-256. An administrator trusts exactly that certificate for that server, from the page (which then connects again) or the Servers tab; a different certificate later is refused and shown again. Schema 8 keeps both certificates on the server's row.
 - The browser client is built from IronRDP 90d07834 and offers the RDP graphics pipeline (EGFX) without H.264, which GNOME Remote Desktop requires; it decodes the RemoteFX Progressive GNOME sends. Its patched picky, sspi and winscard are the releases that commit pins (7.0.0-rc.27, 0.23.1, 0.4.1), moved to rsa 0.10.0 as before.
 - Single sign-on through the site's SAML 2.0 identity provider (ADFS, Entra ID), beside the password sign-in: `[saml]` in `config.toml`, a button on the sign-in page and in the renewal dialog, and `/api/saml/metadata` for IT to import. The account signed in is the directory account whose SID the assertion carries.
 - Files crossing the clipboard channel, both ways, are held on the proxy and scanned by the anti-malware product registered with Windows through AMSI (Trellix, Defender), or by a scanner command. Only files called clean are passed on; an offer with one file refused is refused whole. The user's page says what was decided, and the Activity tab has an entry per file. On by default on Windows; `[scan]` in `config.toml`.

@@ -23,6 +23,7 @@ mod auth;
 #[cfg(test)]
 mod availability;
 mod bodies;
+mod certs;
 mod config;
 mod directory;
 #[cfg(test)]

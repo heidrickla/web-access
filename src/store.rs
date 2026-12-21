@@ -11,7 +11,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::wake::Wake;
 
-pub const SCHEMA_VERSION: i64 = 7;
+pub const SCHEMA_VERSION: i64 = 8;
 
 /// v2: local accounts. A user row with a password hash signs in against it, never the directory.
 const SCHEMA_V2: &str = "ALTER TABLE users ADD COLUMN local_hash TEXT;";
@@ -86,6 +86,13 @@ const SCHEMA_V6: &str = "ALTER TABLE servers ADD COLUMN domain TEXT;";
 const SCHEMA_V7: &str = "
 ALTER TABLE servers ADD COLUMN mac TEXT;
 ALTER TABLE servers ADD COLUMN wake_address TEXT;
+";
+
+/// v8: a server certificate trusted by an administrator for that server alone, and the last one
+/// its connection refused, which an administrator can trust.
+const SCHEMA_V8: &str = "
+ALTER TABLE servers ADD COLUMN cert_pinned BLOB;
+ALTER TABLE servers ADD COLUMN cert_seen BLOB;
 ";
 
 const SCHEMA_V1: &str = "
@@ -248,6 +255,17 @@ impl ServerSpec {
     }
 }
 
+/// The longest certificate kept for a server. RDP servers' certificates are one or two KiB.
+pub const MAX_CERT_BYTES: usize = 16 * 1024;
+
+/// A server's certificates, DER: the one an administrator trusted for it, and the last one a
+/// connection to it refused.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ServerCert {
+    pub pinned: Option<Vec<u8>>,
+    pub seen: Option<Vec<u8>>,
+}
+
 #[derive(Debug, Clone)]
 pub struct ServerRow {
     pub server: Server,
@@ -402,6 +420,11 @@ pub fn migrate(conn: &Connection) -> Result<()> {
     if found < 7 {
         conn.execute_batch(&format!(
             "BEGIN; {SCHEMA_V7} PRAGMA user_version = 7; COMMIT;"
+        ))?;
+    }
+    if found < 8 {
+        conn.execute_batch(&format!(
+            "BEGIN; {SCHEMA_V8} PRAGMA user_version = 8; COMMIT;"
         ))?;
     }
     Ok(())
@@ -961,7 +984,10 @@ impl Store {
         let (mac, wake_address) = wake_columns(spec.wake.as_ref());
         let n = c.execute(
             "UPDATE servers SET name = ?2, host = ?3, port = ?4, group_id = ?5, domain = ?6,
-                                mac = ?7, wake_address = ?8
+                                mac = ?7, wake_address = ?8,
+                                cert_pinned = CASE WHEN host = ?3 AND port = ?4
+                                              THEN cert_pinned END,
+                                cert_seen = CASE WHEN host = ?3 AND port = ?4 THEN cert_seen END
              WHERE id = ?1",
             params![
                 id,
@@ -1025,7 +1051,11 @@ impl Store {
                            group_id = CASE WHEN ?5 THEN ?4 ELSE group_id END,
                            domain = CASE WHEN ?7 THEN ?6 ELSE domain END,
                            mac = CASE WHEN ?10 THEN ?8 ELSE mac END,
-                           wake_address = CASE WHEN ?10 THEN ?9 ELSE wake_address END
+                           wake_address = CASE WHEN ?10 THEN ?9 ELSE wake_address END,
+                           cert_pinned = CASE WHEN host = ?2 AND port = COALESCE(?3, port)
+                                         THEN cert_pinned END,
+                           cert_seen = CASE WHEN host = ?2 AND port = COALESCE(?3, port)
+                                       THEN cert_seen END
                          WHERE id = ?1",
                         params![
                             id,
@@ -1062,6 +1092,112 @@ impl Store {
         }
         tx.commit()?;
         Ok((created, updated))
+    }
+
+    /// The certificate trusted for a server, and the last one its connection refused. None when
+    /// there is no such server.
+    pub fn server_cert(&self, id: i64) -> Result<Option<ServerCert>> {
+        Ok(self
+            .c()
+            .query_row(
+                "SELECT cert_pinned, cert_seen FROM servers WHERE id = ?1",
+                [id],
+                |r| {
+                    Ok(ServerCert {
+                        pinned: r.get(0)?,
+                        seen: r.get(1)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    /// Every server's certificates, for the Servers tab.
+    pub fn server_certs(&self) -> Result<HashMap<i64, ServerCert>> {
+        let c = self.c();
+        let mut stmt = c.prepare(
+            "SELECT id, cert_pinned, cert_seen FROM servers
+             WHERE cert_pinned IS NOT NULL OR cert_seen IS NOT NULL",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get(0)?,
+                    ServerCert {
+                        pinned: r.get(1)?,
+                        seen: r.get(2)?,
+                    },
+                ))
+            })?
+            .collect::<rusqlite::Result<HashMap<_, _>>>()?;
+        Ok(rows)
+    }
+
+    /// Keep the certificate a connection to this server refused, replacing the one kept before,
+    /// so an administrator can trust it. A certificate longer than `MAX_CERT_BYTES` is not kept,
+    /// nor one from a host and port the server no longer has: an edit made while the handshake
+    /// ran moved it to another machine.
+    pub fn server_cert_seen(&self, id: i64, host: &str, port: u16, der: &[u8]) -> Result<()> {
+        if der.len() > MAX_CERT_BYTES {
+            return Err(StoreError::Invalid(format!(
+                "a certificate of {} bytes is longer than {MAX_CERT_BYTES}",
+                der.len()
+            )));
+        }
+        let n = self.c().execute(
+            "UPDATE servers SET cert_seen = ?2 WHERE id = ?1 AND host = ?3 AND port = ?4",
+            params![id, der, host, i64::from(port)],
+        )?;
+        if n == 0 {
+            return Err(StoreError::NotFound);
+        }
+        Ok(())
+    }
+
+    /// Trust the refused certificate whose SHA-256 is `sha256` for this server, in place of any
+    /// trusted before. The digest is the one the administrator was shown, so a certificate that
+    /// replaced it in the meantime is not trusted by mistake. Returns the certificate trusted.
+    pub fn server_cert_trust(&self, id: i64, sha256: &[u8; 32]) -> Result<Vec<u8>> {
+        let mut c = self.c();
+        let tx = c.transaction()?;
+        let seen: Option<Vec<u8>> = tx
+            .query_row("SELECT cert_seen FROM servers WHERE id = ?1", [id], |r| {
+                r.get(0)
+            })
+            .optional()?
+            .ok_or(StoreError::NotFound)?;
+        let der = match seen {
+            Some(der) if crate::certs::sha256(&der) == *sha256 => der,
+            _ => {
+                return Err(StoreError::Conflict(
+                    "that certificate is no longer the one this server presented; open the \
+                     server again to see the current one"
+                        .into(),
+                ))
+            }
+        };
+        tx.execute(
+            "UPDATE servers SET cert_pinned = cert_seen, cert_seen = NULL WHERE id = ?1",
+            [id],
+        )?;
+        tx.commit()?;
+        Ok(der)
+    }
+
+    /// Stop trusting the certificate trusted for this server alone. True if one was trusted.
+    pub fn server_cert_forget(&self, id: i64) -> Result<bool> {
+        let c = self.c();
+        let pinned: Option<Vec<u8>> = c
+            .query_row("SELECT cert_pinned FROM servers WHERE id = ?1", [id], |r| {
+                r.get(0)
+            })
+            .optional()?
+            .ok_or(StoreError::NotFound)?;
+        c.execute(
+            "UPDATE servers SET cert_pinned = NULL, cert_seen = NULL WHERE id = ?1",
+            [id],
+        )?;
+        Ok(pinned.is_some())
     }
 
     pub fn servers_empty(&self) -> Result<bool> {
@@ -1582,6 +1718,130 @@ fn group_exists(c: &Connection, group_id: Option<i64>) -> Result<()> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_refused_certificate_is_trusted_only_by_its_digest_and_forgotten_on_request() {
+        let st = Store::open_in_memory().unwrap();
+        let s = st
+            .server_create(&ServerSpec::new("lab-01", "lab-01.example"))
+            .unwrap();
+        assert_eq!(st.server_cert(s).unwrap(), Some(ServerCert::default()));
+        assert_eq!(st.server_cert(s + 1).unwrap(), None);
+        assert!(st.server_certs().unwrap().is_empty());
+
+        let (first, second) = (
+            b"first certificate".to_vec(),
+            b"second certificate".to_vec(),
+        );
+        st.server_cert_seen(s, "lab-01.example", 3389, &first)
+            .unwrap();
+        // Replaced before the administrator trusted it: the digest shown no longer names it.
+        st.server_cert_seen(s, "lab-01.example", 3389, &second)
+            .unwrap();
+        let stale = st.server_cert_trust(s, &crate::certs::sha256(&first));
+        assert!(matches!(stale, Err(StoreError::Conflict(_))), "{stale:?}");
+        assert_eq!(st.server_cert(s).unwrap().unwrap().pinned, None);
+
+        assert_eq!(
+            st.server_cert_trust(s, &crate::certs::sha256(&second))
+                .unwrap(),
+            second
+        );
+        let held = st.server_cert(s).unwrap().unwrap();
+        assert_eq!(
+            (held.pinned.as_deref(), held.seen.as_deref()),
+            (Some(&second[..]), None)
+        );
+        assert_eq!(st.server_certs().unwrap().get(&s), Some(&held));
+        // Nothing waiting: trusting again is refused.
+        assert!(st
+            .server_cert_trust(s, &crate::certs::sha256(&second))
+            .is_err());
+
+        assert!(st.server_cert_forget(s).unwrap());
+        assert!(!st.server_cert_forget(s).unwrap());
+        assert_eq!(st.server_cert(s).unwrap(), Some(ServerCert::default()));
+        assert!(matches!(
+            st.server_cert_forget(s + 1),
+            Err(StoreError::NotFound)
+        ));
+        assert!(matches!(
+            st.server_cert_seen(s + 1, "lab-01.example", 3389, &first),
+            Err(StoreError::NotFound)
+        ));
+        assert!(matches!(
+            st.server_cert_seen(s, "lab-01.example", 3389, &vec![0; MAX_CERT_BYTES + 1]),
+            Err(StoreError::Invalid(_))
+        ));
+    }
+
+    #[test]
+    fn a_servers_certificates_go_with_its_address_and_stay_through_other_edits() {
+        let st = Store::open_in_memory().unwrap();
+        let mut spec = ServerSpec::new("lab-01", "lab-01.example");
+        let s = st.server_create(&spec).unwrap();
+        let pin = |st: &Store| {
+            let now = st.server_by_id(s).unwrap().unwrap();
+            st.server_cert_seen(s, &now.host, now.port, b"cert")
+                .unwrap();
+            st.server_cert_trust(s, &crate::certs::sha256(b"cert"))
+                .unwrap();
+            st.server_cert_seen(s, &now.host, now.port, b"other")
+                .unwrap();
+            // From the address it had before an edit: not kept.
+            let stale = st.server_cert_seen(s, "elsewhere.example", now.port, b"stale");
+            assert!(matches!(stale, Err(StoreError::NotFound)), "{stale:?}");
+        };
+        let held = |st: &Store| st.server_cert(s).unwrap().unwrap();
+
+        pin(&st);
+        spec.domain = Some("corp".into());
+        st.server_update(s, &spec).unwrap();
+        assert!(held(&st).pinned.is_some() && held(&st).seen.is_some());
+        spec.port = 3390;
+        st.server_update(s, &spec).unwrap();
+        assert_eq!(
+            held(&st),
+            ServerCert::default(),
+            "kept across a port change"
+        );
+
+        pin(&st);
+        spec.host = "lab-02.example".into();
+        st.server_update(s, &spec).unwrap();
+        assert_eq!(
+            held(&st),
+            ServerCert::default(),
+            "kept across a host change"
+        );
+
+        pin(&st);
+        let row = |host: &str, port: Option<u16>| ImportRow {
+            name: "lab-01".into(),
+            host: host.into(),
+            port,
+            group: None,
+            domain: None,
+            wake: None,
+        };
+        st.servers_import(&[row("lab-02.example", None)]).unwrap();
+        assert!(
+            held(&st).pinned.is_some(),
+            "an import with the same address dropped it"
+        );
+        st.servers_import(&[row("lab-02.example", Some(3390))])
+            .unwrap();
+        assert!(
+            held(&st).pinned.is_some(),
+            "an import with the same port dropped it"
+        );
+        st.servers_import(&[row("lab-03.example", None)]).unwrap();
+        assert_eq!(
+            held(&st),
+            ServerCert::default(),
+            "kept across an imported host change"
+        );
+    }
+
     fn store() -> Store {
         Store::open_in_memory().unwrap()
     }
@@ -1978,7 +2238,14 @@ mod tests {
             .query_row("SELECT incarnation FROM servers", [], |r| r.get(0))
             .unwrap();
         migrate(&conn).unwrap();
-        assert_eq!(schema_version(&conn).unwrap(), 7);
+        assert_eq!(schema_version(&conn).unwrap(), SCHEMA_VERSION);
+        // Version 8: no certificate is trusted for, or was refused by, a server from before it.
+        let certs: (Option<Vec<u8>>, Option<Vec<u8>>) = conn
+            .query_row("SELECT cert_pinned, cert_seen FROM servers", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        assert_eq!(certs, (None, None));
         let (server, kept): (Server, i64) = conn
             .query_row(
                 &format!("SELECT {SERVER_COLS}, s.incarnation FROM servers s"),

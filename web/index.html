@@ -138,6 +138,23 @@
   </form>
 </dialog>
 
+<!--
+  A server whose certificate the proxy does not trust. Its details, and for an administrator, trusting
+  exactly that certificate for that server, after which the connection is tried again.
+-->
+<dialog id="cert">
+  <form method="dialog" id="cert-form">
+    <h2 id="cert-title">Certificate not trusted</h2>
+    <p class="note" id="cert-note"></p>
+    <dl id="cert-details"></dl>
+    <p class="note" id="cert-hint"></p>
+    <div class="actions">
+      <button type="button" id="cert-cancel" class="ghost">Cancel</button>
+      <button value="trust" type="submit" id="cert-trust" class="primary">Trust and connect</button>
+    </div>
+  </form>
+</dialog>
+
 <!-- Offered before connecting when the sign-in has less than a shift left. -->
 <dialog id="renew">
   <form id="renew-form">

@@ -15,7 +15,7 @@ use crate::pace::{Paced, Pacing};
 use crate::policy::{resolve, Denied, PolicyError};
 use crate::resolve::resolve_one;
 use crate::socket::{Slot, Socket};
-use crate::store::{now, Server, User};
+use crate::store::{now, Server, ServerCert, User};
 
 use futures_util::{SinkExt, StreamExt};
 use ironrdp_pdu::nego::{ConnectionConfirm, SecurityProtocol};
@@ -115,9 +115,39 @@ pub struct Session<'a> {
     pub pacing: Pacing,
 }
 
+/// How RDP servers' certificates are checked: the CA bundle, and for each server the certificate
+/// an administrator trusted for it alone.
 pub struct TlsSetup {
-    pub connector: TlsConnector,
+    /// None under `verify = "insecure"`.
+    ca: Option<Arc<rustls::client::WebPkiServerVerifier>>,
     pub mode: VerifyMode,
+}
+
+/// Where a handshake leaves the certificate it refused.
+pub type Refused = Arc<std::sync::Mutex<Option<Vec<u8>>>>;
+
+impl TlsSetup {
+    /// The TLS client for one server, given the SHA-256 of the certificate trusted for it alone.
+    pub fn connector(
+        &self,
+        pinned: Option<[u8; 32]>,
+    ) -> Result<(TlsConnector, Refused), SessionError> {
+        let refused = Refused::default();
+        let verifier: Arc<dyn rustls::client::danger::ServerCertVerifier> = match &self.ca {
+            Some(ca) => Arc::new(trust::CaOrPinned {
+                ca: Arc::clone(ca),
+                pinned,
+                refused: Arc::clone(&refused),
+            }),
+            None => Arc::new(insecure::AcceptAny),
+        };
+        let config = crate::tls::ring_client_builder()
+            .map_err(|e| SessionError::Tls(format!("TLS provider: {e}")))?
+            .dangerous()
+            .with_custom_certificate_verifier(verifier)
+            .with_no_client_auth();
+        Ok((TlsConnector::from(Arc::new(config)), refused))
+    }
 }
 
 impl Session<'_> {
@@ -145,19 +175,61 @@ impl Session<'_> {
         outcome
     }
 
-    /// Record the opening in the database the connection was admitted from. False, and nothing
-    /// written, when an import has replaced that database since admission.
-    async fn record_open(&self, target: &Server, addr: SocketAddr) -> bool {
+    /// Record the opening in the database the connection was admitted from, and read the
+    /// certificate an administrator trusted for this server alone, as its SHA-256. Refused, and
+    /// nothing written, when an import has replaced that database since admission.
+    async fn record_open(
+        &self,
+        target: &Server,
+        addr: SocketAddr,
+    ) -> Result<Option<[u8; 32]>, Refusal> {
         let _shared = self.app.gate.read().await;
         if self.app.live.generation_of(self.live_id) != Some(self.app.generation()) {
-            return false;
+            return Err(Refusal::Superseded);
         }
+        // Unreadable, the server is checked against the CA bundle alone: it can only refuse more.
+        let pinned = match self.app.store.server_cert(target.id) {
+            Ok(Some(ServerCert {
+                pinned: Some(der), ..
+            })) => Some(crate::certs::sha256(&der)),
+            Ok(_) => None,
+            Err(e) => {
+                warn!(target = %target.name, error = %e, "could not read the certificate trusted for this server");
+                None
+            }
+        };
         self.app.store.audit(
             &self.user.username,
             "session.open",
             &format!("{} ({} -> {addr})", target.name, target.host),
         );
-        true
+        Ok(pinned)
+    }
+
+    /// Keep the certificate the server presented and the handshake refused, so an administrator
+    /// can read it and trust it for this server. Nothing is kept in a database an import replaced.
+    async fn keep_refused(&self, target: &Server, der: &[u8]) {
+        let sha256 = crate::certs::fingerprint(&crate::certs::sha256(der));
+        let (peer, subject) = (self.peer, self.user.username.as_str());
+        if !crate::certs::usable(der) {
+            warn!(%peer, %subject, target = %target.name, %sha256,
+                "the server's certificate was refused and cannot be trusted by its digest: it is not an X.509 v3 certificate");
+            return;
+        }
+        let _shared = self.app.gate.read().await;
+        if self.app.live.generation_of(self.live_id) != Some(self.app.generation()) {
+            return;
+        }
+        match self
+            .app
+            .store
+            .server_cert_seen(target.id, &target.host, target.port, der)
+        {
+            Ok(()) => warn!(%peer, %subject, target = %target.name, %sha256,
+                "the server's certificate is not trusted; an administrator can trust it for this server"),
+            Err(e) => warn!(%peer, %subject, target = %target.name, %sha256, error = %e,
+                "could not keep the refused certificate"),
+        }
     }
 
     /// The admission decision, under the import gate so it cannot straddle a database swap. The
@@ -264,21 +336,24 @@ impl Session<'_> {
             }
         };
 
-        if !self.record_open(&target, addr).await {
-            warn!(%peer, %subject, target = %target.name, detail = Refusal::Superseded.detail(), "refused");
-            return self.refuse(ws).await;
-        }
+        let pinned = match self.record_open(&target, addr).await {
+            Ok(pinned) => pinned,
+            Err(r) => {
+                warn!(%peer, %subject, target = %target.name, detail = r.detail(), "refused");
+                return self.refuse(ws).await;
+            }
+        };
         // Name AND address, together, because they are the two halves of "which machine was this".
         info!(
             %peer, %subject, target = %target.name,
             host = %target.host, %addr, verify = ?self.app.target_tls.mode,
-            "opening session"
+            pinned = pinned.is_some(), "opening session"
         );
 
         // 3 and 4. X.224 in the clear, then TLS. A network failure goes back to the client as its
         //    Windows socket error and a certificate refusal as its TLS alert, so the page can say
         //    "server unreachable" instead of asking for a password again.
-        let (tls, confirm) = match self.reach(addr, x224.as_bytes(), &target.host).await {
+        let (tls, confirm) = match self.reach(addr, x224.as_bytes(), &target, pinned).await {
             Ok(reached) => reached,
             Err(unreached) => {
                 let (pdu, e) = *unreached;
@@ -548,7 +623,8 @@ impl Session<'_> {
         &self,
         addr: SocketAddr,
         x224: &[u8],
-        host: &str,
+        target: &Server,
+        pinned: Option<[u8; 32]>,
     ) -> Result<(ServerTls, Vec<u8>), Unreached> {
         let timed_out = |what| {
             Box::new((
@@ -589,23 +665,27 @@ impl Session<'_> {
                 .unwrap_or_else(|_| RDCleanPathPdu::new_general_error());
             return Err(Box::new((pdu, SessionError::Negotiation)));
         }
-        let server_name = rustls_pki_types::ServerName::try_from(host.to_owned()).map_err(|e| {
-            Box::new((
-                RDCleanPathPdu::new_general_error(),
-                SessionError::Tls(e.to_string()),
-            ))
-        })?;
-        match timeout(
-            SERVER_HANDSHAKE,
-            self.app.target_tls.connector.connect(server_name, tcp),
-        )
-        .await
-        {
+        let general =
+            |e: String| Box::new((RDCleanPathPdu::new_general_error(), SessionError::Tls(e)));
+        let server_name = rustls_pki_types::ServerName::try_from(target.host.clone())
+            .map_err(|e| general(e.to_string()))?;
+        let (connector, refused) = self
+            .app
+            .target_tls
+            .connector(pinned)
+            .map_err(|e| general(e.to_string()))?;
+        match timeout(SERVER_HANDSHAKE, connector.connect(server_name, tcp)).await {
             Ok(Ok(tls)) => Ok((tls, confirm)),
-            Ok(Err(e)) => Err(Box::new((
-                tls_failure(&e),
-                SessionError::Tls(e.to_string()),
-            ))),
+            Ok(Err(e)) => {
+                let kept = refused.lock().unwrap_or_else(|p| p.into_inner()).take();
+                if let Some(der) = kept {
+                    self.keep_refused(target, &der).await;
+                }
+                Err(Box::new((
+                    tls_failure(&e),
+                    SessionError::Tls(e.to_string()),
+                )))
+            }
             Err(_) => Err(timed_out("in the TLS handshake with the server")),
         }
     }
@@ -777,9 +857,10 @@ async fn read_tpkt<S: AsyncRead + Unpin>(stream: &mut S) -> Result<Vec<u8>, std:
 
 /// Build the TLS client side from config.
 pub fn tls_setup(cfg: &Tls) -> Result<TlsSetup, SessionError> {
-    let builder = crate::tls::ring_client_builder()
+    // Built once here, so a provider that cannot be used stops the start rather than a connection.
+    crate::tls::ring_client_builder()
         .map_err(|e| SessionError::Tls(format!("TLS provider: {e}")))?;
-    let config = match cfg.verify {
+    let ca = match cfg.verify {
         VerifyMode::Ca => {
             let path = cfg
                 .ca_bundle
@@ -800,20 +881,98 @@ pub fn tls_setup(cfg: &Tls) -> Result<TlsSetup, SessionError> {
                     "tls.ca_bundle: {path} holds no certificate"
                 )));
             }
-            builder.with_root_certificates(roots).with_no_client_auth()
+            let provider = Arc::new(rustls::crypto::ring::default_provider());
+            let verifier = rustls::client::WebPkiServerVerifier::builder_with_provider(
+                Arc::new(roots),
+                provider,
+            )
+            .build()
+            .map_err(|e| SessionError::Tls(format!("tls.ca_bundle: {path}: {e}")))?;
+            Some(verifier)
         }
         VerifyMode::Insecure => {
             warn!("tls.verify = insecure: the target's certificate is NOT checked, so name resolution is the only thing deciding which machine this reaches");
-            builder
-                .dangerous()
-                .with_custom_certificate_verifier(Arc::new(insecure::AcceptAny))
-                .with_no_client_auth()
+            None
         }
     };
     Ok(TlsSetup {
-        connector: TlsConnector::from(Arc::new(config)),
+        ca,
         mode: cfg.verify,
     })
+}
+
+pub(crate) mod trust {
+    //! The CA bundle, and failing it the one certificate trusted for this server.
+    use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+    use rustls::client::WebPkiServerVerifier;
+    use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+    use rustls::{CertificateError, DigitallySignedStruct, Error, SignatureScheme};
+    use std::sync::Arc;
+
+    #[derive(Debug)]
+    pub struct CaOrPinned {
+        pub ca: Arc<WebPkiServerVerifier>,
+        /// The SHA-256 of the certificate an administrator trusted for this server.
+        pub pinned: Option<[u8; 32]>,
+        /// The certificate refused, for the administrator to read.
+        pub refused: super::Refused,
+    }
+
+    impl ServerCertVerifier for CaOrPinned {
+        fn verify_server_cert(
+            &self,
+            end_entity: &CertificateDer<'_>,
+            intermediates: &[CertificateDer<'_>],
+            server_name: &ServerName<'_>,
+            ocsp: &[u8],
+            now: UnixTime,
+        ) -> Result<ServerCertVerified, Error> {
+            match self
+                .ca
+                .verify_server_cert(end_entity, intermediates, server_name, ocsp, now)
+            {
+                Ok(verified) => Ok(verified),
+                // A revocation is the issuer's word against this certificate; no pin overrides it.
+                Err(e @ Error::InvalidCertificate(CertificateError::Revoked)) => Err(e),
+                // Exactly the certificate trusted for this server: its name and dates were read by
+                // the administrator who trusted it. The handshake's signature is still checked
+                // against its key below.
+                Err(Error::InvalidCertificate(_))
+                    if self.pinned == Some(crate::certs::sha256(end_entity)) =>
+                {
+                    Ok(ServerCertVerified::assertion())
+                }
+                Err(e @ Error::InvalidCertificate(_)) => {
+                    *self.refused.lock().unwrap_or_else(|p| p.into_inner()) =
+                        Some(end_entity.as_ref().to_vec());
+                    Err(e)
+                }
+                Err(e) => Err(e),
+            }
+        }
+
+        fn verify_tls12_signature(
+            &self,
+            message: &[u8],
+            cert: &CertificateDer<'_>,
+            dss: &DigitallySignedStruct,
+        ) -> Result<HandshakeSignatureValid, Error> {
+            self.ca.verify_tls12_signature(message, cert, dss)
+        }
+
+        fn verify_tls13_signature(
+            &self,
+            message: &[u8],
+            cert: &CertificateDer<'_>,
+            dss: &DigitallySignedStruct,
+        ) -> Result<HandshakeSignatureValid, Error> {
+            self.ca.verify_tls13_signature(message, cert, dss)
+        }
+
+        fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+            self.ca.supported_verify_schemes()
+        }
+    }
 }
 
 pub(crate) mod insecure {
@@ -1179,8 +1338,21 @@ mod tests {
         assert!(read_tpkt(&mut client).await.is_err());
     }
 
+    /// A server reached by the name the test certificates carry.
+    fn localhost() -> Server {
+        Server {
+            id: 0,
+            name: "localhost".into(),
+            host: "localhost".into(),
+            port: 3389,
+            group_id: None,
+            domain: None,
+            wake: None,
+        }
+    }
+
     /// The token hash behind a `signed_in` cookie.
-    fn hash_of(cookie: &str) -> Vec<u8> {
+    pub(super) fn hash_of(cookie: &str) -> Vec<u8> {
         crate::auth::token_hash(cookie.split_once('=').unwrap().1)
     }
 
@@ -1411,11 +1583,11 @@ mod tests {
                 .filter(|r| r.action == "session.open")
                 .count()
         };
-        assert!(session.record_open(&server, addr).await);
+        assert!(session.record_open(&server, addr).await.is_ok());
         assert_eq!(opened(&app), 1);
         app.bump_generation();
         assert!(
-            !session.record_open(&server, addr).await,
+            session.record_open(&server, addr).await.is_err(),
             "an opening was recorded across an import"
         );
         assert_eq!(opened(&app), 1);
@@ -1522,7 +1694,8 @@ mod tests {
                 live_id: 0,
                 pacing: Pacing::default(),
             };
-            let (reached, _peer) = tokio::join!(session.reach(addr, &REQUEST, "localhost"), peer);
+            let target = localhost();
+            let (reached, _peer) = tokio::join!(session.reach(addr, &REQUEST, &target, None), peer);
             let (tls, _) = reached.unwrap();
             drop(session.slot);
             if browser_first {
@@ -1575,7 +1748,10 @@ mod tests {
             live_id: 0,
             pacing: Pacing::default(),
         };
-        let (mut tls, _) = session.reach(addr, &REQUEST, "localhost").await.unwrap();
+        let (mut tls, _) = session
+            .reach(addr, &REQUEST, &localhost(), None)
+            .await
+            .unwrap();
         let initial = tls.get_ref().0.send_buffer_and_queue().0;
         let chunk = vec![0; WRITE_CHUNK_BYTES];
         timeout(Duration::from_secs(15), async {
@@ -1674,6 +1850,243 @@ mod tests {
             panic!("an untrusted certificate was accepted");
         };
         assert_eq!(tls_alert(&e), 48, "{e:?}");
+    }
+
+    mod trusted {
+        //! A server certificate the CA bundle does not vouch for: refused and kept, then trusted for
+        //! that server alone, and a different one refused again.
+        use super::hash_of;
+        use super::*;
+        use crate::web::tests::build_app;
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::protocol::Role;
+
+        const SELF_SIGNED: (&str, &str) = (
+            include_str!("../tests/fixtures/server-cert.pem"),
+            include_str!("../tests/fixtures/server-key.pem"),
+        );
+        /// Issued for localhost and 127.0.0.1 by the intermediate under `dc-root.pem`.
+        const CA_ISSUED: (&str, &str) = (
+            concat!(
+                include_str!("../tests/fixtures/dc-server-cert.pem"),
+                include_str!("../tests/fixtures/dc-intermediate.pem")
+            ),
+            include_str!("../tests/fixtures/dc-server-key.pem"),
+        );
+        /// TPKT, an X.224 connection request and an RDP negotiation request for TLS and CredSSP.
+        const X224_REQUEST: [u8; 19] = [
+            0x03, 0x00, 0x00, 0x13, 0x0e, 0xe0, 0, 0, 0, 0, 0, 0x01, 0x00, 0x08, 0x00, 0x03, 0x00,
+            0x00, 0x00,
+        ];
+        /// The confirm selecting TLS.
+        const X224_CONFIRM: [u8; 19] = [
+            0x03, 0x00, 0x00, 0x13, 0x0e, 0xd0, 0, 0, 0x12, 0x34, 0x00, 0x02, 0x00, 0x08, 0x00,
+            0x01, 0x00, 0x00, 0x00,
+        ];
+
+        fn der_of(pem: &str) -> Vec<u8> {
+            CertificateDer::pem_slice_iter(pem.as_bytes())
+                .next()
+                .unwrap()
+                .unwrap()
+                .as_ref()
+                .to_vec()
+        }
+
+        fn ca_setup() -> TlsSetup {
+            tls_setup(&Tls {
+                verify: VerifyMode::Ca,
+                ca_bundle: Some(
+                    concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/dc-root.pem").into(),
+                ),
+            })
+            .unwrap()
+        }
+
+        /// A server presenting `identity` to every connection; with `rdp`, after an X.224 exchange.
+        async fn server(identity: (&'static str, &'static str), rdp: bool) -> SocketAddr {
+            let certs = CertificateDer::pem_slice_iter(identity.0.as_bytes())
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            let key =
+                rustls_pki_types::PrivateKeyDer::from_pem_slice(identity.1.as_bytes()).unwrap();
+            let config = crate::tls::ring_server_builder()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(certs, key)
+                .unwrap();
+            let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                loop {
+                    let (mut s, _) = listener.accept().await.unwrap();
+                    let acceptor = acceptor.clone();
+                    tokio::spawn(async move {
+                        if rdp {
+                            if read_tpkt(&mut s).await.is_err() {
+                                return;
+                            }
+                            s.write_all(&X224_CONFIRM).await.unwrap();
+                        }
+                        if let Ok(mut tls) = acceptor.accept(s).await {
+                            // Held open until the proxy lets go.
+                            let mut buf = [0u8; 64];
+                            while matches!(tls.read(&mut buf).await, Ok(n) if n > 0) {}
+                        }
+                    });
+                }
+            });
+            addr
+        }
+
+        /// One handshake with `setup`, for `name`, given a pin. The refused certificate, if any.
+        async fn handshake(
+            setup: &TlsSetup,
+            addr: SocketAddr,
+            name: &str,
+            pinned: Option<[u8; 32]>,
+        ) -> Result<(), (u8, Option<Vec<u8>>)> {
+            let (connector, refused) = setup.connector(pinned).unwrap();
+            let tcp = TcpStream::connect(addr).await.unwrap();
+            let name = rustls_pki_types::ServerName::try_from(name.to_owned()).unwrap();
+            match connector.connect(name, tcp).await {
+                Ok(_) => Ok(()),
+                Err(e) => Err((tls_alert(&e), refused.lock().unwrap().take())),
+            }
+        }
+
+        #[tokio::test]
+        async fn a_certificate_the_ca_vouches_for_needs_no_pin_and_keeps_nothing() {
+            let setup = ca_setup();
+            let addr = server(CA_ISSUED, false).await;
+            handshake(&setup, addr, "localhost", None).await.unwrap();
+            let other = Some(crate::certs::sha256(&der_of(SELF_SIGNED.0)));
+            handshake(&setup, addr, "localhost", other).await.unwrap();
+            // Its name is still checked: issued for localhost, not for this one.
+            let (alert, kept) = handshake(&setup, addr, "elsewhere.example", None)
+                .await
+                .unwrap_err();
+            assert_eq!(alert, 42);
+            assert_eq!(kept, Some(der_of(CA_ISSUED.0)));
+        }
+
+        #[tokio::test]
+        async fn a_self_signed_certificate_is_refused_and_kept_until_it_is_the_one_pinned() {
+            let setup = ca_setup();
+            let addr = server(SELF_SIGNED, false).await;
+            let der = der_of(SELF_SIGNED.0);
+            let (alert, kept) = handshake(&setup, addr, "127.0.0.1", None)
+                .await
+                .unwrap_err();
+            assert_eq!(alert, 48, "unknown issuer");
+            assert_eq!(kept.as_deref(), Some(&der[..]));
+
+            // Pinned: accepted whatever name it was reached by.
+            let pin = Some(crate::certs::sha256(&der));
+            handshake(&setup, addr, "127.0.0.1", pin).await.unwrap();
+            handshake(&setup, addr, "localhost", pin).await.unwrap();
+
+            // Another certificate pinned: this one is refused, and kept to ask again.
+            let other = Some(crate::certs::sha256(&der_of(CA_ISSUED.0)));
+            let (alert, kept) = handshake(&setup, addr, "127.0.0.1", other)
+                .await
+                .unwrap_err();
+            assert_eq!(alert, 48);
+            assert_eq!(kept, Some(der));
+        }
+
+        #[tokio::test]
+        async fn insecure_mode_accepts_any_certificate_and_keeps_none() {
+            let setup = tls_setup(&Tls {
+                verify: VerifyMode::Insecure,
+                ca_bundle: None,
+            })
+            .unwrap();
+            let addr = server(SELF_SIGNED, false).await;
+            handshake(&setup, addr, "127.0.0.1", None).await.unwrap();
+        }
+
+        /// A whole opening through the proxy: the browser's RDCleanPath request in, the proxy's
+        /// answer out.
+        async fn open(app: &App, uid: i64, hash: &[u8], server_id: i64) -> RDCleanPathPdu {
+            let user = app.store.user_by_id(uid).unwrap().unwrap();
+            let (b, p) = tokio::io::duplex(1 << 20);
+            let ws = WebSocketStream::from_raw_socket(p, Role::Server, None).await;
+            let mut browser = WebSocketStream::from_raw_socket(b, Role::Client, None).await;
+            let (live_id, ended) = app.live.register(uid, hash.to_vec(), app.generation());
+            let session = Session {
+                slot: Slot::default(),
+                app,
+                user: &user,
+                token_hash: hash,
+                peer: "127.0.0.1:1".parse().unwrap(),
+                live_id,
+                pacing: Pacing::default(),
+            };
+            let ticket = app.tickets.issue(uid, server_id);
+            let request = RDCleanPathPdu::new_request(
+                X224_REQUEST.to_vec(),
+                server_id.to_string(),
+                ticket,
+                None,
+            )
+            .unwrap();
+            let browser_side = async move {
+                browser
+                    .send(Message::Binary(request.to_der().unwrap()))
+                    .await
+                    .unwrap();
+                let reply = loop {
+                    match browser.next().await {
+                        Some(Ok(Message::Binary(b))) => break b,
+                        Some(Ok(_)) => continue,
+                        other => panic!("no answer: {other:?}"),
+                    }
+                };
+                drop(browser);
+                RDCleanPathPdu::from_der(&reply).unwrap()
+            };
+            let (_, pdu) = timeout(Duration::from_secs(20), async {
+                tokio::join!(session.run(ws, ended), browser_side)
+            })
+            .await
+            .expect("the opening did not finish");
+            pdu
+        }
+
+        #[tokio::test]
+        async fn a_new_servers_certificate_is_kept_trusted_by_its_digest_and_then_connects() {
+            let mut app = build_app([9; 32], "testhost", "", true, "");
+            app.target_tls = ca_setup();
+            let app = Arc::new(app);
+            let addr = server(SELF_SIGNED, true).await;
+            let (uid, cookie) = crate::web::tests::signed_in(&app, "jdoe");
+            let hash = hash_of(&cookie);
+            let mut spec = ServerSpec::new("lab-01", "127.0.0.1");
+            spec.port = addr.port();
+            let s = app.store.server_create(&spec).unwrap();
+            app.store.set_assignments(uid, &[s]).unwrap();
+            let der = der_of(SELF_SIGNED.0);
+
+            let refused = open(&app, uid, &hash, s).await;
+            let error = refused.error.expect("the untrusted server was opened");
+            assert_eq!(error.tls_alert_code, Some(48));
+            let kept = app.store.server_cert(s).unwrap().unwrap();
+            assert_eq!(kept.seen.as_deref(), Some(&der[..]));
+            assert_eq!(kept.pinned, None);
+
+            app.store
+                .server_cert_trust(s, &crate::certs::sha256(&der))
+                .unwrap();
+            let opened = open(&app, uid, &hash, s).await;
+            assert!(opened.error.is_none(), "{:?}", opened.error);
+            let chain = opened.server_cert_chain.expect("no chain for the client");
+            assert_eq!(chain[0].as_bytes(), &der[..]);
+            let after = app.store.server_cert(s).unwrap().unwrap();
+            assert_eq!(after.pinned.as_deref(), Some(&der[..]));
+            assert_eq!(after.seen, None);
+        }
     }
 
     #[test]

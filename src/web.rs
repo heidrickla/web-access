@@ -422,6 +422,7 @@ pub fn router(app: Shared) -> Router {
         .route("/api/me", get(me))
         .route("/api/me/servers", get(my_servers))
         .route("/api/me/servers/{id}/wake", post(wake_server))
+        .route("/api/me/servers/{id}/certificate", get(server_certificate))
         .route("/api/me/notices", get(my_notices))
         .route("/api/connect", post(connect))
         .route(
@@ -1200,6 +1201,27 @@ async fn my_servers(
         }
     }
     Ok(Json(json!({ "groups": groups })))
+}
+
+/// The certificate a connection to one of the user's servers last refused, and the one trusted for
+/// it, for the page to show; and whether this user may trust the refused one.
+async fn server_certificate(
+    State(app): State<Shared>,
+    current: CurrentUser,
+    Path(server_id): Path<i64>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let user = &current.user;
+    let server = policy::resolve(&app.store, user.id, &server_id.to_string())?;
+    let cert = app
+        .store
+        .server_cert(server.id)?
+        .ok_or_else(ApiError::not_found)?;
+    Ok(Json(json!({
+        "server": server.name,
+        "seen": cert.seen.as_deref().map(crate::certs::summary),
+        "pinned": cert.pinned.as_deref().map(crate::certs::summary),
+        "can_trust": app.is_admin(user),
+    })))
 }
 
 /// Wake a server that sleeps: probe its port, and if nothing answers, send the magic packet and

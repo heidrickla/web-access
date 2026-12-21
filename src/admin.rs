@@ -39,6 +39,10 @@ pub fn router() -> Router<Shared> {
         .route("/servers", get(servers).post(add_server))
         .route("/servers/import", post(import_servers))
         .route("/servers/{id}", patch(update_server).delete(remove_server))
+        .route(
+            "/servers/{id}/certificate",
+            post(trust_certificate).delete(forget_certificate),
+        )
         .route("/groups", get(groups).post(add_group))
         .route("/groups/order", post(order_groups))
         .route("/groups/{id}", patch(rename_group).delete(remove_group))
@@ -301,6 +305,7 @@ async fn put_settings(
 }
 
 async fn servers(State(app): State<Shared>, _: AdminUser) -> ApiResult<Json<Value>> {
+    let certs = app.store.server_certs()?;
     let list: Vec<Value> = app
         .store
         .servers_list()?
@@ -316,6 +321,10 @@ async fn servers(State(app): State<Shared>, _: AdminUser) -> ApiResult<Json<Valu
                 "mac": r.server.wake.map(|w| w.mac.to_string()),
                 "wake_address": r.server.wake.and_then(|w| w.address).map(|a| a.to_string()),
                 "assigned": r.assigned,
+                "cert": certs.get(&r.server.id).map(|c| json!({
+                    "pinned": c.pinned.as_deref().map(crate::certs::summary),
+                    "seen": c.seen.as_deref().map(crate::certs::summary),
+                })),
             })
         })
         .collect();
@@ -459,6 +468,55 @@ async fn remove_server(
     app.live.end_server(id);
     app.store
         .audit(&admin.username, "server.remove", &server.name);
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+struct TrustForm {
+    /// The SHA-256 the administrator was shown, so a certificate that replaced it since is not
+    /// the one trusted.
+    sha256: String,
+}
+
+/// Trust the certificate a connection to this server refused, for this server alone.
+async fn trust_certificate(
+    State(app): State<Shared>,
+    AdminUser(admin): AdminUser,
+    Path(id): Path<i64>,
+    Json(req): Json<TrustForm>,
+) -> ApiResult<Json<Value>> {
+    not_frozen(&app)?;
+    let sha = crate::certs::parse_fingerprint(&req.sha256)
+        .ok_or_else(|| ApiError::bad_request("sha256 is not 64 hexadecimal digits"))?;
+    let server = app
+        .store
+        .server_by_id(id)?
+        .ok_or_else(ApiError::not_found)?;
+    let der = app.store.server_cert_trust(id, &sha)?;
+    app.store.audit(
+        &admin.username,
+        "server.certificate.trust",
+        &format!("{} sha256 {}", server.name, crate::certs::fingerprint(&sha)),
+    );
+    Ok(Json(json!({ "pinned": crate::certs::summary(&der) })))
+}
+
+/// Stop trusting the certificate trusted for this server alone. Its connections are checked against
+/// the CA bundle only, and one refused asks again.
+async fn forget_certificate(
+    State(app): State<Shared>,
+    AdminUser(admin): AdminUser,
+    Path(id): Path<i64>,
+) -> ApiResult<StatusCode> {
+    not_frozen(&app)?;
+    let server = app
+        .store
+        .server_by_id(id)?
+        .ok_or_else(ApiError::not_found)?;
+    if app.store.server_cert_forget(id)? {
+        app.store
+            .audit(&admin.username, "server.certificate.forget", &server.name);
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1239,6 +1297,125 @@ mod tests {
     use axum::http::StatusCode;
 
     #[tokio::test]
+    async fn a_refused_certificate_is_shown_to_its_users_and_trusted_by_an_administrator() {
+        let app = test_app();
+        let (boss_id, boss) = signed_in(&app, "boss");
+        let (uid, jdoe) = signed_in(&app, "jdoe");
+        let s = app
+            .store
+            .server_create(&crate::store::ServerSpec::new("lab-01", "lab-01.example"))
+            .unwrap();
+        app.store.set_assignments(uid, &[s]).unwrap();
+        app.store.set_assignments(boss_id, &[s]).unwrap();
+        use rustls_pki_types::pem::PemObject;
+        let der = rustls_pki_types::CertificateDer::pem_slice_iter(include_bytes!(
+            "../tests/fixtures/server-cert.pem"
+        ))
+        .next()
+        .unwrap()
+        .unwrap()
+        .as_ref()
+        .to_vec();
+        let sha = crate::certs::fingerprint(&crate::certs::sha256(&der));
+        let path = format!("/api/me/servers/{s}/certificate");
+        let trust = format!("/api/admin/servers/{s}/certificate");
+
+        let (st, v) = call(&app, "GET", &path, Some(&jdoe), None).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        assert_eq!(
+            (v["seen"].is_null(), v["can_trust"].as_bool()),
+            (true, Some(false))
+        );
+        // Not assigned: the same answer as no such server.
+        let (_, other) = signed_in(&app, "asmith");
+        assert_eq!(
+            call(&app, "GET", &path, Some(&other), None).await.0,
+            StatusCode::NOT_FOUND
+        );
+
+        app.store
+            .server_cert_seen(s, "lab-01.example", 3389, &der)
+            .unwrap();
+        let (_, v) = call(&app, "GET", &path, Some(&jdoe), None).await;
+        assert_eq!(v["seen"]["sha256"], sha.as_str());
+        assert_eq!(v["seen"]["self_signed"], true);
+        assert_eq!(v["pinned"], Value::Null);
+        let (_, v) = call(&app, "GET", "/api/admin/servers", Some(&boss), None).await;
+        let row = v["servers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["id"] == s)
+            .unwrap()
+            .clone();
+        assert_eq!(row["cert"]["seen"]["sha256"], sha.as_str());
+
+        // A digest that is not the one waiting is refused, and so is one that is not a digest.
+        let wrong = crate::certs::fingerprint(&crate::certs::sha256(b"other"));
+        let (st, _) = call(
+            &app,
+            "POST",
+            &trust,
+            Some(&boss),
+            Some(json!({"sha256": wrong})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT);
+        let (st, _) = call(
+            &app,
+            "POST",
+            &trust,
+            Some(&boss),
+            Some(json!({"sha256": "ab"})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        let (st, _) = call(
+            &app,
+            "POST",
+            &trust,
+            Some(&jdoe),
+            Some(json!({"sha256": sha})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+
+        let (st, v) = call(
+            &app,
+            "POST",
+            &trust,
+            Some(&boss),
+            Some(json!({"sha256": sha})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        assert_eq!(v["pinned"]["sha256"], sha.as_str());
+        let (_, v) = call(&app, "GET", &path, Some(&boss), None).await;
+        assert_eq!(
+            (v["seen"].is_null(), v["can_trust"].as_bool()),
+            (true, Some(true))
+        );
+        assert_eq!(v["pinned"]["sha256"], sha.as_str());
+        let trusted = app.store.audit_list(50, None).unwrap();
+        assert!(trusted
+            .iter()
+            .any(|r| r.action == "server.certificate.trust" && r.detail.contains(&sha)));
+
+        let (st, _) = call(&app, "DELETE", &trust, Some(&boss), None).await;
+        assert_eq!(st, StatusCode::NO_CONTENT);
+        assert_eq!(app.store.server_cert(s).unwrap().unwrap().pinned, None);
+        let (st, _) = call(
+            &app,
+            "DELETE",
+            "/api/admin/servers/999/certificate",
+            Some(&boss),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
     async fn a_non_admin_is_refused_on_every_admin_route() {
         let app = test_app();
         let (_, cookie) = signed_in(&app, "jdoe");
@@ -1256,6 +1433,8 @@ mod tests {
             ("POST", "/api/admin/servers/import"),
             ("PATCH", "/api/admin/servers/1"),
             ("DELETE", "/api/admin/servers/1"),
+            ("POST", "/api/admin/servers/1/certificate"),
+            ("DELETE", "/api/admin/servers/1/certificate"),
             ("GET", "/api/admin/groups"),
             ("POST", "/api/admin/groups"),
             ("POST", "/api/admin/groups/order"),

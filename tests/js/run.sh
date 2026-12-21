@@ -9,6 +9,7 @@ node tests/js/instance.mjs || status=1
 node tests/js/settings.mjs || status=1
 node tests/js/notices.mjs || status=1
 node tests/js/wake.mjs || status=1
+node tests/js/certs.mjs || status=1
 
 mutant() { # name page sed-expr check
   sed "$3" "$2" > /tmp/page-mutant.js
@@ -30,6 +31,7 @@ I=tests/js/instance.mjs
 T=tests/js/settings.mjs
 N=tests/js/notices.mjs
 W=tests/js/wake.mjs
+C=tests/js/certs.mjs
 mutant "an upload reply goes to whichever session is current" web/app.js "s/extOn(owner, 'submit_file_contents'/ext('submit_file_contents'/g" $S
 mutant "a download request goes to whichever session is current" web/app.js "s/extOn(owner, 'request_file_contents'/ext('request_file_contents'/" $S
 mutant "a reply goes through an ended session" web/app.js "s/  if (!owner || session !== owner) throw/  if (!owner) throw/" $S
@@ -52,5 +54,10 @@ mutant "connect does not wait for the wake" web/app.js "s/      const wake = awa
 mutant "a server that did not answer is connected to" web/app.js "s/      if (!wake.ok) {/      if (false) {/" $W
 mutant "a ticket that aged through the wake is used" web/app.js "s/    if (!fromSaved || woke) {/    if (!fromSaved) {/" $W
 mutant "a late wake overwrites the sign-in line" web/app.js "s/  if (wakeShown !== wake) return;//" $W
+mutant "a refused certificate is trusted without asking" web/app.js "s/  if (answer !== 'trust' || !c.can_trust) return false;/  if (false) return false;/" $C
+mutant "a digest other than the one shown is trusted" web/app.js "s/{ sha256: seen.sha256 }/{ sha256: c.pinned }/" $C
+mutant "the connection after trusting reuses a spent ticket" web/app.js "s/^          ticket = (await api('POST', '\/api\/connect', { server: id })).ticket;/          await api('POST', '\/api\/connect', { server: id });/" $C
+mutant "the password outlives a refused certificate" web/app.js "s/        creds.password = '';   \/\/ tried again or not, never kept/        void 0;/" $C
+mutant "a server that did not answer is offered a certificate" web/app.js "s/return !!d \&\& CERT_ALERTS.has(d.tlsAlertCode);/return !!d;/" $C
 
 exit $status
