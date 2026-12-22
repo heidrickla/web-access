@@ -141,7 +141,7 @@ impl TlsSetup {
             }),
             None => Arc::new(insecure::AcceptAny),
         };
-        let config = crate::tls::ring_client_builder()
+        let config = crate::tls::client_builder()
             .map_err(|e| SessionError::Tls(format!("TLS provider: {e}")))?
             .dangerous()
             .with_custom_certificate_verifier(verifier)
@@ -858,8 +858,7 @@ async fn read_tpkt<S: AsyncRead + Unpin>(stream: &mut S) -> Result<Vec<u8>, std:
 /// Build the TLS client side from config.
 pub fn tls_setup(cfg: &Tls) -> Result<TlsSetup, SessionError> {
     // Built once here, so a provider that cannot be used stops the start rather than a connection.
-    crate::tls::ring_client_builder()
-        .map_err(|e| SessionError::Tls(format!("TLS provider: {e}")))?;
+    crate::tls::client_builder().map_err(|e| SessionError::Tls(format!("TLS provider: {e}")))?;
     let ca = match cfg.verify {
         VerifyMode::Ca => {
             let path = cfg
@@ -881,10 +880,9 @@ pub fn tls_setup(cfg: &Tls) -> Result<TlsSetup, SessionError> {
                     "tls.ca_bundle: {path} holds no certificate"
                 )));
             }
-            let provider = Arc::new(rustls::crypto::ring::default_provider());
             let verifier = rustls::client::WebPkiServerVerifier::builder_with_provider(
                 Arc::new(roots),
-                provider,
+                crate::tls::provider(),
             )
             .build()
             .map_err(|e| SessionError::Tls(format!("tls.ca_bundle: {path}: {e}")))?;
@@ -1015,7 +1013,7 @@ pub(crate) mod insecure {
         }
 
         fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-            rustls::crypto::ring::default_provider()
+            crate::tls::provider()
                 .signature_verification_algorithms
                 .supported_schemes()
         }
@@ -1810,12 +1808,28 @@ mod tests {
         assert_eq!(wsa_of(&wsa_error(&other)), None);
     }
 
+    #[tokio::test]
+    async fn rdp_servers_get_the_hybrid_and_older_ones_still_connect() {
+        let cert = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/server-cert.pem"
+        );
+        for (verify, ca_bundle) in [
+            (VerifyMode::Ca, Some(cert.into())),
+            (VerifyMode::Insecure, None),
+        ] {
+            let setup = tls_setup(&Tls { verify, ca_bundle }).unwrap();
+            let (connector, _) = setup.connector(None).unwrap();
+            let config = Arc::clone(connector.config());
+            crate::tls::tests::prefers_the_hybrid_and_falls_back(config).await;
+        }
+    }
+
     /// A real handshake through tokio-rustls, so the test also proves the rustls error survives
     /// the io::Error wrapping that `tls_alert` looks inside. The fixture is shaped like an RDP
     /// server's self-signed certificate: CA:FALSE, server authentication.
     #[tokio::test]
     async fn a_certificate_from_an_unknown_issuer_is_reported_as_unknown_ca() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
         let certs = CertificateDer::pem_slice_iter(
             include_str!("../tests/fixtures/server-cert.pem").as_bytes(),
         )
@@ -1825,7 +1839,7 @@ mod tests {
             include_str!("../tests/fixtures/server-key.pem").as_bytes(),
         )
         .unwrap();
-        let server = crate::tls::ring_server_builder()
+        let server = crate::tls::server_builder()
             .unwrap()
             .with_no_client_auth()
             .with_single_cert(certs, key)
@@ -1837,7 +1851,7 @@ mod tests {
             let (s, _) = listener.accept().await.unwrap();
             let _ = acceptor.accept(s).await;
         });
-        let client = crate::tls::ring_client_builder()
+        let client = crate::tls::client_builder()
             .unwrap()
             .with_root_certificates(rustls::RootCertStore::empty())
             .with_no_client_auth();
@@ -1910,7 +1924,7 @@ mod tests {
                 .unwrap();
             let key =
                 rustls_pki_types::PrivateKeyDer::from_pem_slice(identity.1.as_bytes()).unwrap();
-            let config = crate::tls::ring_server_builder()
+            let config = crate::tls::server_builder()
                 .unwrap()
                 .with_no_client_auth()
                 .with_single_cert(certs, key)

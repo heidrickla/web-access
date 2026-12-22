@@ -1011,7 +1011,7 @@ async fn apply_lookups(
 
 /// Installed before any TLS config is built. A provider already installed is kept.
 pub fn install_crypto_provider() -> Result<(), Box<dyn std::error::Error>> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::CryptoProvider::install_default((*crate::tls::provider()).clone());
     if rustls::crypto::CryptoProvider::get_default().is_none() {
         return Err("could not install the rustls crypto provider".into());
     }
@@ -1484,12 +1484,11 @@ mod tests {
     const TEST_KEY: &str = include_str!("../tests/fixtures/localhost-key.pem");
 
     fn test_acceptor() -> TlsAcceptor {
-        let _ = rustls::crypto::ring::default_provider().install_default();
         let certs = CertificateDer::pem_slice_iter(TEST_CERT.as_bytes())
             .collect::<Result<Vec<_>, _>>()
             .unwrap();
         let key = PrivateKeyDer::from_pem_slice(TEST_KEY.as_bytes()).unwrap();
-        let cfg = crate::tls::ring_server_builder()
+        let cfg = crate::tls::server_builder()
             .unwrap()
             .with_no_client_auth()
             .with_single_cert(certs, key)

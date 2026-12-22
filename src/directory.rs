@@ -273,11 +273,7 @@ fn base_dn_for(domain: &str) -> String {
 /// CryptoAPI chain engine, with the machine's trust and distrust lists and revocation checking; on
 /// Linux webpki over the system's CA certificates.
 fn controller_tls(ca_bundle: Option<&str>) -> Result<rustls::ClientConfig> {
-    let builder = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .map_err(|e| DirError::Config(e.to_string()))?;
+    let builder = crate::tls::client_builder().map_err(|e| DirError::Config(e.to_string()))?;
     let builder = match ca_bundle {
         Some(path) => {
             let pem = std::fs::read(path)
@@ -353,7 +349,7 @@ impl Directory {
     /// For tests: never contacted, so it needs no CA bundle.
     #[cfg(test)]
     pub fn unconnected(cfg: &DirectoryConfig) -> Self {
-        let tls = crate::tls::ring_client_builder()
+        let tls = crate::tls::client_builder()
             .unwrap()
             .with_root_certificates(rustls::RootCertStore::empty())
             .with_no_client_auth();
@@ -892,11 +888,20 @@ mod tests {
         assert_eq!(try_order(0, 0), Vec::<usize>::new());
     }
 
+    #[tokio::test]
+    async fn controllers_get_the_hybrid_and_older_ones_still_connect() {
+        let cert = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/server-cert.pem"
+        );
+        let tls = controller_tls(Some(cert)).unwrap();
+        crate::tls::tests::prefers_the_hybrid_and_falls_back(Arc::new(tls)).await;
+    }
+
     /// A real LDAPS listener stands in for the second controller; the first refuses connections.
     /// `localhost` tries ::1 first, and Windows takes about 2 s to refuse it there.
     #[tokio::test]
     async fn a_controller_that_answered_is_remembered() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
         let dir = env!("CARGO_MANIFEST_DIR");
         let cert_path = format!("{dir}/tests/fixtures/server-cert.pem");
         let certs = CertificateDer::pem_file_iter(&cert_path)
@@ -907,7 +912,7 @@ mod tests {
             "{dir}/tests/fixtures/server-key.pem"
         ))
         .unwrap();
-        let server = crate::tls::ring_server_builder()
+        let server = crate::tls::server_builder()
             .unwrap()
             .with_no_client_auth()
             .with_single_cert(certs, key)
@@ -945,7 +950,6 @@ mod tests {
     /// waiting its whole timeout would take 90 seconds.
     #[tokio::test(start_paused = true)]
     async fn silent_controllers_share_one_budget() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
         let mut urls = Vec::new();
         for _ in 0..3 {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -995,14 +999,13 @@ mod tests {
     static SYSTEM_STORE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     fn dc_acceptor() -> tokio_rustls::TlsAcceptor {
-        let _ = rustls::crypto::ring::default_provider().install_default();
         let chain = [DC_SERVER_CERT, DC_INTERMEDIATE]
             .iter()
             .map(|pem| CertificateDer::from_pem_slice(pem.as_bytes()).unwrap())
             .collect();
         let key =
             rustls_pki_types::PrivateKeyDer::from_pem_slice(DC_SERVER_KEY.as_bytes()).unwrap();
-        let server = crate::tls::ring_server_builder()
+        let server = crate::tls::server_builder()
             .unwrap()
             .with_no_client_auth()
             .with_single_cert(chain, key)

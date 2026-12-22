@@ -35,6 +35,7 @@ Notable changes, newest first. Versions follow semantic versioning; the MSI and 
 
 ### Changed
 
+- The HTTPS listener and the connections to RDP servers and domain controllers prefer the post-quantum hybrid key exchange X25519MLKEM768. Peers without it still negotiate X25519, P-256 or P-384, over TLS 1.3 or 1.2.
 - The Servers tab shows the server list first, at the page's width, with the add and edit form below it; host names wrap only after a dot, and on a narrow screen the list scrolls sideways instead of squeezing its columns.
 - With file scanning on, the clipboard channel is not compressed, clipboard locking is not offered, and only SSL, HYBRID and HYBRID_EX security are relayed.
 - With `netbios` set, a sign-in name with a domain in it is checked as typed, a password accepted for an account in another domain is refused, and the account signed in is the one Active Directory says the password was checked for. Without it, every name binds as `name@domain`, as before.

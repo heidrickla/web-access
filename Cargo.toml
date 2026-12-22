@@ -35,10 +35,9 @@ ironrdp-cliprdr = { version = "0.7.0", git = "https://github.com/Devolutions/Iro
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "signal", "sync", "time"] }
 tokio-tungstenite = "0.24"
 futures-util = "0.3"
-# Keep ring as the process default for the RDP and directory clients. The HTTPS listener selects
-# AWS-LC explicitly so it can offer hybrid ML-KEM without changing those client paths.
-tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
-rustls = { version = "0.23", default-features = false, features = ["ring", "aws_lc_rs", "prefer-post-quantum", "std", "tls12", "logging"] }
+# AWS-LC is the only provider, for the hybrid ML-KEM key exchange ring does not have (src/tls.rs).
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12", "logging"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12", "logging"] }
 # PEM parsing is pki-types' own; rustls-pemfile is unmaintained (RUSTSEC-2025-0134).
 rustls-pki-types = "1"
 serde = { version = "1", features = ["derive"] }
@@ -62,8 +61,8 @@ rustls-platform-verifier = "0.7.1"
 socket2 = "0.6"
 # SQLite compiled from source, so the store needs no system library on either target.
 rusqlite = { version = "0.41", default-features = false, features = ["bundled"] }
-# LDAPS to the domain controllers, on the same rustls and ring as everything else.
-ldap3 = { version = "0.12", default-features = false, features = ["tls-rustls-ring"] }
+# LDAPS to the domain controllers, on the same rustls and AWS-LC as everything else.
+ldap3 = { version = "0.12", default-features = false, features = ["tls-rustls-aws-lc-rs"] }
 url = "2"
 # Recovery passphrase to key.
 argon2 = { version = "0.6", default-features = false, features = ["alloc"] }

@@ -48,7 +48,7 @@ fn load(files: &Https) -> Result<(CertifiedKey, i64), String> {
         pem::Error::NoItemsFound => format!("{} holds no private key", files.key),
         e => format!("{}: {e}", files.key),
     })?;
-    let key = CertifiedKey::from_der(certs, key, &rustls::crypto::aws_lc_rs::default_provider())
+    let key = CertifiedKey::from_der(certs, key, &crate::tls::provider())
         .map_err(|e| format!("{} and {}: {e}", files.cert, files.key))?;
     Ok((key, not_after))
 }
@@ -135,13 +135,10 @@ impl ResolvesServerCert for Certificate {
 }
 
 pub fn server_config(cert: Arc<Certificate>) -> rustls::ServerConfig {
-    let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::aws_lc_rs::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .expect("AWS-LC supports the configured TLS versions")
-    .with_no_client_auth()
-    .with_cert_resolver(cert);
+    let mut config = crate::tls::server_builder()
+        .expect("AWS-LC supports the configured TLS versions")
+        .with_no_client_auth()
+        .with_cert_resolver(cert);
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
     config
 }
@@ -215,7 +212,7 @@ mod tests {
     #[tokio::test]
     async fn listener_accepts_hybrid_and_classical_tls_clients() {
         assert_eq!(
-            rustls::crypto::aws_lc_rs::default_provider().kx_groups[0].name(),
+            crate::tls::provider().kx_groups[0].name(),
             rustls::NamedGroup::X25519MLKEM768,
             "the listener must prefer hybrid key exchange"
         );
@@ -272,7 +269,6 @@ mod tests {
 
     #[test]
     fn a_renewed_certificate_is_used_without_a_restart_and_a_broken_one_is_refused() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
         let dir = std::env::temp_dir().join(format!(
             "web-access-https-{}",
             &crate::auth::random_token()[..12]

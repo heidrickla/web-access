@@ -54,7 +54,6 @@ async fn watchdog<F: std::future::Future<Output = ()>>(test: F) {
 
 /// A PEM pair made for the tests with openssl; it protects nothing.
 pub(crate) fn test_acceptor() -> tokio_rustls::TlsAcceptor {
-    let _ = rustls::crypto::ring::default_provider().install_default();
     let certs = CertificateDer::pem_slice_iter(
         include_str!("../tests/fixtures/localhost-cert.pem").as_bytes(),
     )
@@ -64,7 +63,7 @@ pub(crate) fn test_acceptor() -> tokio_rustls::TlsAcceptor {
         include_str!("../tests/fixtures/localhost-key.pem").as_bytes(),
     )
     .unwrap();
-    let cfg = crate::tls::ring_server_builder()
+    let cfg = crate::tls::server_builder()
         .unwrap()
         .with_no_client_auth()
         .with_single_cert(certs, key)
@@ -73,8 +72,7 @@ pub(crate) fn test_acceptor() -> tokio_rustls::TlsAcceptor {
 }
 
 fn tls_connector() -> tokio_rustls::TlsConnector {
-    let _ = rustls::crypto::ring::default_provider().install_default();
-    let cfg = crate::tls::ring_client_builder()
+    let cfg = crate::tls::client_builder()
         .unwrap()
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(crate::proxy::insecure::AcceptAny))
