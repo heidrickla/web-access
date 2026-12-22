@@ -12,6 +12,7 @@ type Serving = (
 /// A computer whose service is this program's own server, run on a thread.
 struct Fake {
     dir: PathBuf,
+    data: PathBuf,
     domain: Option<Domain>,
     serving: RefCell<Option<Serving>>,
     why: RefCell<Option<String>>,
@@ -24,6 +25,7 @@ impl Fake {
             std::env::temp_dir().join(format!("wa-setup-{}", &crate::auth::random_token()[..12]));
         std::fs::create_dir_all(&dir).unwrap();
         Self {
+            data: dir.clone(),
             dir,
             domain: None,
             serving: RefCell::default(),
@@ -78,6 +80,9 @@ impl Drop for Fake {
 impl Host for Fake {
     fn config(&self) -> PathBuf {
         self.dir.join("config.toml")
+    }
+    fn data(&self) -> PathBuf {
+        self.data.clone()
     }
     fn name(&self) -> String {
         "wa1.corp.test".into()
@@ -205,6 +210,17 @@ fn a_no_and_input_that_ends_change_nothing() {
     assert_eq!((host.files(), host.starts.get()), (vec![], 0));
 }
 
+/// On Linux the settings and the data are in different folders.
+#[test]
+fn the_data_can_be_kept_apart_from_the_config() {
+    let mut host = Fake::new();
+    host.data = host.dir.join("data");
+    std::fs::create_dir(&host.data).unwrap();
+    first_setup(&host);
+    assert_eq!(host.files(), ["config.toml", "data"]);
+    assert!(host.text().starts_with('#') && host.data.join("web-access.db").exists());
+}
+
 /// What a person wrote into the config themselves outlives a change made here, and so do the
 /// certificate and its key.
 #[test]
@@ -285,6 +301,15 @@ fn answers_set_it_up_and_the_same_answers_change_nothing() {
     let host = Fake::new();
     let secret = host.dir.join("secret");
     std::fs::write(&secret, format!("{PASSWORD}\n")).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |m| std::fs::set_permissions(&secret, PermissionsExt::from_mode(m)).unwrap();
+        mode(0o644);
+        let (done, _) = host.answer(&format!("admin_password_file = '{}'\n", secret.display()));
+        assert!(done.unwrap_err().contains("chmod 600"));
+        mode(0o600);
+    }
     let answers = format!(
         "address = 'access.corp.test'\nport = {}\nadmin = 'boss'\nadmin_password_file = '{1}'\ncomputer = 'pc1:3390'\nrecovery_passphrase_file = '{1}'\n",
         free_port(),

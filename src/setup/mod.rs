@@ -45,6 +45,8 @@ struct Domain {
 trait Host {
     /// The config the installed service reads.
     fn config(&self) -> PathBuf;
+    /// Where a new config keeps the database, certificates and keys.
+    fn data(&self) -> PathBuf;
     /// The name other computers know this one by.
     fn name(&self) -> String;
     /// The domain of that name, or without one the domain this computer belongs to.
@@ -102,6 +104,7 @@ fn wait<T>(work: impl Future<Output = T>) -> Result<T> {
 
 struct Now {
     path: PathBuf,
+    data: PathBuf,
     /// The config as it is; None when there is no file.
     text: Option<String>,
     /// The config, once somebody has set the proxy up.
@@ -129,10 +132,9 @@ impl Now {
                 ))
             }
         };
-        let database = config.as_ref().map_or_else(
-            || path.with_file_name("web-access.db"),
-            Config::database_path,
-        );
+        let database = config
+            .as_ref()
+            .map_or_else(|| host.data().join("web-access.db"), Config::database_path);
         let database = if database.exists() {
             Glance::at(&database).map_err(|e| {
                 format!("the database {} cannot be read ({e}); start the service once, then run setup again", database.display())
@@ -142,6 +144,7 @@ impl Now {
         };
         Ok(Self {
             path,
+            data: host.data(),
             text,
             config,
             database,
@@ -150,10 +153,8 @@ impl Now {
     }
 
     fn data_dir(&self) -> PathBuf {
-        self.config.as_ref().map_or_else(
-            || self.path.parent().unwrap_or(Path::new(".")).to_owned(),
-            Config::data_dir,
-        )
+        let config = self.config.as_ref();
+        config.map_or_else(|| self.data.clone(), Config::data_dir)
     }
 
     fn https(&self) -> Option<&Https> {
@@ -250,10 +251,13 @@ fn table<'d>(doc: &'d mut DocumentMut, name: &str) -> &'d mut Table {
 
 impl<'a> Draft<'a> {
     fn new(ask: Asker<'a>, host: &'a dyn Host, now: &'a Now) -> Result<Self> {
-        let doc = match (&now.config, &now.text) {
+        let mut doc = match (&now.config, &now.text) {
             (Some(_), Some(text)) => text.parse::<DocumentMut>().map_err(|e| e.to_string())?,
             _ => DocumentMut::new(),
         };
+        if now.config.is_none() && now.path.parent() != Some(&now.data) {
+            doc["data_dir"] = value(now.data.to_string_lossy().as_ref());
+        }
         Ok(Self {
             ask,
             host,
@@ -968,7 +972,9 @@ impl<'a> Draft<'a> {
         self.keep_ca("directory", "directory-ca")?;
         self.keep_ca("tls", "computer-ca")?;
         if self.now.config.is_none() {
-            if let Some(mut first) = self.doc.as_table_mut().key_mut("listen") {
+            let first = self.doc.iter().next().map(|(key, _)| key.to_owned());
+            let first = first.unwrap_or_default();
+            if let Some(mut first) = self.doc.as_table_mut().key_mut(&first) {
                 first.leaf_decor_mut().set_prefix(HEADER);
             }
         }

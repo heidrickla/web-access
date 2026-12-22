@@ -7,6 +7,7 @@ Notable changes, newest first. Versions follow semantic versioning; the MSI and 
 ### Added
 
 - `web-access-proxy setup` asks for the address, the certificate, how people sign in, the first administrator and a first computer, shows what it will change, and ends with the proxy running and its page open. It makes a certificate or takes a PFX or PEM files, finds the domain and its controllers, and puts the config back when the service does not come up. Run again it changes one answer; `--check` says whether everything works; `--answers <file> --yes` sets up unattended. The MSI opens it after a first install, and the Start menu has it.
+- A package for Debian 13 and Ubuntu 24.04, with a systemd service and the same setup: `sudo web-access-proxy setup`.
 - `[tls] verify = "approve"`: every server's certificate is shown to an administrator the first time, and only the one approved for that server is accepted. No CA bundle is needed.
 - `allow_plain_http`, for a proxy behind another web server that does HTTPS.
 - A server certificate the CA bundle does not vouch for is shown when a connection is refused for it: subject, issuer, names, validity and SHA-256. An administrator trusts exactly that certificate for that server, from the page (which then connects again) or the server's edit form on the Servers tab, where the list marks it under its name; a different certificate later is refused and shown again. Schema 8 keeps both certificates on the server's row.

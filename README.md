@@ -8,7 +8,7 @@ The RDP client runs in the browser as WebAssembly. The proxy signs users in, kee
 
 ## Install
 
-On Windows Server:
+### Windows Server
 
 1. Download `web-access-proxy-<version>.msi` from the [releases page](https://github.com/heidrickla/web-access/releases) and open it. It is not signed, so Windows shows an unknown publisher; the release has its SHA-256 to compare.
 2. Setup opens when it is installed, and asks for the address people will type, the HTTPS certificate, how people sign in, the first administrator and a first computer. Enter takes the answer in brackets. It shows what it will change and changes nothing before a yes.
@@ -16,13 +16,23 @@ On Windows Server:
 
 A computer in a domain offers that domain's accounts and finds its domain controllers. Otherwise accounts are kept on the proxy, and nothing else is needed. With the certificate setup makes, the browser warns until you replace it with one from your own authority.
 
-To change one answer later, or to check that everything works, open "Set up web-access" in the Start menu. Unattended installation, the settings by hand, certificates and removal: `docs/install.md`.
+To change one answer later, or to check that everything works, open "Set up web-access" in the Start menu.
+
+### Debian 13 and Ubuntu 24.04
+
+1. Download `web-access-proxy_<version>-1_amd64.deb` from the [releases page](https://github.com/heidrickla/web-access/releases); the release has its SHA-256 to compare.
+2. `sudo apt install ./web-access-proxy_<version>-1_amd64.deb`
+3. `sudo web-access-proxy setup` asks the same questions as on Windows, starts the service and shows the address to open.
+
+Run the last command again to change one answer; `sudo web-access-proxy setup --check` says whether everything works. Files that cross the clipboard are not scanned on Linux unless `[scan]` names a scanner.
+
+Unattended installation, the settings by hand, certificates and removal: `docs/install.md`.
 
 ## Requirements
 
 | | |
 |---|---|
-| Proxy host | Windows Server, 64-bit; Linux builds and runs from source (the Linux CI job covers it) |
+| Proxy host | Windows Server, 64-bit; or 64-bit Debian 13 or Ubuntu 24.04 |
 | Build from source | Rust 1.98.1; `wasm32-unknown-unknown` and wasm-pack only to rebuild the browser client |
 | Directory | Active Directory reachable over LDAPS for password sign-in; optional when local accounts are allowed |
 | Single sign-on | a SAML 2.0 identity provider (ADFS, Entra ID) and the directory's service account |

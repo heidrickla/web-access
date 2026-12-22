@@ -178,6 +178,10 @@ impl Host for System {
         Path::new(&data).join("web-access").join("config.toml")
     }
 
+    fn data(&self) -> PathBuf {
+        self.config().with_file_name("")
+    }
+
     fn name(&self) -> String {
         let mut buffer = [0u16; 256];
         let mut len = buffer.len() as u32;

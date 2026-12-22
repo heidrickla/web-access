@@ -168,6 +168,14 @@ impl<'a> Asker<'a> {
                     a.path.display()
                 ));
             }
+            #[cfg(unix)]
+            if let Ok(facts) = std::fs::metadata(&file) {
+                if std::os::unix::fs::PermissionsExt::mode(&facts.permissions()) & 0o077 != 0 {
+                    return Err(format!(
+                        "{file} can be read by others on this computer: chmod 600 {file}"
+                    ));
+                }
+            }
             let text =
                 std::fs::read_to_string(&file).map_err(|e| format!("reading {file}: {e}"))?;
             return Ok(Some(text.trim_end_matches(['\r', '\n']).to_owned()));
@@ -414,6 +422,9 @@ pub mod tests {
             assert!(!e.contains("hunter2"), "{e}");
         }
         let secret = file(&dir, "secret", "hunter2hunter2\r\n");
+        #[cfg(unix)]
+        std::fs::set_permissions(&secret, std::os::unix::fs::PermissionsExt::from_mode(0o600))
+            .unwrap();
         let path = file(
             &dir,
             "answers.toml",

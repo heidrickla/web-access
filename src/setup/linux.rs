@@ -1,11 +1,14 @@
 //! Linux as setup sees it: the package's systemd unit, and root.
 
 use super::{Domain, Host, Result};
-use std::cell::RefCell;
+use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 const UNIT: &str = "web-access-proxy.service";
+
+/// The account the unit runs the service as.
+const ACCOUNT: &str = "web-access";
 
 pub fn as_administrator(_: &[String], _: bool, work: impl FnOnce() -> Result<()>) -> Result<()> {
     // SAFETY: takes nothing and only reads this process's user.
@@ -16,14 +19,15 @@ pub fn as_administrator(_: &[String], _: bool, work: impl FnOnce() -> Result<()>
 }
 
 pub struct System {
-    since: RefCell<Option<String>>,
+    /// When `mark` was called, in seconds.
+    since: Cell<i64>,
 }
 
-fn systemctl(args: &[&str]) -> Result<String> {
-    let out = Command::new("systemctl")
+fn output(program: &str, args: &[&str]) -> Result<String> {
+    let out = Command::new(program)
         .args(args)
         .output()
-        .map_err(|e| format!("running systemctl: {e}"))?;
+        .map_err(|e| format!("running {program}: {e}"))?;
     if out.status.success() {
         Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
     } else {
@@ -31,16 +35,28 @@ fn systemctl(args: &[&str]) -> Result<String> {
     }
 }
 
+fn unit(property: &str) -> Result<String> {
+    output("systemctl", &["show", "-p", property, "--value", UNIT])
+}
+
+/// The host in a line such as `_ldap._tcp.corp.test IN SRV 0 100 389 dc1.corp.test -- link: eth0`.
+fn srv_target(line: &str) -> Option<String> {
+    let mut words = line.split_whitespace().skip_while(|w| *w != "SRV");
+    let target = words.nth(4)?.trim_end_matches('.');
+    Some(target.to_lowercase())
+}
+
 impl System {
     pub fn new() -> Result<Self> {
-        if systemctl(&["show", "-p", "LoadState", "--value", UNIT])? != "loaded" {
+        if unit("LoadState")? != "loaded" {
             return Err(format!("{UNIT} is not here; install the package first"));
         }
         Ok(Self {
-            since: RefCell::default(),
+            since: Cell::new(0),
         })
     }
 
+    /// The person is as likely at a terminal on another computer; the address is on the screen.
     pub fn open(&self, _: &str) {}
 }
 
@@ -49,18 +65,32 @@ impl Host for System {
         "/etc/web-access/config.toml".into()
     }
 
+    fn data(&self) -> PathBuf {
+        "/var/lib/web-access".into()
+    }
+
     fn name(&self) -> String {
-        let out = Command::new("hostname").arg("--fqdn").output();
-        let name = out
+        output("hostname", &["--fqdn"])
             .ok()
-            .filter(|o| o.status.success())
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_lowercase());
-        name.filter(|n| !n.is_empty() && n != "localhost")
+            .map(|n| n.to_lowercase())
+            .filter(|n| !n.is_empty() && !n.starts_with("localhost"))
             .unwrap_or_else(crate::app::host_name)
     }
 
-    fn domain(&self, _: Option<&str>) -> Option<Domain> {
-        None
+    /// What the domain's DNS says, where systemd-resolved is there to ask.
+    fn domain(&self, name: Option<&str>) -> Option<Domain> {
+        let dns = name?.to_owned();
+        let service = format!("_ldap._tcp.dc._msdcs.{dns}");
+        let answer = output(
+            "resolvectl",
+            &["query", "--legend=no", "-t", "SRV", &service],
+        )
+        .ok()?;
+        Some(Domain {
+            dns,
+            netbios: String::new(),
+            controllers: answer.lines().filter_map(srv_target).collect(),
+        })
     }
 
     fn person(&self, _: &str) -> Option<String> {
@@ -68,57 +98,53 @@ impl Host for System {
     }
 
     fn running(&self) -> Result<bool> {
-        let state = systemctl(&["show", "-p", "ActiveState", "--value", UNIT])?;
-        Ok(matches!(
-            state.as_str(),
-            "active" | "activating" | "reloading"
-        ))
+        // Between a failed start and the next try the unit is `activating`, with nothing running.
+        let state = unit("ActiveState")?;
+        Ok(state != "inactive" && state != "failed" && unit("SubState")? != "auto-restart")
     }
 
     fn start(&self) -> Result<()> {
-        systemctl(&["enable", "--now", UNIT]).map(drop)
+        // A tool run as root may have made the database's files.
+        output(
+            "chown",
+            &[
+                "-hR",
+                &format!("{ACCOUNT}:{ACCOUNT}"),
+                "/var/lib/web-access",
+            ],
+        )?;
+        // It is refused for a unit that has not run since the start of the system.
+        let _ = output("systemctl", &["reset-failed", UNIT]);
+        output("systemctl", &["enable", "--now", UNIT]).map(drop)
     }
 
     fn stop(&self) -> Result<()> {
-        systemctl(&["stop", UNIT]).map(drop)
+        output("systemctl", &["stop", UNIT]).map(drop)
     }
 
     fn mark(&self) {
-        let show = Command::new("journalctl")
-            .args(["-u", UNIT, "-n", "0", "--show-cursor", "-o", "cat"])
-            .output();
-        *self.since.borrow_mut() = show.ok().and_then(|o| {
-            let text = String::from_utf8_lossy(&o.stdout).into_owned();
-            Some(text.split_once("-- cursor: ")?.1.trim().to_owned())
-        });
+        self.since.set(crate::store::now());
     }
 
     fn failure(&self) -> Option<String> {
-        let cursor = format!("--after-cursor={}", self.since.borrow().as_ref()?);
-        let log = Command::new("journalctl")
-            .args(["-u", UNIT, "-o", "cat", &cursor])
-            .output()
-            .ok()?;
-        let text = String::from_utf8_lossy(&log.stdout).into_owned();
-        text.lines()
-            .rev()
-            .find_map(|l| l.strip_prefix("Error: "))
-            .map(|why| why.trim_matches('"').to_owned())
+        let since = format!("--since=@{}", self.since.get());
+        let log = output("journalctl", &["-u", UNIT, "-o", "cat", &since]).ok()?;
+        let last = log.lines().rev().find_map(|l| l.strip_prefix("Error: "))?;
+        Some(last.trim_matches('"').to_owned())
     }
 
     fn hand_over(&self, path: &Path) -> Result<()> {
-        let group = "web-access";
-        let done = Command::new("chown")
-            .args([&format!("root:{group}")])
-            .arg(path)
-            .status()
-            .and_then(|_| Command::new("chmod").arg("640").arg(path).status());
-        match done {
-            Ok(s) if s.success() => Ok(()),
-            _ => Err(format!(
-                "giving {} to the {group} group failed",
-                path.display()
-            )),
-        }
+        let path = path.to_string_lossy();
+        output("chown", &[&format!("root:{ACCOUNT}"), &path])?;
+        output("chmod", &["640", &path]).map(drop)
     }
+}
+
+#[cfg(test)]
+#[test]
+fn controllers_are_read_from_resolvectl() {
+    let line = "_ldap._tcp.dc._msdcs.corp.test IN SRV 0 100 389 DC1.corp.test   -- link: ens3";
+    assert_eq!(srv_target(line).as_deref(), Some("dc1.corp.test"));
+    assert_eq!(srv_target("-- Data is authenticated: no"), None);
+    assert_eq!(srv_target("x IN SRV 0 100"), None);
 }

@@ -1,6 +1,6 @@
 # Installing
 
-The short way is in the README: open the MSI and answer setup's questions. This page has the rest.
+The short way is in the README: install the package and answer setup's questions. This page has the rest. Its commands are for Windows; [on Debian and Ubuntu](#debian-and-ubuntu) the program is `web-access-proxy` and the folders differ.
 
 ## What setup asks
 
@@ -93,6 +93,29 @@ It deploys the way an organization already deploys things (GPO, SCCM, Intune), w
 ## Removing it
 
 Uninstall "web-access proxy" in Windows' installed apps, or `msiexec /x web-access-proxy-<version>.msi /qn`. The service, the program, the firewall exception and the Start menu entry go. `C:\ProgramData\web-access` stays, with the config, the certificate and its key, the database of people, computers and saved passwords, and the logs, so an install later carries on from it. To delete that too, for good, delete the folder.
+
+## Debian and Ubuntu
+
+| | |
+|---|---|
+| Installs | `/usr/bin/web-access-proxy` and the systemd unit `web-access-proxy.service` |
+| Settings | `/etc/web-access/config.toml`, written by setup, readable by root and the service |
+| Data | `/var/lib/web-access`: the certificate and its key, the database of people, computers and saved passwords. It belongs to `web-access`, the account the service runs as |
+| Log | `journalctl -u web-access-proxy` |
+| Service | not enabled until setup has run; restarted a minute after it ends unexpectedly. Its account can open port 443 and has no other privilege |
+| Upgrade | `apt install` of the newer package; a running service is restarted on it |
+| Firewall | none is changed. With `ufw` on, `sudo ufw allow 443/tcp` |
+
+Setup needs root, and what it asks is the table above. It does not look for a domain by itself: choose the directory and type the domain. The domain controllers are found through DNS where `systemd-resolved` runs, as on Ubuntu; elsewhere setup asks for their names. Unattended:
+
+    sudo apt install -y ./web-access-proxy_<version>-1_amd64.deb
+    sudo web-access-proxy setup --answers /root/web-access.toml --yes
+
+A secret file that others on the computer can read is refused: `chmod 600` it first.
+
+`sudo apt remove web-access-proxy` keeps the settings and the data, so an install later carries on from them. `sudo apt purge web-access-proxy` deletes both for good.
+
+`packaging/deb.sh <binary> <output directory>` makes the package from a release build. Build the binary on Debian 12, so that it runs on every newer system; the script refuses one that needs a newer C library.
 
 ## Building the MSI
 
