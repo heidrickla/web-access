@@ -1,6 +1,8 @@
 //! web-access proxy.
 //!
 //!     web-access-proxy --version                              the version and the build it came from
+//!     web-access-proxy setup [--answers <file> --yes] [--check]   ask a few questions, write the
+//!                                                             config, start the service; or check it
 //!     web-access-proxy [config.toml]                          run in the foreground; Ctrl-C stops
 //!     web-access-proxy --service [config.toml]                run under the Service Control Manager
 //!     web-access-proxy export <config.toml> <out.zip> [--passphrase-file <path>]   write an export
@@ -65,6 +67,7 @@ mod migrate;
 mod monitor;
 mod pace;
 mod policy;
+mod prompt;
 mod proxy;
 mod refusals;
 mod resolve;
@@ -72,6 +75,7 @@ mod saml;
 mod scan;
 mod server;
 mod settings;
+mod setup;
 mod socket;
 mod sso;
 mod store;
@@ -133,10 +137,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
-    tracing_subscriber::fmt().with_env_filter(filter()).init();
-
     let args: Vec<String> = std::env::args().skip(1).collect();
     let tool = args.first().map(String::as_str);
+    if tool == Some("setup") {
+        // It says what went wrong itself, so the log's lines stay out of its questions.
+        if let Err(e) = setup::run(&args[1..]) {
+            eprintln!("{e}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
+
+    tracing_subscriber::fmt().with_env_filter(filter()).init();
+
     if tool == Some("--version") {
         println!(
             "web-access-proxy {} ({})",
@@ -181,6 +194,7 @@ mod cli {
     use crate::app::App;
     use crate::config::Config;
     use crate::migrate;
+    use crate::prompt;
     use crate::vault::Vault;
     use std::error::Error;
 
@@ -322,7 +336,7 @@ mod cli {
                 };
                 let pass = prompt::secret(&format!("Password for {account}: "))?;
                 crate::main_fixed::verify_directory_password(
-                    directory, crate::main_fixed::process_budget(), account, &pass,
+                    directory, account, &pass,
                 )
                 .await?;
                 app.set_directory_password(&pass)?;
@@ -434,75 +448,6 @@ mod cli {
             write_export(&out, &good).unwrap();
             assert_eq!(std::fs::read(&out).unwrap(), good);
             let _ = std::fs::remove_dir_all(&dir);
-        }
-    }
-
-    mod prompt {
-        use std::io::{BufRead, Write};
-
-        /// Read a line from the console, echoed.
-        pub fn line(label: &str) -> std::io::Result<String> {
-            print!("{label}");
-            std::io::stdout().flush()?;
-            let mut line = String::new();
-            std::io::stdin().lock().read_line(&mut line)?;
-            Ok(line.trim_end_matches(['\r', '\n']).to_owned())
-        }
-
-        /// Read a line from the console without echoing it where the platform allows.
-        pub fn secret(label: &str) -> std::io::Result<String> {
-            print!("{label}");
-            std::io::stdout().flush()?;
-            let _echo = EchoOff::new();
-            let mut line = String::new();
-            std::io::stdin().lock().read_line(&mut line)?;
-            println!();
-            Ok(line.trim_end_matches(['\r', '\n']).to_owned())
-        }
-
-        #[cfg(windows)]
-        struct EchoOff(Option<(windows_sys::Win32::Foundation::HANDLE, u32)>);
-
-        #[cfg(windows)]
-        impl EchoOff {
-            fn new() -> Self {
-                use windows_sys::Win32::System::Console::{
-                    GetConsoleMode, GetStdHandle, SetConsoleMode, ENABLE_ECHO_INPUT,
-                    STD_INPUT_HANDLE,
-                };
-                // SAFETY: plain console API calls on this process's standard input handle.
-                unsafe {
-                    let h = GetStdHandle(STD_INPUT_HANDLE);
-                    let mut mode = 0u32;
-                    if GetConsoleMode(h, &mut mode) == 0 {
-                        return Self(None);
-                    }
-                    SetConsoleMode(h, mode & !ENABLE_ECHO_INPUT);
-                    Self(Some((h, mode)))
-                }
-            }
-        }
-
-        #[cfg(windows)]
-        impl Drop for EchoOff {
-            fn drop(&mut self) {
-                if let Some((h, mode)) = self.0 {
-                    // SAFETY: restores the mode read in new().
-                    unsafe {
-                        windows_sys::Win32::System::Console::SetConsoleMode(h, mode);
-                    }
-                }
-            }
-        }
-
-        #[cfg(not(windows))]
-        struct EchoOff;
-
-        #[cfg(not(windows))]
-        impl EchoOff {
-            fn new() -> Self {
-                EchoOff
-            }
         }
     }
 }

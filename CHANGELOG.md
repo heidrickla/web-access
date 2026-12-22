@@ -6,6 +6,9 @@ Notable changes, newest first. Versions follow semantic versioning; the MSI and 
 
 ### Added
 
+- `web-access-proxy setup` asks for the address, the certificate, how people sign in, the first administrator and a first computer, shows what it will change, and ends with the proxy running and its page open. It makes a certificate or takes a PFX or PEM files, finds the domain and its controllers, and puts the config back when the service does not come up. Run again it changes one answer; `--check` says whether everything works; `--answers <file> --yes` sets up unattended. The MSI opens it after a first install, and the Start menu has it.
+- `[tls] verify = "approve"`: every server's certificate is shown to an administrator the first time, and only the one approved for that server is accepted. No CA bundle is needed.
+- `allow_plain_http`, for a proxy behind another web server that does HTTPS.
 - A server certificate the CA bundle does not vouch for is shown when a connection is refused for it: subject, issuer, names, validity and SHA-256. An administrator trusts exactly that certificate for that server, from the page (which then connects again) or the server's edit form on the Servers tab, where the list marks it under its name; a different certificate later is refused and shown again. Schema 8 keeps both certificates on the server's row.
 - The browser client is built from IronRDP 90d07834 and offers the RDP graphics pipeline (EGFX) without H.264, which GNOME Remote Desktop requires; it decodes the RemoteFX Progressive GNOME sends. Its patched picky, sspi and winscard are the releases that commit pins (7.0.0-rc.27, 0.23.1, 0.4.1), moved to rsa 0.10.0 as before.
 - Single sign-on through the site's SAML 2.0 identity provider (ADFS, Entra ID), beside the password sign-in: `[saml]` in `config.toml`, a button on the sign-in page and in the renewal dialog, and `/api/saml/metadata` for IT to import. The account signed in is the directory account whose SID the assertion carries.
@@ -35,6 +38,8 @@ Notable changes, newest first. Versions follow semantic versioning; the MSI and 
 
 ### Changed
 
+- Without `[https]` a new proxy refuses to start unless `allow_plain_http = true`. One installed before this version goes on serving plain HTTP, and says so in its log and on the admin pages.
+- The installed `config.toml` holds no settings until setup or an administrator writes them; the example, now with nobody in `admins`, is installed beside the program as `config.example.toml`.
 - The HTTPS listener and the connections to RDP servers and domain controllers prefer the post-quantum hybrid key exchange X25519MLKEM768. Peers without it still negotiate X25519, P-256 or P-384, over TLS 1.3 or 1.2.
 - The Servers tab shows the server list first, at the page's width, with the add and edit form below it; host names wrap only after a dot, and on a narrow screen the list scrolls sideways instead of squeezing its columns.
 - With file scanning on, the clipboard channel is not compressed, clipboard locking is not offered, and only SSL, HYBRID and HYBRID_EX security are relayed.
@@ -80,6 +85,8 @@ Notable changes, newest first. Versions follow semantic versioning; the MSI and 
 
 ### Fixed
 
+- A start that fails always leaves its reason in the service log. The process could end before the line was written.
+- Passphrases and passwords typed at the command line on Linux are no longer shown.
 - What an unauthenticated sender can make the proxy hold is bounded in sum, and `docs/bounds.md` lists every piece of state, file and config value with its cap and the test that holds it. The sign-in throttles hold a fixed number of addresses, forgetting the one touched longest ago, at constant work a sign-in. Bodies read before a sender is known share one budget of 38,965,680 bytes (`BODIES_HELD_MAX_BYTES`) and are answered 503 past it; a password sign-in form is at most 8 KiB, and hyper buffers 64 KiB a connection. Refused sign-ins reach the activity log through one writer within 128 KiB of rows an hour, the rest counted. A directory sign-in or lookup takes at most 30 seconds across every domain controller. The service log keeps at most 32 MiB a day, and a connection over the limit is logged once a minute.
 - Config values the bounds are derived from are checked at start, and a value out of range refuses to start, naming the setting: `max_connections` 1 to 4096, `audit_days` 1 to 1830, `[directory] timeout_secs` 1 to 30, `urls` 1 to 8, `check_interval_secs` 30 to 86400, `[scan] timeout_secs` at most 3600 and `max_staged_mb` at most 1048576, directory and single sign-on names and addresses at most 256 bytes, and at most 4 signing certificates in the identity provider's metadata.
 - A clipboard offer whose stated file sizes add up past what a 64-bit count holds is refused as too much at once.

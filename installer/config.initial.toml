@@ -1,0 +1,4 @@
+# The web-access proxy is not set up yet. Run "Set up web-access" from the Start menu, or
+#   web-access-proxy.exe setup
+# which asks a few questions and writes this file. config.example.toml beside the program shows
+# every setting, to write it by hand.

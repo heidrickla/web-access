@@ -1,0 +1,44 @@
+name: release
+
+# A tag v<version> builds the Windows package from that revision and puts it, with its SHA-256, on a
+# draft release. A person publishes the draft.
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    env:
+      CARGO_TERM_COLOR: never
+      CARGO_INCREMENTAL: 0
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          fetch-depth: 0
+
+      - name: toolchain (pinned)
+        run: |
+          rustup toolchain install 1.98.1 --profile minimal
+          rustup default 1.98.1
+
+      # build.ps1 refuses a binary whose version is not Cargo.toml's; this holds the tag to it too.
+      - name: package
+        shell: pwsh
+        run: |
+          installer/build.ps1
+          $msi = "web-access-proxy-$($env:GITHUB_REF_NAME.TrimStart('v')).msi"
+          if (-not (Test-Path "installer/$msi")) { throw "the tag $env:GITHUB_REF_NAME is not the version in Cargo.toml" }
+          "$((Get-FileHash "installer/$msi" -Algorithm SHA256).Hash.ToLower())  $msi" | Set-Content "installer/$msi.sha256"
+
+      - name: draft release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" --draft --verify-tag --title "$GITHUB_REF_NAME" --notes "See CHANGELOG.md." installer/web-access-proxy-*.msi installer/web-access-proxy-*.msi.sha256

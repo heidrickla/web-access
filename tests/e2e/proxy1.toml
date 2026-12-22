@@ -1,4 +1,5 @@
 listen = "127.0.0.1:8443"
+allow_plain_http = true
 data_dir = "data1"
 admins = ["boss"]
 

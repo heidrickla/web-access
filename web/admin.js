@@ -129,6 +129,7 @@ async function refreshBanner() {
   const m = await api('GET', '/api/admin/migration');
   const notes = [];
   if (m.frozen) notes.push('This proxy is frozen for migration: saved credentials and admin changes are refused until it is unfrozen on the Migration tab.');
+  if (m.unasked_plain_http) notes.push('This proxy serves plain HTTP, so passwords cross the network unencrypted. On the proxy, run web-access-proxy setup to add a certificate, or set allow_plain_http = true in config.toml if another web server in front of it does HTTPS.');
   if (!m.unlocked) notes.push('The credential store is locked on this host. Unlock it on the Migration tab with the recovery passphrase.');
   else if (!m.recovery_set) notes.push('Users cannot save credentials until a recovery passphrase is set on the Migration tab.');
   $('banner').hidden = notes.length === 0;

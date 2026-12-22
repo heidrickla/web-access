@@ -118,7 +118,7 @@ pub struct Session<'a> {
 /// How RDP servers' certificates are checked: the CA bundle, and for each server the certificate
 /// an administrator trusted for it alone.
 pub struct TlsSetup {
-    /// None under `verify = "insecure"`.
+    /// Under `verify = "ca"` alone.
     ca: Option<Arc<rustls::client::WebPkiServerVerifier>>,
     pub mode: VerifyMode,
 }
@@ -133,13 +133,13 @@ impl TlsSetup {
         pinned: Option<[u8; 32]>,
     ) -> Result<(TlsConnector, Refused), SessionError> {
         let refused = Refused::default();
-        let verifier: Arc<dyn rustls::client::danger::ServerCertVerifier> = match &self.ca {
-            Some(ca) => Arc::new(trust::CaOrPinned {
-                ca: Arc::clone(ca),
+        let verifier: Arc<dyn rustls::client::danger::ServerCertVerifier> = match self.mode {
+            VerifyMode::Ca | VerifyMode::Approve => Arc::new(trust::CaOrPinned {
+                ca: self.ca.clone(),
                 pinned,
                 refused: Arc::clone(&refused),
             }),
-            None => Arc::new(insecure::AcceptAny),
+            VerifyMode::Insecure => Arc::new(insecure::AcceptAny),
         };
         let config = crate::tls::client_builder()
             .map_err(|e| SessionError::Tls(format!("TLS provider: {e}")))?
@@ -888,6 +888,7 @@ pub fn tls_setup(cfg: &Tls) -> Result<TlsSetup, SessionError> {
             .map_err(|e| SessionError::Tls(format!("tls.ca_bundle: {path}: {e}")))?;
             Some(verifier)
         }
+        VerifyMode::Approve => None,
         VerifyMode::Insecure => {
             warn!("tls.verify = insecure: the target's certificate is NOT checked, so name resolution is the only thing deciding which machine this reaches");
             None
@@ -899,17 +900,29 @@ pub fn tls_setup(cfg: &Tls) -> Result<TlsSetup, SessionError> {
     })
 }
 
+/// Accepts one certificate and no other.
+pub(crate) fn only(leaf: &[u8]) -> Arc<dyn rustls::client::danger::ServerCertVerifier> {
+    Arc::new(trust::CaOrPinned {
+        ca: None,
+        pinned: Some(crate::certs::sha256(leaf)),
+        refused: Refused::default(),
+    })
+}
+
 pub(crate) mod trust {
-    //! The CA bundle, and failing it the one certificate trusted for this server.
+    //! The CA bundle, if there is one, and failing it the one certificate trusted for this server.
     use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
     use rustls::client::WebPkiServerVerifier;
+    use rustls::crypto::{
+        verify_tls12_signature, verify_tls13_signature, WebPkiSupportedAlgorithms,
+    };
     use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
     use rustls::{CertificateError, DigitallySignedStruct, Error, SignatureScheme};
     use std::sync::Arc;
 
     #[derive(Debug)]
     pub struct CaOrPinned {
-        pub ca: Arc<WebPkiServerVerifier>,
+        pub ca: Option<Arc<WebPkiServerVerifier>>,
         /// The SHA-256 of the certificate an administrator trusted for this server.
         pub pinned: Option<[u8; 32]>,
         /// The certificate refused, for the administrator to read.
@@ -925,10 +938,13 @@ pub(crate) mod trust {
             ocsp: &[u8],
             now: UnixTime,
         ) -> Result<ServerCertVerified, Error> {
-            match self
-                .ca
-                .verify_server_cert(end_entity, intermediates, server_name, ocsp, now)
-            {
+            let by_ca = match &self.ca {
+                Some(ca) => {
+                    ca.verify_server_cert(end_entity, intermediates, server_name, ocsp, now)
+                }
+                None => Err(CertificateError::UnknownIssuer.into()),
+            };
+            match by_ca {
                 Ok(verified) => Ok(verified),
                 // A revocation is the issuer's word against this certificate; no pin overrides it.
                 Err(e @ Error::InvalidCertificate(CertificateError::Revoked)) => Err(e),
@@ -955,7 +971,7 @@ pub(crate) mod trust {
             cert: &CertificateDer<'_>,
             dss: &DigitallySignedStruct,
         ) -> Result<HandshakeSignatureValid, Error> {
-            self.ca.verify_tls12_signature(message, cert, dss)
+            verify_tls12_signature(message, cert, dss, &algorithms())
         }
 
         fn verify_tls13_signature(
@@ -964,12 +980,16 @@ pub(crate) mod trust {
             cert: &CertificateDer<'_>,
             dss: &DigitallySignedStruct,
         ) -> Result<HandshakeSignatureValid, Error> {
-            self.ca.verify_tls13_signature(message, cert, dss)
+            verify_tls13_signature(message, cert, dss, &algorithms())
         }
 
         fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-            self.ca.supported_verify_schemes()
+            algorithms().supported_schemes()
         }
+    }
+
+    fn algorithms() -> WebPkiSupportedAlgorithms {
+        crate::tls::provider().signature_verification_algorithms
     }
 }
 
@@ -1814,12 +1834,15 @@ mod tests {
             env!("CARGO_MANIFEST_DIR"),
             "/tests/fixtures/server-cert.pem"
         );
+        let leaf = CertificateDer::from_pem_file(cert).unwrap();
         for (verify, ca_bundle) in [
             (VerifyMode::Ca, Some(cert.into())),
+            (VerifyMode::Approve, None),
             (VerifyMode::Insecure, None),
         ] {
             let setup = tls_setup(&Tls { verify, ca_bundle }).unwrap();
-            let (connector, _) = setup.connector(None).unwrap();
+            let pinned = (verify == VerifyMode::Approve).then(|| crate::certs::sha256(&leaf));
+            let (connector, _) = setup.connector(pinned).unwrap();
             let config = Arc::clone(connector.config());
             crate::tls::tests::prefers_the_hybrid_and_falls_back(config).await;
         }
@@ -2008,6 +2031,29 @@ mod tests {
                 .unwrap_err();
             assert_eq!(alert, 48);
             assert_eq!(kept, Some(der));
+        }
+
+        /// With no CA bundle there is nothing to vouch for a server but an administrator.
+        #[tokio::test]
+        async fn approve_mode_accepts_only_the_certificate_pinned() {
+            let setup = tls_setup(&Tls {
+                verify: VerifyMode::Approve,
+                ca_bundle: None,
+            })
+            .unwrap();
+            for identity in [SELF_SIGNED, CA_ISSUED] {
+                let addr = server(identity, false).await;
+                let der = der_of(identity.0);
+                let (alert, kept) = handshake(&setup, addr, "localhost", None)
+                    .await
+                    .unwrap_err();
+                assert_eq!((alert, kept.as_ref()), (48, Some(&der)));
+                let pin = Some(crate::certs::sha256(&der));
+                handshake(&setup, addr, "localhost", pin).await.unwrap();
+                handshake(&setup, addr, "localhost", Some([0; 32]))
+                    .await
+                    .unwrap_err();
+            }
         }
 
         #[tokio::test]

@@ -25,6 +25,9 @@ pub const META_FREEZE_PENDING: &str = "freeze_pending";
 /// loaded before an import is told apart from one loaded after it.
 pub const META_INSTANCE: &str = "instance";
 const META_SEEDED: &str = "seeded_from_config";
+/// Set in a database this version or a later one created. Without it the proxy was installed
+/// when a config with no [https] section meant plain HTTP.
+const META_PLAIN_HTTP_ASKED: &str = "plain_http_is_asked_for";
 
 pub struct App {
     pub cfg: Config,
@@ -93,7 +96,11 @@ impl App {
     pub fn new(cfg: Config) -> Result<Self, Box<dyn std::error::Error>> {
         let data_dir = cfg.data_dir();
         std::fs::create_dir_all(&data_dir)?;
+        let new = !cfg.database_path().exists();
         let store = Store::open_serving(&cfg.database_path())?;
+        if new {
+            store.set_flag(META_PLAIN_HTTP_ASKED, true)?;
+        }
         let vault = Vault::load(&store, local_protector(&data_dir)?)?;
         let directory = cfg.directory.as_ref().map(Directory::new).transpose()?;
         let target_tls = tls_setup(&cfg.tls)?;
@@ -127,6 +134,12 @@ impl App {
             Ok(Some(v)) => String::from_utf8_lossy(&v).into_owned(),
             _ => String::new(),
         }
+    }
+
+    /// Whether the config must say `allow_plain_http` before the proxy serves without HTTPS. Not
+    /// for a proxy from before the setting: it keeps serving, with a warning.
+    pub fn plain_http_is_asked_for(&self) -> Result<bool, crate::store::StoreError> {
+        self.store.flag(META_PLAIN_HTTP_ASKED)
     }
 
     /// `new`, for the process that serves. Only it settles what an earlier run left behind:

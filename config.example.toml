@@ -1,12 +1,14 @@
-# web-access proxy configuration.
+# Every setting the web-access proxy reads. `web-access-proxy setup` writes config.toml from a few
+# questions and is the usual way to make or change one; this shows what else can be added to it.
 #
 # Users, servers, groups and assignments are managed on the admin pages (https://<proxy>/admin), not
 # here. This file holds what the proxy needs before anyone can sign in.
 
 listen = "0.0.0.0:443"
 
-# Accounts that are always administrators. Sign in as one of these to reach the admin pages.
-admins = ["jdoe"]
+# Accounts that are always administrators, such as ["jdoe"]. Sign in as one of these to reach the
+# admin pages.
+admins = []
 
 # Local accounts, created with `web-access-proxy.exe local-account`, sign in with a password kept on
 # this proxy instead of the directory. With this on, [directory] may be left out entirely.
@@ -21,14 +23,18 @@ admins = ["jdoe"]
 # Days the activity log keeps an entry, 1 to 1830.
 # audit_days = 400
 
+# Without an [https] section, serve plain HTTP: only behind another web server that does HTTPS.
+# allow_plain_http = true
+
 # HTTPS. PEM files: the certificate for the name users browse to followed by its chain, and its
-# unencrypted private key. Without this section the listener speaks plain HTTP.
+# unencrypted private key.
 [https]
 cert = 'C:\ProgramData\web-access\proxy-cert.pem'
 key = 'C:\ProgramData\web-access\proxy-key.pem'
 
 # How the proxy checks the RDP servers' own certificates.
 #   "ca"       validate them against ca_bundle
+#   "approve"  accept only the certificate an administrator approved for each server on the page
 #   "insecure" accept any certificate
 # There is no default.
 [tls]

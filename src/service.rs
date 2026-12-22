@@ -37,13 +37,11 @@ pub fn start() -> Result<(), windows_service::Error> {
 
 fn service_main(_arguments: Vec<OsString>) {
     if let Err(e) = run() {
-        // There is no console to print to. The event log is the only place this could go, and
-        // wiring that up is not worth a dependency: the proxy's own tracing output is the record.
-        tracing::error!(error = %e, "service failed");
+        tracing::error!(error = %e, "the service control manager refused a call");
     }
 }
 
-fn run() -> Result<(), Box<dyn std::error::Error>> {
+fn run() -> Result<(), windows_service::Error> {
     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
     let mut stop_tx = Some(stop_tx);
 
@@ -106,6 +104,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         },
     );
 
+    // There is no console to print to, and wiring up the event log is not worth a dependency: the
+    // proxy's own log is the record. The process may end as soon as it reports Stopped, so the
+    // reason is written first.
+    if let Err(e) = &outcome {
+        tracing::error!(error = %e, "service failed");
+    }
+
     // Report Stopped whatever happened, or the SCM leaves the service wedged in Running.
     let exit_code = if outcome.is_ok() {
         ServiceExitCode::Win32(0)
@@ -120,9 +125,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         checkpoint: 0,
         wait_hint: Duration::default(),
         process_id: None,
-    })?;
-
-    outcome
+    })
 }
 
 #[cfg(all(test, target_env = "msvc"))]

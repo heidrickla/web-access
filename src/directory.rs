@@ -633,7 +633,12 @@ impl Directory {
     /// says the password was checked for, never one looked up by the typed name: AD resolves a
     /// sign-in name before a short name, so the two can be different people. Within
     /// `CALL_BUDGET`.
-    pub async fn authenticate(&self, slot: &Slot, typed: &str, password: &str) -> Result<Account> {
+    pub async fn authenticate(
+        &self,
+        slot: &impl SocketAllowance,
+        typed: &str,
+        password: &str,
+    ) -> Result<Account> {
         let until = Instant::now() + CALL_BUDGET;
         let bind_name = self
             .sign_in_name(typed)
@@ -662,6 +667,17 @@ impl Directory {
             outcome
         })
         .await
+    }
+
+    /// Whether a domain controller answers with a certificate that is trusted. Nobody signs in.
+    pub async fn answers(&self, slot: &impl SocketAllowance) -> Result<()> {
+        let until = Instant::now() + CALL_BUDGET;
+        let (connection, mut ldap) = self.connect(slot, until).await?;
+        drive(connection, async move {
+            let _ = ldap.with_timeout(self.wait(until)).unbind().await;
+        })
+        .await;
+        Ok(())
     }
 
     /// Look accounts up with the service account. None for an account that no longer exists. Any

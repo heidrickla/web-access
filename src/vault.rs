@@ -25,7 +25,7 @@ const FORMAT: u8 = 1;
 const MIN_PASSPHRASE: usize = 12;
 
 const META_LOCAL: &str = "master_local";
-const META_RECOVERY: &str = "master_recovery";
+pub const META_RECOVERY: &str = "master_recovery";
 #[cfg(any(not(windows), test))]
 const AAD_LOCAL: &[u8] = b"web-access local wrap v1";
 const AAD_RECOVERY: &[u8] = b"web-access recovery wrap v1";

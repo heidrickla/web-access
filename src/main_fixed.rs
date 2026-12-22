@@ -1,5 +1,5 @@
 use crate::directory::{normalize_username, DirError, Directory};
-use crate::socket::{FixedAllowance, FixedSocketBudget};
+use crate::socket::{self, FixedAllowance, FixedPermit, FixedSocketBudget};
 use std::sync::LazyLock;
 
 #[derive(Clone, Copy)]
@@ -13,16 +13,25 @@ pub(crate) fn process_budget() -> &'static FixedSocketBudget {
     &FIXED_SOCKETS
 }
 
+/// What a command-line tool opens its connections against.
+pub(super) fn console() -> FixedAllowance<'static> {
+    FixedAllowance::new(process_budget(), MainFixedAuthority { _private: () })
+}
+
+/// Whether this process could listen on `addr`, as far as the address goes.
+pub(super) async fn can_listen(addr: &str) -> std::io::Result<()> {
+    let permit = FixedPermit::acquire(process_budget(), MainFixedAuthority { _private: () })?;
+    socket::listen(permit, addr).await.map(drop)
+}
+
 pub(super) async fn verify_directory_password(
     directory: &Directory,
-    budget: &FixedSocketBudget,
     account: &str,
     password: &str,
 ) -> Result<(), DirError> {
-    let allowance = FixedAllowance::new(budget, MainFixedAuthority { _private: () });
     let probe = normalize_username(account).unwrap_or_default();
     directory
-        .lookup_many(&allowance, password, &[probe])
+        .lookup_many(&console(), password, &[probe])
         .await?;
     Ok(())
 }

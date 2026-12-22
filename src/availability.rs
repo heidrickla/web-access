@@ -2293,7 +2293,7 @@ fn scratch_config(max_connections: usize) -> String {
     std::fs::write(
         &path,
         format!(
-            "listen = \"127.0.0.1:0\"\ndata_dir = {:?}\nadmins = [\"boss\"]\nallow_local_accounts = true\nmax_connections = {max_connections}\n[tls]\nverify = \"insecure\"\n",
+            "listen = \"127.0.0.1:0\"\ndata_dir = {:?}\nadmins = [\"boss\"]\nallow_local_accounts = true\nallow_plain_http = true\nmax_connections = {max_connections}\n[tls]\nverify = \"insecure\"\n",
             dir.to_string_lossy()
         ),
     )

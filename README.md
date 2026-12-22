@@ -6,27 +6,23 @@ Browser-based RDP with no third party in the session: users sign in with their A
 
 The RDP client runs in the browser as WebAssembly. The proxy signs users in, keeps the server lists and saved credentials, and relays sessions. Files crossing the clipboard are held on the proxy until the anti-malware product registered with Windows has scanned them. Run the proxy on an internal network or behind an authenticating front end.
 
-## Quickstart
+## Install
 
-Try it on one machine, with a local account and no directory, from a clone (Rust 1.98.1, the version CI builds with; the dependency tree is vendored, so the build needs no network):
+On Windows Server:
 
-    cat > config.toml <<'EOF'
-    listen = "127.0.0.1:8443"
-    allow_local_accounts = true
+1. Download `web-access-proxy-<version>.msi` from the [releases page](https://github.com/heidrickla/web-access/releases) and open it. It is not signed, so Windows shows an unknown publisher; the release has its SHA-256 to compare.
+2. Setup opens when it is installed, and asks for the address people will type, the HTTPS certificate, how people sign in, the first administrator and a first computer. Enter takes the answer in brackets. It shows what it will change and changes nothing before a yes.
+3. Your browser opens at the proxy. Sign in as the administrator you named; the first computer is there to click.
 
-    [tls]
-    verify = "insecure"
-    EOF
-    cargo run --release -- local-account config.toml devtest --admin
-    cargo run --release -- config.toml
+A computer in a domain offers that domain's accounts and finds its domain controllers. Otherwise accounts are kept on the proxy, and nothing else is needed. With the certificate setup makes, the browser warns until you replace it with one from your own authority.
 
-The first command asks for the account's password twice. Browse to `http://127.0.0.1:8443/`: the sign-in page appears, and signing in as `devtest` opens the server list, with `/admin` for the administrator pages. `verify = "insecure"` accepts any RDP server certificate and is for trying it out; production uses `verify = "ca"` (see Configuration). If the second command stops with "address already in use", change the port in `listen`. To install on Windows Server, see Installing below.
+To change one answer later, or to check that everything works, open "Set up web-access" in the Start menu. Unattended installation, the settings by hand, certificates and removal: `docs/install.md`.
 
 ## Requirements
 
 | | |
 |---|---|
-| Proxy host | Windows Server for the MSI and the service; Linux builds and runs from source (the Linux CI job covers it) |
+| Proxy host | Windows Server, 64-bit; Linux builds and runs from source (the Linux CI job covers it) |
 | Build from source | Rust 1.98.1; `wasm32-unknown-unknown` and wasm-pack only to rebuild the browser client |
 | Directory | Active Directory reachable over LDAPS for password sign-in; optional when local accounts are allowed |
 | Single sign-on | a SAML 2.0 identity provider (ADFS, Entra ID) and the directory's service account |
@@ -38,6 +34,7 @@ The first command asks for the account's password twice. Browse to `http://127.0
 
 | Page | Holds |
 |---|---|
+| `docs/install.md` | unattended setup, setting it up by hand, certificates, the MSI, removal |
 | `docs/architecture.md` | design record and decisions |
 | `docs/bounds.md` | resource bounds, including the kernel send-queue budget per connection slot |
 | `docs/client.md` | the browser client, its pinned build and its dependency checks |
@@ -115,7 +112,7 @@ A server with a MAC address is woken before a connection. The MAC address is wri
 
 The magic packet is a layer-2 broadcast. It reaches a server from a proxy with a network interface in the server's subnet, or through a router that forwards directed broadcasts to that subnet. Many routers do not: a UniFi gateway drops a directed broadcast routed from another VLAN while it passes routed unicast to the same host. The users' pages are told only whether a server is woken, never its MAC address.
 
-A server whose certificate `[tls] ca_bundle` does not vouch for (self-signed, from another CA, issued for another name, out of its dates) is refused, and the certificate it presented is kept for that server. The page that opened it shows the certificate's subject, issuer, names, validity and SHA-256. An administrator can trust exactly that certificate for that server, from that dialog (Trust and connect, which connects again with the credentials already typed) or from the Servers tab, where the server is marked under its name and its edit form shows the certificate; other users are told to ask one. A trusted certificate is accepted for that server alone, whatever name or dates it carries, while the handshake's signature is still checked against its key. A different certificate is refused and shown again, with the one trusted until then, so a renewal or another machine answering in the server's place asks again rather than connecting. Changing the server's host or port drops the certificate trusted for it. A certificate the CA bundle vouches for needs nothing. The Activity tab records `server.certificate.trust` with the SHA-256, and `server.certificate.forget`. Under `verify = "insecure"` nothing is checked or kept.
+A server whose certificate `[tls] ca_bundle` does not vouch for (self-signed, from another CA, issued for another name, out of its dates; under `verify = "approve"`, every one) is refused, and the certificate it presented is kept for that server. The page that opened it shows the certificate's subject, issuer, names, validity and SHA-256. An administrator can trust exactly that certificate for that server, from that dialog (Trust and connect, which connects again with the credentials already typed) or from the Servers tab, where the server is marked under its name and its edit form shows the certificate; other users are told to ask one. A trusted certificate is accepted for that server alone, whatever name or dates it carries, while the handshake's signature is still checked against its key. A different certificate is refused and shown again, with the one trusted until then, so a renewal or another machine answering in the server's place asks again rather than connecting. Changing the server's host or port drops the certificate trusted for it. A certificate the CA bundle vouches for needs nothing. The Activity tab records `server.certificate.trust` with the SHA-256, and `server.certificate.forget`. Under `verify = "insecure"` nothing is checked or kept.
 
 Files are scanned by the anti-malware product registered with Windows (AMSI) unless `[scan]` says otherwise. The scanner is shown the EICAR test file and a harmless file at start and hourly; while the last check failed, or is over two hours ten minutes old, every file is refused. The Migration tab shows the scanner, named by its AMSI provider (Trellix registers `MfeAntimalwareProvider Class`), and its last check; the Activity tab records `scan.failing` and `scan.restored`, and one `file.upload` or `file.download` entry per file passed or refused. Each hourly check shows in the anti-malware product's own log as an EICAR detection by `web-access-proxy.exe`, under the name `web-access-check.com`.
 
@@ -123,7 +120,7 @@ Files are scanned by the anti-malware product registered with Windows (AMSI) unl
 
 Everything moves in one zip: users, groups, servers, assignments, saved credentials and sign-in sessions. Users signed in before the export stay signed in across the cutover and keep their saved credentials.
 
-1. Install the MSI on the new host. Copy `config.toml`, the HTTPS certificate and key, and every CA bundle the config names (`[tls] ca_bundle`, `[directory] ca_bundle`), to the same paths.
+1. Install the MSI on the new host and close setup when it opens. Copy `config.toml`, the HTTPS certificate and key, and every CA bundle the config names (`[tls] ca_bundle`, `[directory] ca_bundle`), to the same paths.
 2. `Start-Service WebAccessProxy` on the new host and sign in there as one of the `admins`.
 3. Old host, Migration tab: enter the recovery passphrase, tick "Freeze", Export. The zip downloads. Frozen, the old host keeps signing users in and carrying sessions but refuses saved credentials and admin changes, so none of those made after the export is lost. Sign-ins after the export exist only on the old host.
 4. New host, Migration tab: upload the zip, check the counts it shows, enter the passphrase, Import. A host that already holds data asks for its own name first, and keeps its database as a backup.
@@ -158,6 +155,9 @@ From an elevated prompt in `C:\Program Files\web-access`, with `<config>` usuall
 
 | Command | Does |
 |---|---|
+| `web-access-proxy.exe setup` | ask the setup questions, or what to change once it is set up |
+| `web-access-proxy.exe setup --check` | say whether everything works, and end with an error when something does not |
+| `web-access-proxy.exe setup --answers <file> --yes` | set up without asking (`docs/install.md`) |
 | `web-access-proxy.exe --version` | the version and the source revision it was built from |
 | `web-access-proxy.exe <config>` | run in the foreground; Ctrl+C stops |
 | `web-access-proxy.exe export <config> <out.zip> [--passphrase-file <path>]` | write an export |
@@ -182,7 +182,7 @@ With `allow_local_accounts = true`, the `[directory]` section may be left out en
 
 ## Configuration
 
-`config.example.toml` is the starting point and is installed as `%ProgramData%\web-access\config.toml`. The service reads it at start; restart the service after changing it. A key the proxy does not read, such as a misspelt `service_acount`, is named in the log at start.
+Setup writes `%ProgramData%\web-access\config.toml`, and leaves alone what it did not ask about. `config.example.toml`, installed beside the program, shows every setting. The service reads the config at start; restart the service after changing it. A key the proxy does not read, such as a misspelt `service_acount`, is named in the log at start.
 
 | Key | |
 |---|---|
@@ -192,8 +192,9 @@ With `allow_local_accounts = true`, the `[directory]` section may be left out en
 | `allow_local_accounts` | let local accounts sign in; default false |
 | `max_connections` | connections served at once, 1 to 4096, default 1024; an RDP session's connection counts for the session's whole life. The application-owned socket bound is 4 x `max_connections` + 64 + 2 x 32, or 4,224 at the default. On Linux the process raises its soft descriptor limit to the hard one and refuses to start, naming the setting, when that is not enough (`LimitNOFILE=` in a systemd unit) |
 | `audit_days` | days the activity log keeps an entry, 1 to 1830, default 400 |
+| `allow_plain_http` | serve plain HTTP when there is no `[https]`, for a proxy behind another web server that does HTTPS; default false, and the proxy then refuses to start without `[https]`. A proxy installed before this setting goes on serving plain HTTP and says so in its log and on the admin pages |
 | `[https]` | `cert` (PEM, the server certificate first, then its chain) and `key` (PEM, unencrypted) |
-| `[tls]` | how RDP servers' certificates are checked: `verify = "ca"` with `ca_bundle`, or `"insecure"`. No default. Under `"ca"`, an administrator can also trust one certificate per server (Administering it) |
+| `[tls]` | how RDP servers' certificates are checked: `verify = "approve"`, only certificates an administrator approved; `"ca"` with `ca_bundle`; or `"insecure"`. No default. Under `"approve"` and `"ca"`, an administrator can trust one certificate per server (Administering it) |
 | `[scan]` | `scanner`: `"amsi"` (default on Windows), `"command"` or `"off"`; `timeout_secs` (120, at most 3600), `max_staged_mb` (2048, at most 1048576), `check_every_mins` (60, 5 to 1440); for `"command"`, `command` with `{file}`, `clean_exit_codes` and `detected_exit_codes` |
 | `[directory]` | `domain`; `urls` (ldaps only, 1 to 8); optional `netbios`, `ca_bundle` (the controllers' certificates are checked against it alone; when omitted, by the operating system's own verification: on Windows with its trusted roots, distrust lists and revocation checking), `base_dn` (derived from `domain` when omitted), `service_account`, `check_interval_secs` (default 600, 30 to 86400), `timeout_secs` (default 10, 1 to 30; a sign-in or lookup takes at most 30 seconds in all, shared among the controllers) and `failed_signins_per_address` (wrong passwords one client address may try in five minutes, default 30, 0 for no limit, at most 100). Each name and URL is at most 256 bytes. Optional when local accounts are allowed |
 | `[saml]` | single sign-on: `url` (the https address users open), `idp_metadata` (the identity provider's metadata file); optional `entity_id` (default `<url>/api/saml/metadata`), `sid_attribute` (default ADFS's Primary SID claim) and `clock_skew_secs` (default 180, at most 300). `url` is at most 238 bytes and `entity_id` and `sid_attribute` 256; the metadata pins at most 4 signing certificates. Needs `[directory]` with `service_account` |
@@ -215,62 +216,9 @@ Then export the identity provider's metadata (ADFS: `https://<adfs>/FederationMe
 
 The renewal dialog offers single sign-on too; it leaves the page, and the server is opened again after. A refused single sign-on shows why, and the Activity tab records it as `signin.refused`.
 
-## HTTPS certificate
-
-`[https]` takes PEM files. The certificate file holds the server certificate first, then any intermediates; the key file holds the unencrypted private key. From a PFX, with OpenSSL:
-
-    openssl pkcs12 -in proxy.pfx -clcerts -nokeys -out proxy-cert.pem
-    openssl pkcs12 -in proxy.pfx -cacerts -nokeys -out chain.pem
-    openssl pkcs12 -in proxy.pfx -nocerts -nodes -out proxy-key.pem
-
-Append `chain.pem` to `proxy-cert.pem`. Keep the key file in the data directory, whose permissions admit only SYSTEM, Administrators and LocalService, the account the service runs as.
-
-A renewal needs no restart: the files are read again within a minute of changing, and new connections get the new certificate. A pair that does not load (a key that does not match, a half-written file) is refused with an error in the log and the previous certificate stays in use. The log gives the certificate's expiry at start and at each reload, and warns once a day from 30 days before it. A browser that refuses the certificate shows in the log as `TLS handshake failed`, at most one line a minute.
-
-## Windows installer
-
-`installer/` builds an MSI, deployable the way an organization already deploys things (GPO, SCCM, Intune) with a real uninstall and upgrade path. On a Windows host with the Rust MSVC toolchain and the .NET SDK:
-
-    powershell -ExecutionPolicy Bypass -File installer/build.ps1
-
-It builds the proxy, takes the version from `Cargo.toml`, stamps the source revision into the binary, and writes `installer/web-access-proxy-<version>.msi`. It refuses a tree with uncommitted changes unless given `-Dev`. A release is built from its tag, `v<version>`.
-
-`installer/upgrade-test.ps1` checks a package on a clean Windows Server: an upgrade from the previous release with the service running, a rebuild of the same version over a broken config, uninstall, and `REMOTE_ADDRESSES`. Its header names the files it expects in `C:\wa`.
-
-| | |
-|---|---|
-| Installs | `%ProgramFiles%\web-access\web-access-proxy.exe`, config to `%ProgramData%\web-access\config.toml` |
-| Data directory | `%ProgramData%\web-access`: SYSTEM and Administrators full control, LocalService (the account the service runs as) modify, inherited by the files in it. Each install applies this list again. Kept on uninstall |
-| Config | never replaced by an install or an upgrade, and kept on uninstall |
-| Runtime | nothing to install: the C runtime is linked into the exe |
-| Service | `WebAccessProxy`, auto-start, running as `NT AUTHORITY\LocalService`, restarted a minute after the process ends unexpectedly. The service must run as this account (or another Windows lets turn on the per-connection TCP statistics the proxy reads): under a normal user's account it refuses to start |
-| Service arguments | `--service "[ProgramData]\web-access\config.toml"` |
-| First install | the service is not started: the config has to be written first |
-| Upgrade | the new version is installed, then the old one removed; the service is stopped, replaced and started again. A start that fails (a config still to be edited) is in the service log and does not fail the upgrade; an upgrade that fails leaves the old version installed |
-| Firewall | one exception, `web-access RDP proxy`, for `web-access-proxy.exe`, not a port, because the port comes from the config. An upgrade keeps it. Remote addresses from `REMOTE_ADDRESSES`: any by default, or a comma-separated list of addresses and subnets; remembered for upgrades and kept on uninstall, so a reinstall uses it too |
-
-### Installing
-
-From an elevated prompt:
-
-    msiexec /i web-access-proxy-0.3.0.msi /l*v install.log
-
-Silent, admitting only two subnets:
-
-    msiexec /i web-access-proxy-0.3.0.msi /qn REMOTE_ADDRESSES="10.20.0.0/16,10.30.0.0/16" /l*v install.log
-
-Then:
-
-1. Edit `C:\ProgramData\web-access\config.toml`: `listen`, `admins`, `[https]`, `[tls]` and `[directory]`. Put the certificates where the config points.
-2. `Start-Service WebAccessProxy` and browse to `https://<host>/`. Sign in as one of the `admins`.
-3. On the Migration tab, set the recovery passphrase, and the service account's password if one is configured.
-4. Add servers and users on the admin pages.
-
-The service reports running only once it has read the config, opened the database and bound its port; a start that cannot do all three fails where it was started. The reason is in `C:\ProgramData\web-access\web-access-proxy-<yyyy>-<mm>-<dd>.log`, one file per UTC day; the newest 30 are kept.
-
 ## Contributing
 
-Build, gates and conventions: `docs/development.md`. Upgrading an installed proxy: `docs/upgrading.md`.
+Running it from a clone, build, gates and conventions: `docs/development.md`. Upgrading an installed proxy: `docs/upgrading.md`.
 
 ## License
 

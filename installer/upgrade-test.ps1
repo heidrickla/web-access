@@ -1,10 +1,11 @@
 # The MSI on a clean Windows Server: 0.2.0 installed and configured, upgraded to this version, a
 # rebuild of the same version over a config that no longer loads, uninstall, and a reinstall that
-# remembers REMOTE_ADDRESSES. One PASS or FAIL line per property; INFO lines are observations.
+# remembers REMOTE_ADDRESSES, then setup on a computer that never had it. One PASS or FAIL line per property; INFO lines are observations.
 #
 # Run as an administrator from C:\wa holding web-access-proxy-0.2.0.msi and two builds of this
 # version, web-access-proxy-new-a.msi and web-access-proxy-new-b.msi (each build has its own
-# ProductCode). Leaves the product installed; the config survives in C:\ProgramData\web-access.
+# ProductCode). Deletes C:\ProgramData\web-access on the way, and leaves the product installed and
+# set up.
 $ErrorActionPreference = 'Continue'
 $data = 'C:\ProgramData\web-access'
 $cfg = Join-Path $data 'config.toml'
@@ -74,6 +75,15 @@ function FailedSince([int]$before, [int]$secs) {
     }
     $false
 }
+# Whether the account made in 0.2.0 signs in, over plain HTTP.
+function SignsIn {
+    $body = @{ username = 'kept'; password = $password } | ConvertTo-Json
+    try {
+        (Invoke-WebRequest -UseBasicParsing http://127.0.0.1:8443/api/login -Method Post -Body $body `
+            -ContentType application/json -Headers @{ Origin = 'http://127.0.0.1:8443' }).StatusCode -eq 200
+    } catch { $false }
+}
+$password = [guid]::NewGuid().ToString()
 $good = @'
 # upgrade-test-marker
 listen = "0.0.0.0:8443"
@@ -87,9 +97,11 @@ verify = "insecure"
 $e = Msi '/i C:\wa\web-access-proxy-0.2.0.msi /qn /l*v C:\wa\01-install-0.2.0.log'
 Check '0.2.0 installs' ($e -eq 0) "exit $e"
 Set-Content -Path $cfg -Value $good -Encoding ascii
+$password, $password | & 'C:\Program Files (x86)\web-access\web-access-proxy.exe' local-account $cfg kept --admin | Out-Null
 Start-Service WebAccessProxy -ErrorAction SilentlyContinue
 Check '0.2.0 runs with the test config' (Running 30)
 Check '0.2.0 answers on 8443' (Answers)
+Check 'an account signs in to 0.2.0' (SignsIn)
 Write-Output "INFO 0.2.0 rule: $(RuleFacts 0.2)"
 
 # 2. The upgrade.
@@ -104,6 +116,9 @@ $image = (Get-CimInstance Win32_Service -Filter "Name = 'WebAccessProxy'").PathN
 Check 'the service runs the new exe' ($image -like "*$exe*") $image
 Check 'the upgrade starts the service' (Running 60)
 Check 'the new version answers on 8443' (Answers)
+$warned = Logged 'PLAIN HTTP' 5
+Check 'plain HTTP from before allow_plain_http goes on, with a warning' ($warned -like '*allow_plain_http*') $warned
+Check 'the account made in 0.2.0 signs in' (SignsIn)
 $scan = Logged 'file scanner check passed' 60
 Check 'files are scanned by the anti-malware product registered with Windows' ($scan -like '*AMSI: *') $scan
 $pr = Products
@@ -114,9 +129,16 @@ Check 'the rule has no port and admits any address' (($facts -like '*localport=A
 Check "0.2.0's rule is gone" ((RuleFacts 0.2) -eq 'no rule') (RuleFacts 0.2)
 Check 'the notices and licence are installed' ((Test-Path 'C:\Program Files\web-access\notices.html') -and (Test-Path 'C:\Program Files\web-access\notices-client.html') -and (Test-Path 'C:\Program Files\web-access\LICENSE.txt'))
 
+# Setup gives that proxy a certificate, and keeps the rest.
+Set-Content C:\wa\answers.toml "certificate = 'self-signed'" -Encoding ascii
+$said = & $exe setup --answers C:\wa\answers.toml --yes 2>&1
+Check 'setup adds a certificate to an upgraded proxy' (($LASTEXITCODE -eq 0) -and (Marked) -and ("$said" -like '*running at https://*')) ($said -join ' | ')
+$said = & $exe setup --check 2>&1
+Check 'its administrator is kept' ("$said" -like '*administrator: kept*') ($said -join ' | ')
+
 # 3. A rebuild of the same version, over a config that no longer loads.
 Add-Content -Path $cfg -Value 'broken = [' -Encoding ascii
-$failed = Failures
+$failures = Failures
 $e = Msi '/i C:\wa\web-access-proxy-new-b.msi /qn /l*v C:\wa\03-same-version.log'
 Check 'a rebuild of the same version upgrades in place' ($e -eq 0) "exit $e"
 $pr = Products
@@ -124,7 +146,7 @@ Check 'still one product' ($pr.Count -eq 1) (($pr | ForEach-Object { $_.PSChildN
 $facts = RuleFacts
 Check 'the rule survives the removal of the version it replaced' (($facts -like 'count=1 *') -and ($facts -like "*program=$exe *")) $facts
 Check 'a failed start does not fail the upgrade' (($e -eq 0) -and -not (Running 15))
-Check 'the upgrade tried to start the service' (FailedSince $failed 30)
+Check 'the upgrade tried to start the service' (FailedSince $failures 30)
 Set-Content -Path $cfg -Value $good -Encoding ascii
 Start-Service WebAccessProxy -ErrorAction SilentlyContinue
 Check 'the service starts once the config is fixed' (Running 30)
@@ -145,5 +167,33 @@ $e = Msi '/x C:\wa\web-access-proxy-new-a.msi /qn /l*v C:\wa\06-uninstall.log'
 $e2 = Msi '/i C:\wa\web-access-proxy-new-a.msi /qn /l*v C:\wa\07-reinstall.log'
 $facts = RuleFacts
 Check 'a reinstall remembers REMOTE_ADDRESSES' (($e -eq 0) -and ($e2 -eq 0) -and ($facts -like '*remote=10.20.0.0/255.255.0.0*')) $facts
+
+# 5. Setup, from answers, on a computer that never had web-access.
+$e = Msi '/x C:\wa\web-access-proxy-new-a.msi /qn /l*v C:\wa\08-uninstall.log'
+Remove-Item -Recurse -Force $data
+$e2 = Msi '/i C:\wa\web-access-proxy-new-a.msi /qn /l*v C:\wa\09-first-install.log'
+Check 'a first install over nothing succeeds' (($e -eq 0) -and ($e2 -eq 0)) "exit $e $e2"
+Check 'a silent install does not open setup' (-not (Get-Process web-access-proxy -ErrorAction SilentlyContinue))
+Check 'the Start menu has setup' (Test-Path 'C:\ProgramData\Microsoft\Windows\Start Menu\Programs\Set up web-access.lnk')
+Set-Content C:\wa\password.txt ([guid]::NewGuid().ToString()) -Encoding ascii
+Set-Content C:\wa\answers.toml -Encoding ascii -Value @'
+port = 8443
+sign_in = "local"
+admin = "boss"
+admin_password_file = 'C:\wa\password.txt'
+computer = "127.0.0.1"
+'@
+$said = & $exe setup --answers C:\wa\answers.toml --yes 2>&1
+Check 'setup from answers succeeds' ($LASTEXITCODE -eq 0) ($said -join ' | ')
+Check 'the service runs' (Running 5)
+$before = Get-FileHash $cfg
+$said = & $exe setup --answers C:\wa\answers.toml --yes 2>&1
+Check 'the same answers change nothing' (($LASTEXITCODE -eq 0) -and ((Get-FileHash $cfg).Hash -eq $before.Hash) -and ("$said" -like '*already as you answered*')) ($said -join ' | ')
+$said = & $exe setup --check 2>&1
+Check 'setup --check finds everything working' ($LASTEXITCODE -eq 0) ($said -join ' | ')
+$others = (Get-Acl (Get-ChildItem $data -Filter 'https-*-key.pem')[0].FullName).Access |
+    Where-Object { $_.IdentityReference -notin 'NT AUTHORITY\SYSTEM', 'BUILTIN\Administrators', 'NT AUTHORITY\LOCAL SERVICE' }
+Check 'only the service and administrators read the private key' (-not $others) "$($others.IdentityReference)"
+Remove-Item C:\wa\password.txt, C:\wa\answers.toml
 Write-Output "failed=$failed"
 exit $failed

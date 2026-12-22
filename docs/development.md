@@ -2,6 +2,23 @@
 
 Fixes and features are welcome as pull requests. Open an issue first for anything that changes behaviour.
 
+## Try it from a clone
+
+On one machine, with a local account and no directory (Rust 1.98.1, the version CI builds with; the dependency tree is vendored, so the build needs no network):
+
+    cat > config.toml <<'EOF'
+    listen = "127.0.0.1:8443"
+    allow_local_accounts = true
+    allow_plain_http = true
+
+    [tls]
+    verify = "insecure"
+    EOF
+    cargo run --release -- local-account config.toml devtest --admin
+    cargo run --release -- config.toml
+
+The first command asks for the account's password twice. Browse to `http://127.0.0.1:8443/`: the sign-in page appears, and signing in as `devtest` opens the server list, with `/admin` for the administrator pages. `verify = "insecure"` accepts any RDP server certificate and is for trying it out. If the second command stops with "address already in use", change the port in `listen`.
+
 ## Build
 
     cargo check --all-targets

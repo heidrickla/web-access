@@ -89,6 +89,12 @@ impl Certificate {
         }))
     }
 
+    /// The server certificate in use, DER.
+    pub fn leaf(&self) -> Vec<u8> {
+        let current = self.current.read().unwrap_or_else(|p| p.into_inner());
+        current.cert[0].to_vec()
+    }
+
     pub fn not_after(&self) -> i64 {
         *self.not_after.read().unwrap_or_else(|p| p.into_inner())
     }
@@ -205,10 +211,6 @@ mod tests {
         }
     }
 
-    fn leaf(cert: &Certificate) -> Vec<u8> {
-        cert.current.read().unwrap().cert[0].to_vec()
-    }
-
     #[tokio::test]
     async fn listener_accepts_hybrid_and_classical_tls_clients() {
         assert_eq!(
@@ -276,18 +278,18 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let files = files_in(&dir, "localhost");
         let cert = Certificate::open(&files).unwrap();
-        let first = leaf(&cert);
+        let first = cert.leaf();
         assert!(cert.reload_if_changed().is_none());
 
         files_in(&dir, "server");
         assert!(matches!(cert.reload_if_changed(), Some(Ok(_))));
-        assert_ne!(leaf(&cert), first, "the renewed certificate is not in use");
-        let renewed = leaf(&cert);
+        assert_ne!(cert.leaf(), first, "the renewed certificate is not in use");
+        let renewed = cert.leaf();
 
         std::fs::write(&files.cert, "not a certificate").unwrap();
         assert!(matches!(cert.reload_if_changed(), Some(Err(_))));
         assert_eq!(
-            leaf(&cert),
+            cert.leaf(),
             renewed,
             "a broken file replaced a working certificate"
         );

@@ -1,4 +1,5 @@
 listen = "127.0.0.1:8446"
+allow_plain_http = true
 data_dir = "data4"
 allow_local_accounts = true
 

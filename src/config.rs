@@ -11,9 +11,12 @@ use std::path::PathBuf;
 pub struct Config {
     /// Address the listener binds to.
     pub listen: String,
-    /// Serve HTTPS. Without it the listener speaks plain HTTP.
+    /// Serve HTTPS.
     #[serde(default)]
     pub https: Option<Https>,
+    /// Without `[https]`, serve plain HTTP: for a proxy behind another web server that does HTTPS.
+    #[serde(default)]
+    pub allow_plain_http: bool,
     /// How the proxy validates RDP targets' certificates.
     pub tls: Tls,
     /// Active Directory sign-in. Optional when local accounts are allowed.
@@ -58,6 +61,7 @@ const KNOWN: &[(&str, &[&str])] = &[
         &[
             "listen",
             "https",
+            "allow_plain_http",
             "tls",
             "directory",
             "saml",
@@ -245,6 +249,8 @@ pub struct Tls {
 pub enum VerifyMode {
     /// Validate the target certificate against `ca_bundle`.
     Ca,
+    /// Accept only the certificate an administrator trusted for that server.
+    Approve,
     /// Accept any certificate.
     Insecure,
 }
@@ -484,6 +490,9 @@ fn at_most(name: &str, value: &str, most: usize) -> Result<(), String> {
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
+    /// The file the installer leaves: comments and no settings.
+    #[error("{0} holds no settings yet; run web-access-proxy setup")]
+    NotSetUp(String),
     #[error("reading {path}: {source}")]
     Read {
         path: String,
@@ -521,6 +530,9 @@ impl Config {
     }
 
     pub fn parse(path: &str, text: &str) -> Result<Self, ConfigError> {
+        if text.parse::<toml::Table>().is_ok_and(|t| t.is_empty()) {
+            return Err(ConfigError::NotSetUp(path.to_owned()));
+        }
         let mut config: Config = toml::from_str(text).map_err(|source| ConfigError::Parse {
             path: path.to_owned(),
             source,
@@ -658,10 +670,25 @@ urls = ["ldaps://dc1.corp.example.com"]
         );
     }
 
+    /// What the installer puts in place cannot serve, and names nobody an administrator.
+    #[test]
+    fn the_installed_config_says_to_run_setup() {
+        let e = Config::parse(
+            "config.toml",
+            include_str!("../installer/config.initial.toml"),
+        );
+        assert!(matches!(e, Err(ConfigError::NotSetUp(_))), "{e:?}");
+    }
+
     #[test]
     fn the_shipped_example_parses() {
         let c = Config::parse("config.toml", include_str!("../config.example.toml")).unwrap();
         assert!(c.https.is_some());
+        assert!(!c.allow_plain_http);
+        assert!(
+            c.admins.is_empty(),
+            "the example makes someone an administrator"
+        );
         assert_eq!(c.directory.as_ref().unwrap().urls.len(), 2);
         // As installed on Windows, files are scanned by the registered anti-malware product.
         if cfg!(windows) {

@@ -240,7 +240,6 @@ pub struct ServerSpec {
     pub wake: Option<Wake>,
 }
 
-#[cfg(test)]
 impl ServerSpec {
     /// Port 3389, no group, no domain, no wake.
     pub fn new(name: &str, host: &str) -> Self {
@@ -479,6 +478,44 @@ fn wake_columns(wake: Option<&Wake>) -> (Option<String>, Option<String>) {
     match wake {
         None => (None, None),
         Some(w) => (Some(w.mac.to_string()), w.address.map(|a| a.to_string())),
+    }
+}
+
+/// What setup reads before it asks anything, without changing the database.
+#[derive(Debug, Default)]
+pub struct Glance {
+    /// Usernames, whether each is a local account, and whether it was made an administrator.
+    pub users: Vec<(String, bool, bool)>,
+    pub recovery_set: bool,
+    /// The computers people have: username, host and port.
+    pub assigned: Vec<(String, String, u16)>,
+}
+
+impl Glance {
+    pub fn at(path: &Path) -> Result<Self> {
+        let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        let users = conn
+            .prepare(
+                "SELECT username, local_hash IS NOT NULL, is_admin <> 0 FROM users ORDER BY id",
+            )?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        let recovery_set = conn
+            .prepare("SELECT 1 FROM meta WHERE key = ?1")?
+            .exists([crate::vault::META_RECOVERY])?;
+        let assigned = conn
+            .prepare(
+                "SELECT u.username, s.host, s.port FROM assignments a
+                 JOIN users u ON u.id = a.user_id JOIN servers s ON s.id = a.server_id",
+            )?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(Self {
+            users,
+            recovery_set,
+            assigned,
+        })
     }
 }
 

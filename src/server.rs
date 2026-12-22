@@ -135,13 +135,11 @@ async fn run(
     check_descriptors(cfg.max_connections)?;
     check_acks(fixed, startup_worker, Acks::enable_socket).await?;
     let listen = cfg.listen.clone();
-    let certificate = match &cfg.https {
-        Some(h) => Some(crate::https::Certificate::open(h)?),
-        None => {
-            warn!("no [https] section: the listener serves plain HTTP");
-            None
-        }
-    };
+    let certificate = cfg
+        .https
+        .as_ref()
+        .map(crate::https::Certificate::open)
+        .transpose()?;
     let acceptor = certificate
         .as_ref()
         .map(|c| TlsAcceptor::from(Arc::new(crate::https::server_config(Arc::clone(c)))));
@@ -149,6 +147,7 @@ async fn run(
         tokio::spawn(crate::https::watch(c));
     }
     let app = Arc::new(App::for_serving(cfg)?);
+    plain_http(&app)?;
     let counts = app.store.counts()?;
     info!(
         users = counts.users,
@@ -173,6 +172,22 @@ async fn run(
     info!(%listen, https = acceptor.is_some(), max_connections = limits.max_connections, "listening");
     ready();
     accept_loop(listener, fixed.clone(), acceptor, router, limits, shutdown).await;
+    Ok(())
+}
+
+/// Plain HTTP carries passwords in the clear, so the config has to ask for it.
+fn plain_http(app: &App) -> Result<(), Box<dyn std::error::Error>> {
+    if app.cfg.https.is_some() {
+        return Ok(());
+    }
+    if app.cfg.allow_plain_http {
+        info!("serving plain HTTP, as allow_plain_http asks");
+        return Ok(());
+    }
+    if app.plain_http_is_asked_for()? {
+        return Err("no [https] section, so passwords would cross the network unencrypted: run web-access-proxy setup, or set allow_plain_http = true if another web server in front of the proxy does HTTPS".into());
+    }
+    warn!("no [https] section: the listener serves PLAIN HTTP and passwords cross the network unencrypted. Run web-access-proxy setup to add a certificate, or set allow_plain_http = true if another web server in front of the proxy does HTTPS");
     Ok(())
 }
 
@@ -1678,7 +1693,7 @@ mod tests {
         std::fs::write(
             &path,
             format!(
-                "listen = \"127.0.0.1:0\"\ndata_dir = {:?}\nadmins = [\"boss\"]\nallow_local_accounts = true\n[tls]\nverify = \"insecure\"\n",
+                "listen = \"127.0.0.1:0\"\ndata_dir = {:?}\nadmins = [\"boss\"]\nallow_local_accounts = true\nallow_plain_http = true\n[tls]\nverify = \"insecure\"\n",
                 dir.to_string_lossy()
             ),
         )
@@ -1714,6 +1729,28 @@ mod tests {
             err.to_string().contains(&addr),
             "the bind failure does not name {addr}: {err}"
         );
+    }
+
+    /// Plain HTTP is served only when the config asks for it. A proxy whose database is from
+    /// before that setting goes on serving, so an upgrade does not take it down.
+    #[test]
+    fn plain_http_is_asked_for_except_by_a_proxy_from_before_the_setting() {
+        let path = scratch_config();
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, text.replace("allow_plain_http = true\n", "")).unwrap();
+        let start = || serve_blocking(&path, &FixedSocketBudget::for_test(), async {}, || {});
+        // Refused at the first start, and again now that the database exists.
+        for _ in 0..2 {
+            let e = start().unwrap_err().to_string();
+            assert!(e.contains("allow_plain_http"), "{e}");
+        }
+        let cfg = Config::load(&path).unwrap();
+        let db = cfg.database_path();
+        for name in ["web-access.db", "web-access.db-wal", "web-access.db-shm"] {
+            let _ = std::fs::remove_file(db.with_file_name(name));
+        }
+        drop(crate::store::Store::open(&db).unwrap());
+        start().expect("a proxy from before the setting stopped serving");
     }
 
     /// The service's start lifts a freeze an unfinished export left behind.

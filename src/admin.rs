@@ -799,6 +799,7 @@ async fn migration_status(State(app): State<Shared>, _: AdminUser) -> ApiResult<
         "build": option_env!("WEB_ACCESS_BUILD"),
         "recovery_set": Vault::recovery_set(&app.store)?,
         "unlocked": app.vault.is_unlocked(),
+        "unasked_plain_http": app.cfg.https.is_none() && !app.cfg.allow_plain_http,
         "frozen": app.frozen(),
         "counts": counts,
         "live_sessions": app.live.count(),

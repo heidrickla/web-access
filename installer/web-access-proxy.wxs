@@ -56,6 +56,17 @@
     <StandardDirectory Id="CommonAppDataFolder">
       <Directory Id="DATAFOLDER" Name="web-access" />
     </StandardDirectory>
+    <StandardDirectory Id="ProgramMenuFolder" />
+
+    <!-- A person who opened the package goes on to setup when it is installed. It runs from the
+         interface sequence, so a silent install (GPO, SCCM, Intune) never starts it, and setup asks
+         Windows for administrator rights itself. An upgrade is set up already. -->
+    <CustomAction Id="OpenSetup" FileRef="web_access_proxy.exe" ExeCommand="setup"
+                  Return="asyncNoWait" />
+    <InstallUISequence>
+      <Custom Action="OpenSetup" After="ExecuteAction"
+              Condition="NOT Installed AND NOT WIX_UPGRADE_DETECTED" />
+    </InstallUISequence>
 
     <ComponentGroup Id="Payload">
       <Component Id="ProxyExe" Directory="INSTALLFOLDER" Guid="a1d2f3b4-5c6d-4e7f-8a90-b1c2d3e4f501">
@@ -87,10 +98,9 @@
                               ResetPeriodInDays="1" />
         </ServiceInstall>
 
-        <!-- Not started on a first install: the shipped config names example hosts, and a gateway
-             should not run against a config nobody wrote. Start type is auto, so once an
-             administrator configures and starts it, it survives reboots. An upgrade starts it
-             again: see StartAfterUpgrade. -->
+        <!-- Not started on a first install: the config holds no settings until setup writes them,
+             and setup starts it. Start type is auto, so it then survives reboots. An upgrade starts
+             it again: see StartAfterUpgrade. -->
         <ServiceControl Id="ServiceControl"
                         Name="WebAccessProxy"
                         Stop="both"
@@ -98,7 +108,7 @@
                         Wait="yes" />
 
         <!-- Scoped to the program, not to a port: the listening port comes from config.toml, which
-             an administrator edits after install. File= is what scopes it: without it the rule has
+             setup writes after install. File= is what scopes it: without it the rule has
              no program and admits every port. The remote addresses come from REMOTE_ADDRESSES, any
              by default, since users reach the proxy from other subnets. Named apart from 0.2's
              `web-access proxy`: removing 0.2 after the upgrade deletes the rule with that name. -->
@@ -133,6 +143,21 @@
         <ServiceControl Id="StartAfterUpgrade" Name="WebAccessProxy" Start="install" Wait="no" />
       </Component>
 
+      <!-- Setup again later, from the Start menu. -->
+      <Component Id="SetupShortcut" Directory="INSTALLFOLDER" Guid="d8e9f0a1-2b3c-4d45-9e6f-708192a3b4c5"
+                 Bitness="always64">
+        <Shortcut Id="SetupShortcut" Directory="ProgramMenuFolder" Name="Set up web-access"
+                  Description="Set up web-access, change an answer, or check that it works"
+                  Target="[#web_access_proxy.exe]" Arguments="setup" WorkingDirectory="INSTALLFOLDER" />
+        <RegistryValue Root="HKLM" Key="Software\web-access" Name="SetupShortcut"
+                       Value="1" Type="integer" KeyPath="yes" />
+      </Component>
+
+      <!-- Every setting there is, for a config written or extended by hand. -->
+      <Component Id="ConfigExample" Directory="INSTALLFOLDER" Guid="e9f0a1b2-3c4d-4e56-8f70-8192a3b4c5d6">
+        <File Id="config.example.toml" Source="..\config.example.toml" Name="config.example.toml" KeyPath="yes" />
+      </Component>
+
       <!-- The licence and the third-party notices, beside the binary; the proxy also serves the
            notices at /notices. -->
       <Component Id="Notices" Directory="INSTALLFOLDER" Guid="a7c8d9e0-1f2a-4b34-8c5d-6e7f80910213">
@@ -143,10 +168,10 @@
 
       <!-- Permanent: uninstalling, and the uninstall of the old version inside an upgrade, leave
            the administrator's config in place. NeverOverwrite: installing never replaces an
-           existing config with the example. -->
+           existing config. The one a first install puts here only says to run setup. -->
       <Component Id="ConfigFile" Directory="DATAFOLDER" Guid="b2e3a4c5-6d7e-4f80-9ab1-c2d3e4f50612"
                  NeverOverwrite="yes" Permanent="yes">
-        <File Id="config.toml" Source="..\config.example.toml" Name="config.toml" KeyPath="yes" />
+        <File Id="config.toml" Source="config.initial.toml" Name="config.toml" KeyPath="yes" />
       </Component>
 
       <!-- The data directory holds the database, its backups and the certificates. Inheritance
