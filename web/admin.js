@@ -59,6 +59,14 @@ async function api(method, path, body, raw, { replacesData = false } = {}) {
   return data;
 }
 
+/// A host name that may wrap after each dot, and nowhere else.
+function hostText(host) {
+  const parts = String(host).split(/(?<=\.)/);
+  const out = document.createDocumentFragment();
+  parts.forEach((part, i) => { if (i) out.append(document.createElement('wbr')); out.append(part); });
+  return out;
+}
+
 /// Build an element. Text always goes in as textContent: names come from administrators and users.
 function el(tag, props = {}, ...children) {
   const e = document.createElement(tag);
@@ -488,56 +496,81 @@ function renderServers() {
     }
     shown++;
     body.append(el('tr', {},
-      el('td', { text: s.name }),
-      el('td', { text: s.host }),
+      el('td', { text: s.name }, certTag(s)),
+      el('td', {}, hostText(s.host)),
       el('td', { class: 'num', text: String(s.port) }),
       el('td', { text: groupName(s.group_id) }),
       el('td', { text: s.domain || '' }),
       el('td', { text: s.mac ? s.mac + (s.wake_address ? ' at ' + s.wake_address : '') : '' }),
-      certCell(s),
       el('td', { class: 'num', text: String(s.assigned) }),
       el('td', { class: 'actions' },
         el('button', { class: 'ghost', text: 'Edit', onclick: () => editServer(s) }),
         el('button', { class: 'danger', text: 'Delete', onclick: () => deleteServer(s) }))));
   }
-  moreRow(body, hidden, 9);
+  moreRow(body, hidden, 8);
 }
 
 $('server-filter').addEventListener('input', debounced(renderServers));
 
-/// A certificate as one line: who it names, and the start of its SHA-256.
-function certLine(c) {
-  const who = c.readable ? (c.subject || c.issuer || '') : 'unreadable certificate';
-  return who + ' ' + c.sha256.slice(0, 23) + '…';
+/// Under a server's name: a certificate trusted for it alone, or one its connection refused, which
+/// its edit form shows and can trust.
+function certTag(s) {
+  const cert = s.cert || {};
+  if (cert.seen) {
+    return el('span', { class: 'tag warn', text: cert.pinned ? 'certificate changed' : 'certificate refused', title: cert.seen.sha256 });
+  }
+  if (cert.pinned) return el('span', { class: 'tag', text: 'certificate trusted', title: cert.pinned.sha256 });
+  return null;
 }
 
-/// The certificate trusted for a server alone, and one its connection refused, with what can be done.
-function certCell(s) {
-  const td = el('td', {});
-  const cert = s.cert || {};
-  if (cert.pinned) {
-    td.append(el('div', { text: 'Trusted: ' + certLine(cert.pinned), title: cert.pinned.sha256 }));
-  }
-  if (cert.seen) {
-    td.append(el('div', { text: 'Refused: ' + certLine(cert.seen), title: cert.seen.sha256 }),
-      el('button', { class: 'ghost', text: 'Trust…', onclick: () => trustCert(s, cert.seen) }));
-  }
-  if (cert.pinned) td.append(el('button', { class: 'ghost', text: 'Forget', onclick: () => forgetCert(s) }));
-  return td;
+/// The certificate rows of the edit form.
+function certRows(c) {
+  const when = secs => new Date(secs * 1000).toLocaleString();
+  return c.readable ? [
+    ['Subject', c.subject],
+    ['Issuer', c.self_signed ? c.issuer + ' (self-signed)' : c.issuer],
+    ['Names', (c.names || []).join(', ') || 'none'],
+    ['Valid', when(c.not_before) + ' to ' + when(c.not_after)],
+    ['SHA-256', c.sha256, 'digest'],
+  ] : [['SHA-256', c.sha256, 'digest']];
+}
+
+/// The edit form's certificate section: the one refused, which can be trusted, and the one trusted.
+function showCert(s) {
+  const cert = (s && s.cert) || {};
+  const box = $('sf-cert');
+  box.hidden = !cert.seen && !cert.pinned;
+  if (box.hidden) return;
+  const list = $('sf-cert-details');
+  list.replaceChildren();
+  const add = (heading, c) => {
+    list.append(el('dt', { class: 'group', text: heading }));
+    for (const [term, value, cls] of certRows(c)) list.append(el('dt', { text: term }), el('dd', { text: value, class: cls || '' }));
+  };
+  if (cert.seen) add('Refused', cert.seen);
+  if (cert.pinned) add('Trusted', cert.pinned);
+  $('sf-cert-note').textContent = cert.seen
+    ? `${s.name} presented a certificate the CA bundle does not vouch for${cert.pinned ? ', and not the one trusted for it' : ''}. Compare its SHA-256 with the one the server shows before trusting it.`
+    : `This certificate is trusted for ${s.name} alone.`;
+  $('sf-cert-trust').hidden = !cert.seen;
+  $('sf-cert-forget').hidden = !cert.pinned;
+  $('sf-cert-trust').onclick = () => trustCert(s, cert.seen);
+  $('sf-cert-forget').onclick = () => forgetCert(s);
+}
+
+/// After a change, the server's form shows it again from a fresh list.
+async function reshowCert(id) {
+  await loaders.servers();
+  const fresh = serverList.find(x => x.id === id);
+  if (editing === id && fresh) showCert(fresh);
 }
 
 async function trustCert(s, c) {
-  const when = secs => new Date(secs * 1000).toLocaleString();
-  const lines = c.readable
-    ? [`Subject: ${c.subject}`, `Issuer: ${c.issuer}${c.self_signed ? ' (self-signed)' : ''}`,
-      `Names: ${(c.names || []).join(', ') || 'none'}`, `Valid: ${when(c.not_before)} to ${when(c.not_after)}`]
-    : ['The certificate could not be read.'];
-  lines.push(`SHA-256: ${c.sha256}`);
-  if (!confirm(`Trust this certificate for ${s.name} alone? Compare the SHA-256 with the one the server shows.\n\n${lines.join('\n')}`)) return;
+  if (!confirm(`Trust this certificate for ${s.name} alone?\n\nSHA-256: ${c.sha256}`)) return;
   try {
     await api('POST', `/api/admin/servers/${s.id}/certificate`, { sha256: c.sha256 });
     say('certificate trusted for ' + s.name);
-    await loaders.servers();
+    await reshowCert(s.id);
   } catch (err) { fail(err); }
 }
 
@@ -546,7 +579,7 @@ async function forgetCert(s) {
   try {
     await api('DELETE', `/api/admin/servers/${s.id}/certificate`);
     say('certificate forgotten for ' + s.name);
-    await loaders.servers();
+    await reshowCert(s.id);
   } catch (err) { fail(err); }
 }
 
@@ -560,6 +593,7 @@ function editServer(s) {
   $('sf-domain').value = s.domain || '';
   $('sf-mac').value = s.mac || '';
   $('sf-wake').value = s.wake_address || '';
+  showCert(s);
   $('sf-go').textContent = 'Save changes';
   $('sf-cancel').hidden = false;
   $('sf-name').focus();
@@ -572,6 +606,7 @@ function resetServerForm() {
   $('server-form-title').textContent = 'Add a server';
   $('sf-go').textContent = 'Add server';
   $('sf-cancel').hidden = true;
+  showCert(null);
 }
 
 $('sf-cancel').addEventListener('click', resetServerForm);
