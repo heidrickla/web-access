@@ -61,23 +61,23 @@ The proxy decides who may reach which server, and relays. It decodes RDP only as
 | Decision | State |
 |---|---|
 | Client-side WASM rather than server-side rendering | settled |
-| RDCleanPath, accepting that the proxy can read the stream | settled: internal network, not a concern (Lewis, 2026-09-23) |
-| Direct reach: the proxy opens TCP to the target, no agents anywhere | settled (Lewis, 2026-09-23) |
-| Pass-through unless the user saves: the user's own credentials go to the server; a user may save them on the proxy, per server | settled (Lewis, 2026-09-23); saving reverses pass-through for that user and server only |
-| Sign-in: Active Directory over LDAPS, a simple bind as the user; the proxy host is not domain-joined | settled (Lewis, 2026-09-23) |
-| Single sign-on: the proxy is a SAML 2.0 service provider for the site's identity provider, beside the password sign-in; the account is the one whose objectSid the assertion's SID attribute names | settled: the site's IT runs SAML (Lewis, 2026-10-08), which replaced the Kerberos plan (an SPN and keytab, accepted with `sspi`); see Single sign-on below |
-| Local accounts for testing: an Argon2id hash in the database, created on the command line, signing in only with `allow_local_accounts = true`; the directory section becomes optional | settled (Lewis, 2026-09-24) |
-| Saved credentials live in a proxy-side encrypted store, per user and per server | settled (Lewis, 2026-09-23); see below |
-| Server lists are maintained by hand on the proxy, per user; IT revokes access by disabling the account | settled (Lewis, 2026-09-23) |
-| A sign-in lasts 24 hours and survives a browser restart; opening a server with under 18 hours left asks for the password again. Both are defaults an administrator changes on the Settings tab | settled: shifts run 9 to 18 hours (Lewis, 2026-09-23 and 2026-09-29); configurable (Lewis, 2026-09-30) |
-| Migration: saved credentials move with the database, by export and import in the admin pages | settled: about 3000 users and 4 administrators, so re-entry is not an option (Lewis, 2026-09-23) |
+| RDCleanPath, accepting that the proxy can read the stream | settled: internal network, not a concern (2026-09-23) |
+| Direct reach: the proxy opens TCP to the target, no agents anywhere | settled (2026-09-23) |
+| Pass-through unless the user saves: the user's own credentials go to the server; a user may save them on the proxy, per server | settled (2026-09-23); saving reverses pass-through for that user and server only |
+| Sign-in: Active Directory over LDAPS, a simple bind as the user; the proxy host is not domain-joined | settled (2026-09-23) |
+| Single sign-on: the proxy is a SAML 2.0 service provider for the site's identity provider, beside the password sign-in; the account is the one whose objectSid the assertion's SID attribute names | settled (2026-10-08); it replaced the Kerberos plan (an SPN and keytab, accepted with `sspi`); see Single sign-on below |
+| Local accounts for testing: an Argon2id hash in the database, created on the command line, signing in only with `allow_local_accounts = true`; the directory section becomes optional | settled (2026-09-24) |
+| Saved credentials live in a proxy-side encrypted store, per user and per server | settled (2026-09-23); see below |
+| Server lists are maintained by hand on the proxy, per user; IT revokes access by disabling the account | settled (2026-09-23) |
+| A sign-in lasts 24 hours and survives a browser restart; opening a server with under 18 hours left asks for the password again. Both are defaults an administrator changes on the Settings tab | settled: a sign-in outlasts a long shift (2026-09-23 and 2026-09-29); configurable (2026-09-30) |
+| Migration: saved credentials move with the database, by export and import in the admin pages | settled: with thousands of users, re-entry is not an option (2026-09-23) |
 | The client sends a target id, never an address | settled by design. Cloudflare's `/rdp/<vnet>/<ip>/<port>` lets the browser name the destination, so the allowlist is all that stands between a crafted request and an unlisted host. An opaque id makes reaching an arbitrary host inexpressible rather than forbidden |
-| Resolve by name, not by address | settled (Lewis, 2026-09-23) |
+| Resolve by name, not by address | settled (2026-09-23) |
 | Verify the target's certificate against an internal CA | per deployment: `tls.verify`, which has no default, and is coupled to the row above |
-| A certificate the CA does not vouch for is shown, and an administrator trusts exactly it, by SHA-256, for that server alone; a different one later asks again | settled (Lewis, 2026-12-22: "I need you to allow web-access to import the certificate when connecting to a new system."). A pin, not a trust anchor: it vouches for one server, not for anything that certificate might sign |
+| A certificate the CA does not vouch for is shown, and an administrator trusts exactly it, by SHA-256, for that server alone; a different one later asks again | settled (2026-12-22). A pin, not a trust anchor: it vouches for one server, not for anything that certificate might sign |
 | Session recording | outside the proxy: the proxy reads only the clipboard channel, so recording comes from the target or from a gateway that decodes all of RDP |
-| Wake-on-LAN: a server with a MAC address is probed when it is opened and, when its port does not answer, sent the magic packet from the proxy, which waits for the port before the browser connects | settled (Lewis, 2026-11-13); see Wake-on-LAN below |
-| Files crossing the clipboard channel are scanned on the proxy, inline and enforced, by the anti-malware product registered with Windows through AMSI (Trellix, Defender); only a clean verdict passes | settled (Lewis, 2026-09-30); see File scanning below |
+| Wake-on-LAN: a server with a MAC address is probed when it is opened and, when its port does not answer, sent the magic packet from the proxy, which waits for the port before the browser connects | settled (2026-11-13); see Wake-on-LAN below |
+| Files crossing the clipboard channel are scanned on the proxy, inline and enforced, by the anti-malware product registered with Windows through AMSI (Trellix, Defender); only a clean verdict passes | settled (2026-09-30); see File scanning below |
 
 ### Resolving by name puts DNS in the trust chain
 
@@ -279,7 +279,7 @@ Every limitation of the Cloudflare implementation is a choice made for a multi-t
 
 ## Other connection types
 
-Roadmap; RDP comes first (Lewis, 2026-09-23).
+Roadmap; RDP comes first (2026-09-23).
 
 The relay reads nothing outside RDP's clipboard channel, so any protocol with a browser-side client fits. Proxy changes shared by VNC, SSH and Telnet:
 

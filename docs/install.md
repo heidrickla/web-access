@@ -53,7 +53,7 @@ For example:
 ## By hand
 
 1. `msiexec /i web-access-proxy-<version>.msi /qn /l*v install.log`, from an elevated prompt.
-2. Write `C:\ProgramData\web-access\config.toml`: `listen`, `[https]`, `[tls]`, and either `allow_local_accounts = true` or `admins` and `[directory]`. `C:\Program Files\web-access\config.example.toml` shows every setting, and the README's Configuration section explains them.
+2. Write `C:\ProgramData\web-access\config.toml`: `listen`, `[https]`, `[tls]`, and either `allow_local_accounts = true` or `admins` and `[directory]`. `C:\Program Files\web-access\config.example.toml` shows every setting, and [configuration.md](configuration.md) explains them.
 3. With local accounts, `web-access-proxy.exe local-account C:\ProgramData\web-access\config.toml admin --admin`.
 4. `Start-Service WebAccessProxy` and browse to `https://<host>/`.
 5. On the Migration tab, set the recovery passphrase, and the service account's password if one is configured.

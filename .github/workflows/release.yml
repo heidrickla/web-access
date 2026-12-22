@@ -72,4 +72,8 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" --draft --verify-tag --title "$GITHUB_REF_NAME" --notes "See CHANGELOG.md." installer/web-access-proxy-*.msi installer/web-access-proxy-*.msi.sha256 dist/*
+        # The notes are this version's section of CHANGELOG.md.
+        run: |
+          awk -v head="## [${GITHUB_REF_NAME#v}]" 'index($0, "## [") == 1 { on = index($0, head) == 1; next } on' CHANGELOG.md > notes.md
+          test -s notes.md
+          gh release create "$GITHUB_REF_NAME" --draft --verify-tag --title "$GITHUB_REF_NAME" --notes-file notes.md installer/web-access-proxy-*.msi installer/web-access-proxy-*.msi.sha256 dist/*

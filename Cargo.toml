@@ -22,9 +22,9 @@ guard-socket-new = []
 guard-socket-raw-write = []
 
 [dependencies]
-# The RDP layers, from the IronRDP commit the browser client is built from (README, "The browser
-# client"), so both ends of every clipboard PDU are the same code. core, pdu and svc frame and
-# route the stream; cliprdr reads and writes the clipboard channel the file scan intercepts.
+# The RDP layers, from the IronRDP commit the browser client is built from (docs/client.md), so
+# both ends of every clipboard PDU are the same code. core, pdu and svc frame and route the stream;
+# cliprdr reads and writes the clipboard channel the file scan intercepts.
 ironrdp-rdcleanpath = { version = "0.2.2", git = "https://github.com/Devolutions/IronRDP", rev = "9b151c4c2e47c6014e1e8e55909d4180aa8bdb99" }
 ironrdp-core = { version = "0.2.1", git = "https://github.com/Devolutions/IronRDP", rev = "9b151c4c2e47c6014e1e8e55909d4180aa8bdb99" }
 ironrdp-pdu = { version = "0.9.0", git = "https://github.com/Devolutions/IronRDP", rev = "9b151c4c2e47c6014e1e8e55909d4180aa8bdb99" }

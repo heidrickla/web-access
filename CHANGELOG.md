@@ -2,7 +2,21 @@
 
 Notable changes, newest first. Versions follow semantic versioning; the MSI and the binary carry the same version, and a release is tagged `v<version>`.
 
-## [0.3.0] - Unreleased
+## [0.3.0] - 2026-12-22
+
+Remote Desktop in the browser with nothing to configure by hand: install the Windows MSI or the new package for Debian 13 and Ubuntu 24.04, answer setup's questions, and sign in. New since 0.2: single sign-on through SAML, scanning of every file that crosses the clipboard, Wake-on-LAN, certificates approved server by server, and post-quantum key exchange.
+
+### Upgrading from 0.2 or 0.1
+
+Upgrade soon if the proxy host relies on Windows Firewall: the exception 0.2 made named no program, so it admitted every inbound TCP port from its remote addresses. This version removes it and makes one for the proxy alone.
+
+1. Export on the Migration tab, or stop the service and copy `C:\ProgramData\web-access`.
+2. Install `web-access-proxy-0.3.0.msi`. The config, the database and saved credentials stay, and the service starts again.
+3. Without `[https]` in `config.toml` the proxy goes on serving plain HTTP and warns about it. Run "Set up web-access" from the Start menu to add a certificate, or set `allow_plain_http = true` when another web server in front of it does HTTPS.
+4. The program moves from `C:\Program Files (x86)\web-access` to `C:\Program Files\web-access`. Change scheduled tasks that name the old path.
+5. File scanning is on by default on Windows, and files are refused while no anti-malware product answers. `[scan]` in `config.toml` changes that.
+
+From 0.1, `docs/upgrading.md` has two more steps. The MSI is not signed; compare its SHA-256 with the one in the release.
 
 ### Added
 

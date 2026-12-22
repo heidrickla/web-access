@@ -19,6 +19,27 @@ On one machine, with a local account and no directory (Rust 1.98.1, the version 
 
 The first command asks for the account's password twice. Browse to `http://127.0.0.1:8443/`: the sign-in page appears, and signing in as `devtest` opens the server list, with `/admin` for the administrator pages. `verify = "insecure"` accepts any RDP server certificate and is for trying it out. If the second command stops with "address already in use", change the port in `listen`.
 
+## Parts
+
+    browser (ironrdp-web, WASM)  ──HTTPS / WebSocket──>  proxy  ──TCP 3389──>  Windows servers
+                                                           │
+                                                           └──LDAPS──>  Active Directory
+
+| Piece | Source | Notes |
+|---|---|---|
+| RDP client in the browser | `ironrdp-web`, MIT OR Apache-2.0 | built to WASM and embedded in the proxy binary |
+| RDCleanPath, both ends | `ironrdp-rdcleanpath` | reused |
+| Sign-in | `src/directory.rs` | LDAPS simple bind as the user; the proxy host need not be domain-joined |
+| Single sign-on | `src/saml.rs`, `src/sso.rs` | SAML 2.0 service provider for the site's identity provider; the account is found by the SID it sends |
+| Sessions and connect tickets | `src/auth.rs` | 24-hour persistent sign-in; single-use ticket per connection |
+| Server lists, assignments | `src/store.rs`, `src/policy.rs` | SQLite; a user reaches exactly the servers assigned to them |
+| Saved credentials | `src/vault.rs` | AES-256-GCM under a master key wrapped by DPAPI (a key file in the data directory off Windows) and by a recovery passphrase |
+| Admin pages | `src/admin.rs`, `web/admin.*` | users, servers, groups, activity, settings, migration |
+| Export and import | `src/migrate.rs` | a zip that moves everything, saved credentials included, to a new host |
+| Relay | `src/proxy.rs` | RDCleanPath handshake, then bytes |
+| Wake-on-LAN | `src/wake.rs` | the magic packet to a sleeping server, then its port tried until it answers |
+| File scanning | `src/scan/` | files on the clipboard channel held until AMSI (Trellix, Defender) or a scanner command calls them clean |
+
 ## Build
 
     cargo check --all-targets
@@ -60,6 +81,12 @@ CI runs on every push. The forge's job (`.gitea/workflows/ci.yml`) runs every ga
 ## Building the Windows installer
 
 WiX v5 specifically. v6 and v7 require accepting the Open Source Maintenance Fee EULA, which is a licensing decision with a fee attached for commercial use. v5 is the last version without that gate and uses the same schema. The Firewall and Util extensions must be version-pinned to match the toolset. `installer/build.ps1` builds the MSI.
+
+## Releases
+
+1. Set the version in `Cargo.toml` (and `Cargo.lock`), run `scripts/notices.sh`, give the CHANGELOG a dated section for it, and name the new files in the README.
+2. Push the tag `v<version>` to GitHub. `.github/workflows/release.yml` builds the Debian package on Debian 12 and the MSI on Windows, and puts them on a draft release with that CHANGELOG section as its notes.
+3. Check that the draft holds `web-access-proxy-<version>.msi`, `web-access-proxy_<version>-1_amd64.deb` and a `.sha256` for each, then publish it.
 
 ## Conventions
 

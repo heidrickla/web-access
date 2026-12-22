@@ -1,0 +1,9 @@
+# Using web-access
+
+1. Browse to the proxy and sign in with a network account: `jdoe`, `CORP\jdoe` or the account's sign-in name such as `john.doe@example.com`, or with single sign-on where it is offered. Closing the browser does not sign out; the sign-in lasts 24 hours. Opening a server with less than 18 hours left asks to renew the sign-in first, by password or single sign-on. Both are set on the Settings tab.
+2. The server list shows the servers assigned to you, in the administrator's groups. Groups collapse and expand; the filter matches names and hosts.
+3. Click a server. Enter its credentials, and tick "Save credentials" to be connected in one click next time. Credentials are saved only after the server accepts them. The domain starts as the server's default, when an administrator set one. A server an administrator gave a MAC address is woken if it sleeps. The proxy tries its port when the server is opened; the sign-in shows "Waking <name>…", then "Awake" once it answers, while the credentials are typed. Connect, and the one-click connection with saved credentials, waits for it. A server that does not answer within 90 seconds is not connected to; opening it again sends another wake. A server already awake connects as before.
+4. The desktop fills the window. The rail at the left edge carries clipboard, file transfer, Ctrl+Alt+Del, fullscreen and Disconnect. Files dropped on the desktop go to the remote clipboard. A file larger than the limit on the Settings tab is refused, both ways; a drop holding one sends nothing. Every file is scanned on the proxy on the way, both ways, and the rail says when it passed or why it was refused.
+5. Disconnecting, or closing the browser, leaves the desktop running on the server. The list marks it Reconnect; clicking the server again returns to the same desktop.
+
+The pages are dark by default; the button beside Sign out switches to a light theme, remembered per browser.
