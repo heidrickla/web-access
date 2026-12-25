@@ -128,12 +128,13 @@ fn run() -> Result<(), windows_service::Error> {
     })
 }
 
-#[cfg(all(test, target_env = "msvc"))]
+#[cfg(test)]
 mod tests {
     /// A server without the Visual C++ Redistributable cannot load a binary that imports its
     /// runtime: the service times out at start and `--version` exits 0xC0000135. The test binary
     /// is built with the same flags as the proxy, so its imports stand for the proxy's.
     #[test]
+    #[cfg_attr(not(target_env = "msvc"), ignore = "the runtime is Visual C++'s")]
     fn the_c_runtime_is_linked_statically() {
         let exe = std::fs::read(std::env::current_exe().expect("the test binary's path"))
             .expect("the test binary");

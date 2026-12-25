@@ -11,12 +11,18 @@ on:
 permissions:
   contents: read
 
+# A new push to a branch ends the run it replaces; every commit on main keeps its own run.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref == 'refs/heads/main' && github.sha || github.ref }}
+  cancel-in-progress: true
+
 jobs:
-  rust:
+  lint:
     runs-on: rust-1.98
     env:
       CARGO_TERM_COLOR: never
       CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         timeout-minutes: 15
@@ -47,7 +53,8 @@ jobs:
         timeout-minutes: 10
         with:
           path: target
-          key: ${{ runner.os }}-target-1.98.1-${{ hashFiles('Cargo.lock', '.cargo/config.toml') }}
+          key: lint-${{ runner.os }}-nodebug-1.98.1-${{ hashFiles('.cargo/config.toml') }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: lint-${{ runner.os }}-nodebug-1.98.1-${{ hashFiles('.cargo/config.toml') }}-
 
       - name: format
         timeout-minutes: 15
@@ -57,29 +64,10 @@ jobs:
         timeout-minutes: 15
         run: cargo clippy --offline --locked --workspace --all-targets -- -D warnings
 
-      - name: test
-        timeout-minutes: 15
-        run: cargo nextest run --offline --locked --workspace
-
-      # nextest gives each test a process of its own, which hides a test that races the refusal
-      # writer of another; these modules also run together in one process, where such a race shows.
-      - name: sign-in modules in one process
-        timeout-minutes: 15
-        run: |
-          cargo test --offline --locked -- sso:: saml:: refusals:: auth::
-
       # Each permit is made only by its owner; these snippets make one elsewhere and must not compile.
       - name: permit owners
         timeout-minutes: 15
         run: bash tests/permit_guards.sh
-
-      - name: socket boundary
-        timeout-minutes: 15
-        run: cargo test --offline --locked -j 2 --test socket_boundary
-
-      - name: page scripts
-        timeout-minutes: 15
-        run: bash tests/js/run.sh
 
       - name: dependencies
         timeout-minutes: 15
@@ -93,3 +81,57 @@ jobs:
         run: |
           cargo run --offline --locked -q -p deny-patched -- --config deny.toml -- --offline --locked
           cargo run --offline --locked -q -p deny-patched -- --metadata deny-client-graph.json --foreign-workspace --config deny-client.toml
+
+  test:
+    runs-on: rust-1.98
+    env:
+      CARGO_TERM_COLOR: never
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        timeout-minutes: 15
+
+      # Cargo hashes a vendored crate's absolute path into its fingerprint, and this runner's workspace
+      # path changes every run, so the vendored sources move to a fixed path before any build. Their
+      # mtimes are set to 2000, older than any cached build, or every build script reruns against the cache.
+      - name: vendored sources at a fixed path
+        timeout-minutes: 5
+        run: |
+          mv vendor "$HOME/web-access-vendor"
+          sed -i "s|^directory = \"vendor\"\$|directory = \"$HOME/web-access-vendor\"|" .cargo/config.toml
+          grep -qxF "directory = \"$HOME/web-access-vendor\"" .cargo/config.toml
+          find "$HOME/web-access-vendor" -exec touch -h -d @946684800 {} +
+
+      # The runner image (heidrickla/forge-runner-image) carries the pinned toolchain and tools, so
+      # nothing is downloaded here; a stale image fails this step instead of running the gates.
+      - name: toolchain (runner image)
+        timeout-minutes: 5
+        run: |
+          rustc --version | grep -F ' 1.98.1 '
+          cargo deny --version | grep -F ' 0.20.2'
+          cargo nextest --version | grep -F ' 0.9.146'
+
+      # target, kept between runs keyed on the toolchain, Cargo.lock and the cargo config, which names
+      # the vendored sources' path. rust-cache drops the builds of crates inside the workspace.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        timeout-minutes: 10
+        with:
+          path: target
+          key: test-${{ runner.os }}-nodebug-1.98.1-${{ hashFiles('.cargo/config.toml') }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: test-${{ runner.os }}-nodebug-1.98.1-${{ hashFiles('.cargo/config.toml') }}-
+
+      - name: test
+        timeout-minutes: 15
+        run: cargo nextest run --offline --locked --workspace
+
+      # nextest gives each test a process of its own, which hides a test that races the refusal
+      # writer of another; these modules also run together in one process, where such a race shows.
+      - name: sign-in modules in one process
+        timeout-minutes: 15
+        run: |
+          cargo test --offline --locked -- sso:: saml:: refusals:: auth::
+
+      - name: page scripts
+        timeout-minutes: 15
+        run: bash tests/js/run.sh

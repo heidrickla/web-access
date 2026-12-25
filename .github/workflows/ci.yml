@@ -4,19 +4,26 @@ name: checks
 # Windows runner; there the Windows cfg is covered by the local gates.
 
 on:
+  # Every branch, and no tags: a release tag names a commit whose branch has run.
   push:
+    branches: ['**']
   pull_request:
   workflow_dispatch:
 
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
 jobs:
-  rust:
+  lint:
     runs-on: ubuntu-26.04
     env:
       CARGO_TERM_COLOR: never
       CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
 
@@ -35,7 +42,7 @@ jobs:
           curl --retry 5 --retry-all-errors --retry-delay 5 --connect-timeout 20 --proto '=https' --tlsv1.2 -sSf -o "$i" "https://static.rust-lang.org/rustup/archive/$r/x86_64-unknown-linux-gnu/rustup-init"
           echo "dda7234360b7f578ca8b0ddcb80145646fa61a67c1720a5abc7051b35c9fcb71  $i" | sha256sum -c -
           chmod +x "$i"
-          "$i" -y --profile minimal --default-toolchain 1.98.1 --component clippy,rustfmt
+          "$i" -y --profile minimal --default-toolchain 1.98.1 --component clippy,rustfmt --target x86_64-pc-windows-gnu
           "$HOME/.cargo/bin/rustc" --version | grep -F ' 1.98.1 '
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
 
@@ -44,7 +51,8 @@ jobs:
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: target
-          key: ${{ runner.os }}-target-1.98.1-${{ hashFiles('Cargo.lock') }}
+          key: lint-${{ runner.os }}-nodebug-1.98.1-${{ hashFiles('Cargo.lock') }}
+          restore-keys: lint-${{ runner.os }}-nodebug-1.98.1-
 
       # A release binary checked against its published digest, not a build on every push.
       - name: cargo-deny (pinned)
@@ -55,14 +63,21 @@ jobs:
           echo "9f12ed4c49936e09b48bf862b595cde2fe64fcbd9d74dfacac6131ca824c8d5f  $d.tar.gz" | sha256sum -c -
           tar -xzf "$d.tar.gz" --strip-components=1 -C "$HOME/.cargo/bin" "$d/cargo-deny"
 
-      - name: cargo-nextest (pinned)
+      # The C compiler for the Windows lint: AWS-LC, ring and SQLite compile C in their build scripts.
+      - name: zig and cargo-zigbuild (pinned)
         run: |
-          n=cargo-nextest-0.9.146-x86_64-unknown-linux-musl.tar.gz
-          curl --retry 5 --retry-all-errors --retry-delay 5 --connect-timeout 20 -sSfL -o "$n" "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.146/$n"
-          echo "b64617e8640624e8f9ba99819e37d7971154e97836d7ae4774fed4715501a6aa  $n" | sha256sum -c -
-          mkdir -p "$RUNNER_TEMP/nextest" && tar -xzf "$n" -C "$RUNNER_TEMP/nextest"
-          install -m 755 "$(find "$RUNNER_TEMP/nextest" -type f -name cargo-nextest)" "$HOME/.cargo/bin/"
-          cargo nextest --version
+          get() { curl --retry 5 --retry-all-errors --retry-delay 5 --connect-timeout 20 -sSfL -o "$RUNNER_TEMP/$1" "$2/$1"; echo "$3  $RUNNER_TEMP/$1" | sha256sum -c -; }
+          # The Python package of zig 0.16.0: ziglang.org sent its archive in 98 s, PyPI sends it in a few.
+          z=ziglang-0.16.0-py3-none-manylinux_2_12_x86_64.manylinux2010_x86_64.musllinux_1_1_x86_64.whl
+          get "$z" https://files.pythonhosted.org/packages/3e/ed/7b79023aa27ceb5d461ecf761181e7c33c57bbc1a6256a39535d1c7083d2 9fcda73f62b851dd72a54b710ad40a209896db14cfb13649e62191243556342b
+          b=cargo-zigbuild-x86_64-unknown-linux-musl.tar.xz
+          get "$b" https://github.com/rust-cross/cargo-zigbuild/releases/download/v0.24.0 52be2cb85ad3875682564a29bac1832b2ab3db68b1c504765c92d5249cc9b96f
+          mkdir "$RUNNER_TEMP/zigbuild"
+          unzip -q "$RUNNER_TEMP/$z" -d "$RUNNER_TEMP"
+          tar -xJf "$RUNNER_TEMP/$b" -C "$RUNNER_TEMP/zigbuild"
+          install -m 755 "$(find "$RUNNER_TEMP/zigbuild" -type f -name cargo-zigbuild)" "$HOME/.cargo/bin/"
+          chmod +x "$RUNNER_TEMP/ziglang/zig"
+          echo "$RUNNER_TEMP/ziglang" >> "$GITHUB_PATH"
 
       - name: format
         run: cargo fmt --check
@@ -70,18 +85,13 @@ jobs:
       - name: lint
         run: cargo clippy --offline --locked --workspace --all-targets -- -D warnings
 
-      - name: test
-        run: cargo nextest run --offline --locked --workspace
+      # The Windows code, linted here because a Windows runner compiles more slowly.
+      - name: lint for Windows
+        run: cargo-zigbuild clippy --offline --locked --workspace --all-targets --target x86_64-pc-windows-gnu -- -D warnings
 
       # Each permit is made only by its owner; these snippets make one elsewhere and must not compile.
       - name: permit owners
         run: bash tests/permit_guards.sh
-
-      - name: socket boundary
-        run: cargo test --offline --locked -j 2 --test socket_boundary
-
-      - name: page scripts
-        run: bash tests/js/run.sh
 
       - name: dependencies
         run: cargo deny check
@@ -94,11 +104,63 @@ jobs:
           cargo run --offline --locked -q -p deny-patched -- --config deny.toml -- --offline --locked
           cargo run --offline --locked -q -p deny-patched -- --metadata deny-client-graph.json --foreign-workspace --config deny-client.toml
 
+  test:
+    runs-on: ubuntu-26.04
+    env:
+      CARGO_TERM_COLOR: never
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+
+      # Git checkout stamps the vendored files with the current time. They are set to 2000, older than
+      # any cached build, or every build script reruns against the cache.
+      - name: vendored sources' mtimes
+        shell: bash
+        run: find vendor -exec touch -d @946684800 {} +
+
+      # rustup-init pinned by version and checked against its published digest.
+      - name: toolchain (pinned)
+        shell: bash
+        run: |
+          r=1.29.1
+          i="$RUNNER_TEMP/rustup-init"
+          curl --retry 5 --retry-all-errors --retry-delay 5 --connect-timeout 20 --proto '=https' --tlsv1.2 -sSf -o "$i" "https://static.rust-lang.org/rustup/archive/$r/x86_64-unknown-linux-gnu/rustup-init"
+          echo "dda7234360b7f578ca8b0ddcb80145646fa61a67c1720a5abc7051b35c9fcb71  $i" | sha256sum -c -
+          chmod +x "$i"
+          "$i" -y --profile minimal --default-toolchain 1.98.1 --component clippy,rustfmt --target x86_64-pc-windows-gnu
+          "$HOME/.cargo/bin/rustc" --version | grep -F ' 1.98.1 '
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      # target, kept between runs keyed on the toolchain and Cargo.lock. rust-cache drops the builds of
+      # crates inside the workspace, and vendor/ is inside it.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target
+          key: test-${{ runner.os }}-nodebug-1.98.1-${{ hashFiles('Cargo.lock') }}
+          restore-keys: test-${{ runner.os }}-nodebug-1.98.1-
+
+      - name: cargo-nextest (pinned)
+        run: |
+          n=cargo-nextest-0.9.146-x86_64-unknown-linux-musl.tar.gz
+          curl --retry 5 --retry-all-errors --retry-delay 5 --connect-timeout 20 -sSfL -o "$n" "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.146/$n"
+          echo "b64617e8640624e8f9ba99819e37d7971154e97836d7ae4774fed4715501a6aa  $n" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/nextest" && tar -xzf "$n" -C "$RUNNER_TEMP/nextest"
+          install -m 755 "$(find "$RUNNER_TEMP/nextest" -type f -name cargo-nextest)" "$HOME/.cargo/bin/"
+          cargo nextest --version
+
+      - name: test
+        run: cargo nextest run --offline --locked --workspace
+
+      - name: page scripts
+        run: bash tests/js/run.sh
+
   windows:
     runs-on: windows-latest
     env:
       CARGO_TERM_COLOR: never
       CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
 
@@ -110,7 +172,7 @@ jobs:
 
       - name: toolchain (pinned)
         run: |
-          rustup toolchain install 1.98.1 --profile minimal --component clippy,rustfmt
+          rustup toolchain install 1.98.1 --profile minimal
           rustup default 1.98.1
 
       # target, kept between runs keyed on the toolchain and Cargo.lock. rust-cache drops the builds of
@@ -118,22 +180,18 @@ jobs:
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: target
-          key: ${{ runner.os }}-target-1.98.1-${{ hashFiles('Cargo.lock') }}
-
-      - name: lint
-        run: cargo clippy --offline --locked --workspace --all-targets -- -D warnings
+          key: ${{ runner.os }}-nodebug-1.98.1-${{ hashFiles('Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-nodebug-1.98.1-
 
       - name: test
-        run: cargo test --offline --locked
+        # More tests at once than cores: the slowest wait on live sockets.
+        run: cargo test --offline --locked -- --test-threads=16
 
       - name: permit owners
         shell: bash
         run: |
           export PATH="/usr/bin:$HOME/.cargo/bin:$PATH"
           bash tests/permit_guards.sh
-
-      - name: socket boundary
-        run: cargo test --offline --locked -j 2 --test socket_boundary
 
       # Adds a test root to LocalMachine\Root and its intermediate to Disallowed, then removes both:
       # only a disposable runner sets the variable the test refuses to run without.

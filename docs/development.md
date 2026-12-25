@@ -64,11 +64,10 @@ After changing dependencies: `cargo vendor`, then `cargo build --offline` and `c
 | Gate | Command |
 |---|---|
 | format | `cargo fmt --check` |
-| lint | `cargo clippy --offline --locked --workspace --all-targets -- -D warnings`; for the Linux cfg from Windows, `cargo-zigbuild clippy --offline --target x86_64-unknown-linux-musl --all-targets -- -D warnings` |
+| lint | `cargo clippy --offline --locked --workspace --all-targets -- -D warnings`; for the other system's cfg, `cargo-zigbuild clippy` with `--target x86_64-unknown-linux-musl` or `--target x86_64-pc-windows-gnu` |
 | test | `cargo nextest run --offline --locked --workspace` |
 | sign-in modules in one process | `cargo test --offline --locked -- sso:: saml:: refusals:: auth::` |
 | permit owners | `bash tests/permit_guards.sh` |
-| socket boundary | `cargo test --offline --locked -j 2 --test socket_boundary` |
 | page scripts | `bash tests/js/run.sh` |
 | dependencies | `cargo deny check` (advisories, licenses, bans, sources; `deny.toml`) |
 | patched dependencies | `cargo run --offline --locked -p deny-patched -- --config deny.toml -- --offline --locked`, and `cargo run --offline --locked -p deny-patched -- --metadata deny-client-graph.json --foreign-workspace --config deny-client.toml` for the client |
@@ -76,7 +75,7 @@ After changing dependencies: `cargo vendor`, then `cargo build --offline` and `c
 
 The end-to-end tests (a Samba domain controller and an xrdp server in containers, driven by headless Chromium) are in `tests/e2e/README.md`.
 
-CI runs on every push. The forge's job (`.gitea/workflows/ci.yml`) runs every gate above except mutation. GitHub (`.github/workflows/ci.yml`) runs the same gates on Linux except the sign-in modules in one process, and lint, test, permit owners and socket boundary on Windows. The Windows job also runs the certificate-store test (`without_a_bundle_a_chain_windows_distrusts_is_refused`, ignored elsewhere): it adds a test root to LocalMachine\Root and its intermediate to LocalMachine\Disallowed, so it runs only on a disposable machine with `WEB_ACCESS_STORE_TEST=1`.
+CI runs on every push. The forge's job (`.gitea/workflows/ci.yml`) runs every gate above except mutation. GitHub (`.github/workflows/ci.yml`) runs the same gates on Linux except the sign-in modules in one process, with a second lint for the Windows cfg, and test (in one process) and permit owners on Windows. The Windows job also runs the certificate-store test (`without_a_bundle_a_chain_windows_distrusts_is_refused`, ignored elsewhere): it adds a test root to LocalMachine\Root and its intermediate to LocalMachine\Disallowed, so it runs only on a disposable machine with `WEB_ACCESS_STORE_TEST=1`.
 
 ## Building the Windows installer
 

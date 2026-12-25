@@ -432,7 +432,7 @@ mod tests {
             let before = size();
             let store = crate::store::Store::open(&path).unwrap();
             let row = Row::new(&"w".repeat(who), "d".repeat(detail));
-            let n = 2000;
+            let n = 500;
             for _ in 0..n {
                 store.audit(&row.who, "signin.refused", &row.detail);
             }

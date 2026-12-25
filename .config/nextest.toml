@@ -1,0 +1,9 @@
+# The slowest tests wait on live sockets and use almost no CPU, so more of them run at once than the
+# machine has cores.
+[profile.default]
+test-threads = 16
+
+# The longest of them start first, so that none is left to wait out alone at the end.
+[[profile.default.overrides]]
+filter = 'test(/^availability::/)'
+priority = 50

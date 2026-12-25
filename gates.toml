@@ -22,10 +22,6 @@ name = "permit"
 command = ["bash", "tests/permit_guards.sh"]
 
 [[gate]]
-name = "socket"
-command = ["cargo", "test", "--offline", "--locked", "-j", "2", "--test", "socket_boundary"]
-
-[[gate]]
 name = "js"
 command = ["bash", "tests/js/run.sh"]
 

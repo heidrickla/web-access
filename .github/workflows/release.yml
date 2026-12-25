@@ -37,10 +37,7 @@ jobs:
           path: dist/
 
   windows:
-    needs: debian
     runs-on: windows-latest
-    permissions:
-      contents: write
     env:
       CARGO_TERM_COLOR: never
       CARGO_INCREMENTAL: 0
@@ -63,17 +60,36 @@ jobs:
           if (-not (Test-Path "installer/$msi")) { throw "the tag $env:GITHUB_REF_NAME is not the version in Cargo.toml" }
           "$((Get-FileHash "installer/$msi" -Algorithm SHA256).Hash.ToLower())  $msi" | Set-Content "installer/$msi.sha256"
 
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: windows
+          path: |
+            installer/web-access-proxy-*.msi
+            installer/web-access-proxy-*.msi.sha256
+          if-no-files-found: error
+
+  draft:
+    needs: [debian, windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          # The tag itself, which gh checks, and CHANGELOG.md; not vendor/.
+          sparse-checkout: CHANGELOG.md
+          sparse-checkout-cone-mode: false
+
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          name: debian
           path: dist
+          merge-multiple: true
 
       - name: draft release
-        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         # The notes are this version's section of CHANGELOG.md.
         run: |
           awk -v head="## [${GITHUB_REF_NAME#v}]" 'index($0, "## [") == 1 { on = index($0, head) == 1; next } on' CHANGELOG.md > notes.md
           test -s notes.md
-          gh release create "$GITHUB_REF_NAME" --draft --verify-tag --title "$GITHUB_REF_NAME" --notes-file notes.md installer/web-access-proxy-*.msi installer/web-access-proxy-*.msi.sha256 dist/*
+          gh release create "$GITHUB_REF_NAME" --draft --verify-tag --title "$GITHUB_REF_NAME" --notes-file notes.md dist/*
