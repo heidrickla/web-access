@@ -1,11 +1,13 @@
 name: release
 
 # A tag v<version> builds the Windows and Debian packages from that revision and puts them, with their
-# SHA-256, on a draft release. A person publishes the draft.
+# SHA-256, on a draft release. A person publishes the draft. Started by hand it builds the same packages and
+# drafts nothing; a run on main also fills the build caches that a tag reads.
 
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -23,18 +25,48 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: package
+      - name: The tag is this version
+        if: github.ref_type == 'tag'
+        shell: bash
+        run: test "v$(awk -F'"' '/^version = "/ {print $2; exit}' Cargo.toml)" = "$GITHUB_REF_NAME"
+
+      # Checkout stamps every file with the current time. The crates in vendor/ and patches/ are set to 2000,
+      # older than any cached build, or cargo compiles them again. The cache's key names both trees, so a
+      # change to either never meets a build of what was there before.
+      - name: vendored and patched sources
+        id: sources
         shell: bash
         run: |
           git config --global --add safe.directory "$PWD"
+          find vendor patches -exec touch -d @946684800 {} +
+          vendor=$(git rev-parse HEAD:vendor)
+          patches=$(git rev-parse HEAD:patches)
+          echo "trees=${vendor::12}-${patches::12}" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: cache
+        with:
+          path: target
+          key: release-bookworm-1.98.1-${{ steps.sources.outputs.trees }}-${{ hashFiles('Cargo.toml', 'Cargo.lock') }}
+          restore-keys: release-bookworm-1.98.1-${{ steps.sources.outputs.trees }}-
+
+      - name: package
+        shell: bash
+        run: |
           WEB_ACCESS_BUILD=$(git rev-parse --short=8 HEAD) cargo build --release --offline --locked
           packaging/deb.sh target/release/web-access-proxy dist
-          test -f "dist/web-access-proxy_${GITHUB_REF_NAME#v}-1_amd64.deb"
+
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true'
+        with:
+          path: target
+          key: ${{ steps.cache.outputs.cache-primary-key }}
 
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: debian
           path: dist/
+          if-no-files-found: error
 
   windows:
     runs-on: windows-latest
@@ -46,19 +78,48 @@ jobs:
         with:
           fetch-depth: 0
 
+      - name: The tag is this version
+        if: github.ref_type == 'tag'
+        shell: bash
+        run: test "v$(awk -F'"' '/^version = "/ {print $2; exit}' Cargo.toml)" = "$GITHUB_REF_NAME"
+
       - name: toolchain (pinned)
         run: |
           rustup toolchain install 1.98.1 --profile minimal
           rustup default 1.98.1
 
-      # build.ps1 refuses a binary whose version is not Cargo.toml's; this holds the tag to it too.
+      # Checkout stamps every file with the current time. The crates in vendor/ and patches/ are set to 2000,
+      # older than any cached build, or cargo compiles them again. The cache's key names both trees, so a
+      # change to either never meets a build of what was there before.
+      - name: vendored and patched sources
+        id: sources
+        shell: bash
+        run: |
+          find vendor patches -exec touch -d @946684800 {} +
+          vendor=$(git rev-parse HEAD:vendor)
+          patches=$(git rev-parse HEAD:patches)
+          echo "trees=${vendor::12}-${patches::12}" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: cache
+        with:
+          path: target
+          key: release-windows-1.98.1-${{ steps.sources.outputs.trees }}-${{ hashFiles('Cargo.toml', 'Cargo.lock') }}
+          restore-keys: release-windows-1.98.1-${{ steps.sources.outputs.trees }}-
+
+      # build.ps1 names the package after Cargo.toml's version and refuses a binary that reports another.
       - name: package
         shell: pwsh
         run: |
           installer/build.ps1
-          $msi = "web-access-proxy-$($env:GITHUB_REF_NAME.TrimStart('v')).msi"
-          if (-not (Test-Path "installer/$msi")) { throw "the tag $env:GITHUB_REF_NAME is not the version in Cargo.toml" }
-          "$((Get-FileHash "installer/$msi" -Algorithm SHA256).Hash.ToLower())  $msi" | Set-Content "installer/$msi.sha256"
+          $msi = Get-Item installer/web-access-proxy-*.msi
+          "$((Get-FileHash $msi -Algorithm SHA256).Hash.ToLower())  $($msi.Name)" | Set-Content "$msi.sha256"
+
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true'
+        with:
+          path: target
+          key: ${{ steps.cache.outputs.cache-primary-key }}
 
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
@@ -69,6 +130,7 @@ jobs:
           if-no-files-found: error
 
   draft:
+    if: github.ref_type == 'tag'
     needs: [debian, windows]
     runs-on: ubuntu-latest
     permissions:
